@@ -1,0 +1,25 @@
+[package]
+name = "ios-pack-ffi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Verificador de kits .pnk de Peanuts Native para iOS: libpeanuts_kits.a tras la C ABI de include/PeanutsKits.h (fork sin JNI de android-pack-jni)"
+publish = false
+
+[lib]
+name = "peanuts_kits"
+# staticlib: la .a que enlaza PeanutsMotor (ver ../CI.md).
+# rlib: tests y el ejemplo pnk_ops_json en el host de CI.
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+pnk.workspace = true
+pnk-format.workspace = true
+pnk-profile.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+# examples/pnk_ops_json.rs firma sus kits de prueba con claves inventadas
+base64.workspace = true
+ed25519-dalek.workspace = true

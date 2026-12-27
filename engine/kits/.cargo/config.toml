@@ -1,0 +1,16 @@
+# Las dependencias salen de vendor/ (copia de third_party/rust-vendor del
+# original, sin jni-sys): compilar no descarga nada.
+[source.crates-io]
+replace-with = "vendored-sources"
+
+# pnk-crates, dependencia git (Cargo.toml), de la misma carpeta
+[source."git+https://github.com/davdxpx/pnk-crates?rev=093ee326a8871569bec8cc9a83b7e6d9f576a301"]
+git = "https://github.com/davdxpx/pnk-crates"
+rev = "093ee326a8871569bec8cc9a83b7e6d9f576a301"
+replace-with = "vendored-sources"
+
+[source.vendored-sources]
+directory = "vendor"
+
+[net]
+offline = true

@@ -1,0 +1,8 @@
+# El mismo canal que fija el original (crates/rust-toolchain.toml de
+# Peanuts Native 0.2.3-1), con los targets de Apple en vez de Android.
+# rustup lo instala en la primera llamada a cargo aquí dentro.
+[toolchain]
+channel = "1.100.1"
+profile = "minimal"
+components = ["rustfmt", "clippy"]
+targets = ["aarch64-apple-ios", "aarch64-apple-ios-sim"]

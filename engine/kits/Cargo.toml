@@ -1,0 +1,30 @@
+# Workspace Rust de kits .pnk para iOS (port de crates/ de Peanuts Native
+# 0.2.3-1, audit/kits-packer.md §2): un solo crate, ios-pack-ffi, que
+# produce libpeanuts_kits.a. Las dependencias viven en vendor/ (copia de
+# third_party/rust-vendor del original, sin jni-sys): compilar no descarga
+# nada (.cargo/config.toml, offline).
+[workspace]
+resolver = "2"
+members = ["ios-pack-ffi"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.85"
+license = "GPL-3.0-or-later"
+version = "0.1.0"
+
+[workspace.dependencies]
+base64 = "0.22"
+ed25519-dalek = { version = "2", default-features = false, features = ["std", "fast"] }
+# .pnk build kits (pnk-kits.md del original): formato, verificación y
+# compilador de perfil, de github.com/davdxpx/pnk-crates (GPL-3.0-only),
+# fijado por el mismo commit que el original y vendorizado en vendor/.
+pnk = { git = "https://github.com/davdxpx/pnk-crates", rev = "093ee326a8871569bec8cc9a83b7e6d9f576a301" }
+pnk-format = { git = "https://github.com/davdxpx/pnk-crates", rev = "093ee326a8871569bec8cc9a83b7e6d9f576a301" }
+pnk-profile = { git = "https://github.com/davdxpx/pnk-crates", rev = "093ee326a8871569bec8cc9a83b7e6d9f576a301" }
+serde_json = "1"
+
+[profile.release]
+lto = true
+opt-level = 3
+strip = true
