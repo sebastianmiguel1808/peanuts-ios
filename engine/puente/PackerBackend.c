@@ -1,0 +1,777 @@
+// Backend del packer en dispositivo (ver PackerBackend.h).
+//
+// Piezas, todas del original o espejo suyo:
+// - CPython 3.14 embebido (XCFramework oficial de python.org, enlazado
+//   por CI): el runner es el de packer/android/dm_pack.c (runpy, sin
+//   fork/exec, argv/env/cwd restaurados, módulos de herramientas
+//   fuera tras cada corrida, interrupción por excepción asíncrona).
+// - tools.zip + python.zip en Resources/pack/ del bundle (como
+//   assets/pack/ del APK), desempaquetados al primer uso a
+//   Application Support con version.txt como marca (PackNative).
+// - importar: nximport C (claves, fuentes, directo NSP/XCI o .nup).
+// - El resto: scripts/pack_ios.py de tools.zip (gemelo iOS de
+//   pack_android.py --in-process, --target apple).
+//
+// Sin Python.h en el árbol: CI pone las cabeceras del XCFramework en
+// HEADER_SEARCH_PATHS y afirma que existen; en Linux se compila
+// contra el Python del sistema para probar la sintaxis y el runner.
+
+#include "PackerBackend.h"
+
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <zlib.h>
+
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#define PN_DEBIL __attribute__((weak_import))
+#else
+#define PN_DEBIL __attribute__((weak))
+#endif
+
+#if __has_include(<Python.h>)
+#include <Python.h>
+#define PN_CON_PYTHON 1
+#else
+#define PN_CON_PYTHON 0
+#endif
+
+// Fallo de etapa con motivo en `error` (el enum de resultado no
+// tiene un genérico: cualquier código != OK/ESPERANDO para el build).
+#define PN_FALLO_ETAPA ((pn_constructor_resultado_t)-5)
+
+// Importador del original (engine/peanuts/peanuts/import/nximport.h;
+// débil para poder compilar/probar este archivo suelto en Linux).
+typedef struct {
+    char title_id[17], app_id[17];
+    int kind;
+    unsigned version;
+    char name[256], publisher[256];
+    unsigned long long size, unpack, check;
+    unsigned programs;
+} pn_nx_info;
+extern int nximport_keys(const char *) PN_DEBIL;
+extern int nximport_probe(const char *, pn_nx_info *, int, int *) PN_DEBIL;
+extern int nximport_write_nup(const char *, const char **, int, const char *,
+                              void (*)(void *, const char *, long long, long long),
+                              void *) PN_DEBIL;
+extern int nximport_extract_exefs(const char *, const char **, int, const char *,
+                                  void (*)(void *, const char *, long long, long long),
+                                  void *) PN_DEBIL;
+extern int nximport_firmware_fonts(const char *, const char *) PN_DEBIL;
+extern int nximport_verify_nup(const char *,
+                               int (*)(void *, const char *, unsigned long long,
+                                       unsigned long long, int),
+                               void *) PN_DEBIL;
+extern void nximport_cancel(int) PN_DEBIL;
+extern const char *nximport_last_error(void) PN_DEBIL;
+extern int dmsh_xlate_main(int, char **, const char *) PN_DEBIL;
+
+// ------------------------------------------------------------ utilidades
+
+static void poner_error(char *error, size_t capacidad, const char *texto) {
+    if (error && capacidad > 0)
+        snprintf(error, capacidad, "%s", texto ? texto : "");
+}
+
+static int existe(const char *ruta) {
+    struct stat st;
+    return ruta && stat(ruta, &st) == 0;
+}
+
+static int es_directorio(const char *ruta) {
+    struct stat st;
+    return ruta && stat(ruta, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+static int crear_directorios(const char *ruta) {
+    char tmp[2048];
+    snprintf(tmp, sizeof tmp, "%s", ruta);
+    for (char *p = tmp + 1; *p; p++) {
+        if (*p == '/') {
+            *p = '\0';
+            mkdir(tmp, 0755);
+            *p = '/';
+        }
+    }
+    return mkdir(tmp, 0755) == 0 || es_directorio(tmp) ? 0 : -1;
+}
+
+static void directorio_padre(const char *ruta, char *salida, size_t capacidad) {
+    snprintf(salida, capacidad, "%s", ruta);
+    char *barra = strrchr(salida, '/');
+    if (barra) *barra = '\0';
+}
+
+static int leer_archivo(const char *ruta, char *salida, size_t capacidad) {
+    FILE *f = fopen(ruta, "rb");
+    if (!f) return -1;
+    size_t n = fread(salida, 1, capacidad - 1, f);
+    fclose(f);
+    salida[n] = '\0';
+    return 0;
+}
+
+static int escribir_archivo(const char *ruta, const char *texto) {
+    char padre[2048];
+    directorio_padre(ruta, padre, sizeof padre);
+    crear_directorios(padre);
+    FILE *f = fopen(ruta, "wb");
+    if (!f) return -1;
+    fputs(texto, f);
+    return fclose(f);
+}
+
+// Ruta del ejecutable de la app (el .app en iOS; para Resources/pack
+// y para PN_BINARIO_APP, sobre el que ctypes resuelve los helpers C
+// enlazados estáticos: zbic, cra, rwspin, dmsh_xlate_main).
+static void ruta_ejecutable(char *salida, size_t capacidad) {
+#if defined(__APPLE__)
+    uint32_t n = (uint32_t)capacidad;
+    if (_NSGetExecutablePath(salida, &n) != 0)
+        snprintf(salida, capacidad, "%s", "");
+#else
+    ssize_t n = readlink("/proc/self/exe", salida, capacidad - 1);
+    if (n < 0) snprintf(salida, capacidad, "%s", "");
+    else salida[n] = '\0';
+#endif
+}
+
+// ------------------------------------------------- desempaquetar zips
+// Lector ZIP mínimo (stored + deflate, sin ZIP64: tools.zip y
+// python.zip los hacemos nosotros en CI y caben de sobra). Rutas
+// inseguras (absolutas o con ..) = rechazo, como el kit.
+
+static uint16_t u16(const unsigned char *p) { return p[0] | (p[1] << 8); }
+static uint32_t u32(const unsigned char *p) {
+    return p[0] | (p[1] << 8) | (p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static int inflar(const unsigned char *entrada, size_t n_entrada,
+                  const char *destino, size_t esperado) {
+    FILE *f = fopen(destino, "wb");
+    if (!f) return -1;
+    z_stream zs;
+    memset(&zs, 0, sizeof zs);
+    if (inflateInit2(&zs, -15) != Z_OK) { fclose(f); return -1; }
+    zs.next_in = (Bytef *)entrada;
+    zs.avail_in = (uInt)n_entrada;
+    unsigned char buffer[65536];
+    size_t total = 0;
+    int rc;
+    do {
+        zs.next_out = buffer;
+        zs.avail_out = sizeof buffer;
+        rc = inflate(&zs, 0);
+        size_t hecho = sizeof buffer - zs.avail_out;
+        if (hecho && fwrite(buffer, 1, hecho, f) != hecho) rc = Z_DATA_ERROR;
+        total += hecho;
+    } while (rc == Z_OK);
+    inflateEnd(&zs);
+    fclose(f);
+    return (rc == Z_STREAM_END && total == esperado) ? 0 : -1;
+}
+
+static int desempaquetar_zip(const char *zip, const char *destino) {
+    FILE *f = fopen(zip, "rb");
+    if (!f) return -1;
+    fseek(f, 0, SEEK_END);
+    long tamano = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    unsigned char *datos = malloc(tamano > 0 ? tamano : 1);
+    if (!datos || fread(datos, 1, tamano, f) != (size_t)tamano) {
+        free(datos); fclose(f); return -1;
+    }
+    fclose(f);
+    int resultado = -1;
+    // Directorio central al final (EOCD).
+    long eocd = -1;
+    for (long i = tamano - 22; i >= 0 && i >= tamano - 22 - 65536; i--) {
+        if (u32(datos + i) == 0x06054b50) { eocd = i; break; }
+    }
+    if (eocd < 0) goto fin;
+    uint32_t entradas = u16(datos + eocd + 10);
+    uint32_t offset = u32(datos + eocd + 16);
+    resultado = 0;
+    for (uint32_t i = 0; i < entradas && resultado == 0; i++) {
+        const unsigned char *cd = datos + offset;
+        if (offset + 46 > (uint32_t)tamano || u32(cd) != 0x02014b50) {
+            resultado = -1; break;
+        }
+        uint16_t metodo = u16(cd + 10);
+        uint32_t comprimido = u32(cd + 20), crudo = u32(cd + 24);
+        uint16_t n_nombre = u16(cd + 28), n_extra = u16(cd + 30),
+                 n_comentario = u16(cd + 32);
+        uint32_t local = u32(cd + 42);
+        char nombre[1024];
+        if (n_nombre >= sizeof nombre) { resultado = -1; break; }
+        memcpy(nombre, cd + 46, n_nombre);
+        nombre[n_nombre] = '\0';
+        offset += 46 + n_nombre + n_extra + n_comentario;
+        if (nombre[0] == '/' || strstr(nombre, "../") ||
+            !strcmp(nombre, ".."))
+            continue;
+        char salida[2048];
+        snprintf(salida, sizeof salida, "%s/%s", destino, nombre);
+        if (nombre[n_nombre - 1] == '/') { crear_directorios(salida); continue; }
+        char padre[2048];
+        directorio_padre(salida, padre, sizeof padre);
+        crear_directorios(padre);
+        if (local + 30 > (uint32_t)tamano || u32(datos + local) != 0x04034b50) {
+            resultado = -1; break;
+        }
+        uint32_t datos_off = local + 30 + u16(datos + local + 26) +
+                             u16(datos + local + 28);
+        if (datos_off + comprimido > (uint32_t)tamano) { resultado = -1; break; }
+        if (metodo == 0) {
+            FILE *o = fopen(salida, "wb");
+            if (!o || fwrite(datos + datos_off, 1, crudo, o) != crudo)
+                resultado = -1;
+            if (o) fclose(o);
+        } else if (metodo == 8) {
+            if (inflar(datos + datos_off, comprimido, salida, crudo) != 0)
+                resultado = -1;
+        } else {
+            resultado = -1;
+        }
+    }
+fin:
+    free(datos);
+    return resultado;
+}
+
+// ------------------------------------------------------- Python embebido
+
+#if PN_CON_PYTHON
+// Runner espejo de dm_pack.c (ver cabecera del archivo).
+static const char RUNNER[] =
+"import os, runpy, signal, sys, traceback\n"
+"_signal, _execs = signal.signal, {k: getattr(os, k) for k in ('fork', 'execv', 'execve') if hasattr(os, k)}\n"
+"def _no_signal(s, h):\n"
+"    return signal.getsignal(s)\n"
+"def _no_exec(*a, **k):\n"
+"    raise OSError('sin fork ni exec en el packer (en proceso, como el original)')\n"
+"def run(tool, args, env, log):\n"
+"    saved = (sys.argv, list(sys.path), dict(os.environ), set(sys.modules), sys.stdout, sys.stderr, os.getcwd())\n"
+"    f = open(log, 'a', buffering=1, encoding='utf-8', errors='backslashreplace') if log else None\n"
+"    signal.signal = _no_signal\n"
+"    for k in _execs: setattr(os, k, _no_exec)\n"
+"    if f: sys.stdout = sys.stderr = f\n"
+"    code = 0\n"
+"    try:\n"
+"        for kv in env or ():\n"
+"            k, _, v = kv.partition('='); os.environ[k] = v\n"
+"        sys.argv = [tool] + list(args)\n"
+"        sys.path.insert(0, os.path.dirname(os.path.abspath(tool)))\n"
+"        runpy.run_path(tool, run_name='__main__')\n"
+"    except SystemExit as e:\n"
+"        c = e.code\n"
+"        if c is None: code = 0\n"
+"        elif isinstance(c, int): code = c\n"
+"        else:\n"
+"            c = str(c); print(c if c.startswith('[RED] ') else '[RED] ' + c, file=sys.stderr); code = 1\n"
+"    except KeyboardInterrupt:\n"
+"        print('[packer] interrumpido', file=sys.stderr); code = 130\n"
+"    except BaseException as e:\n"
+"        code = 1\n"
+"        try: traceback.print_exc()\n"
+"        except BaseException: pass\n"
+"        msg = (str(e).strip().splitlines() or [''])[0]\n"
+"        print(f'[RED] {type(e).__name__}: {msg}', file=sys.stderr)\n"
+"    finally:\n"
+"        try: sys.stdout.flush(); sys.stderr.flush()\n"
+"        except Exception: pass\n"
+"        argv, path, environ, mods, out, err, cwd = saved\n"
+"        sys.argv, sys.path[:], sys.stdout, sys.stderr = argv, path, out, err\n"
+"        signal.signal = _signal\n"
+"        for k, v in _execs.items(): setattr(os, k, v)\n"
+"        for k in set(os.environ) - set(environ): del os.environ[k]\n"
+"        for k, v in environ.items():\n"
+"            if os.environ.get(k) != v: os.environ[k] = v\n"
+"        os.chdir(cwd)\n"
+"        base = os.path.realpath(sys.prefix) + os.sep\n"
+"        for m in set(sys.modules) - mods:\n"
+"            fn = getattr(sys.modules.get(m), '__file__', None) or ''\n"
+"            if not os.path.realpath(fn).startswith(base): sys.modules.pop(m, None)\n"
+"        if f: f.close()\n"
+"    return code\n";
+
+static pthread_mutex_t g_py_lock = PTHREAD_MUTEX_INITIALIZER;
+static int g_py_arrancado;
+static PyObject *g_runner;
+static unsigned long g_py_hilo;
+static int g_py_interrumpido;
+
+static int python_arrancar(const char *home, char *error, size_t capacidad) {
+    pthread_mutex_lock(&g_py_lock);
+    if (g_py_arrancado) { pthread_mutex_unlock(&g_py_lock); return 0; }
+    if (!&Py_InitializeFromConfig) {
+        poner_error(error, capacidad,
+                    "El Python embebido no está enlazado en esta compilación, "
+                    "así que no se ha construido nada.");
+        pthread_mutex_unlock(&g_py_lock);
+        return -1;
+    }
+    PyConfig config;
+    PyConfig_InitIsolatedConfig(&config);
+    config.install_signal_handlers = 0;
+    config.site_import = 1;   // site-packages: capstone y lz4
+    config.write_bytecode = 0;
+    config.buffered_stdio = 0;
+    PyStatus estado = PyConfig_SetBytesString(&config, &config.home, home);
+    if (!PyStatus_Exception(estado))
+        estado = PyConfig_SetBytesString(&config, &config.program_name, "python3");
+    if (!PyStatus_Exception(estado))
+        estado = Py_InitializeFromConfig(&config);
+    PyConfig_Clear(&config);
+    if (PyStatus_Exception(estado)) {
+        char texto[512];
+        snprintf(texto, sizeof texto, "Python no arrancó (home %s): %s",
+                 home, estado.err_msg ? estado.err_msg : "?");
+        poner_error(error, capacidad, texto);
+        pthread_mutex_unlock(&g_py_lock);
+        return -1;
+    }
+    PyObject *modulo = PyImport_AddModule("_pn_pack");
+    PyObject *dict = modulo ? PyModule_GetDict(modulo) : NULL;
+    PyObject *r = dict ? PyRun_String(RUNNER, Py_file_input, dict, dict) : NULL;
+    g_runner = r ? PyDict_GetItemString(dict, "run") : NULL;
+    Py_XINCREF(g_runner);
+    Py_XDECREF(r);
+    if (!g_runner) {
+        PyErr_Print();
+        poner_error(error, capacidad, "Python arrancó pero el runner del packer no.");
+        PyEval_SaveThread();
+        pthread_mutex_unlock(&g_py_lock);
+        return -1;
+    }
+    PyEval_SaveThread();
+    g_py_arrancado = 1;
+    pthread_mutex_unlock(&g_py_lock);
+    return 0;
+}
+
+static void python_interrumpir(void) {
+    pthread_mutex_lock(&g_py_lock);
+    int arrancado = g_py_arrancado;
+    pthread_mutex_unlock(&g_py_lock);
+    if (!arrancado) return;
+    PyGILState_STATE gil = PyGILState_Ensure();
+    if (g_py_hilo) {
+        PyThreadState_SetAsyncExc(g_py_hilo, PyExc_KeyboardInterrupt);
+        g_py_interrumpido = 1;
+    }
+    PyGILState_Release(gil);
+}
+
+// Corre una herramienta .py en proceso. Devuelve su código de salida.
+static int python_correr(const char *herramienta, int argc, char **argv,
+                         const char *const *env, const char *log) {
+    pthread_mutex_lock(&g_py_lock);
+    if (!g_py_arrancado) { pthread_mutex_unlock(&g_py_lock); return -1; }
+    PyGILState_STATE gil = PyGILState_Ensure();
+    g_py_hilo = PyThread_get_thread_ident();
+    g_py_interrumpido = 0;
+    PyObject *args = PyList_New(0), *envl = PyList_New(0);
+    for (int i = 0; i < argc; i++) {
+        PyObject *s = PyUnicode_DecodeFSDefault(argv[i]);
+        PyList_Append(args, s);
+        Py_DECREF(s);
+    }
+    for (const char *const *e = env; e && *e; e++) {
+        PyObject *s = PyUnicode_DecodeFSDefault(*e);
+        PyList_Append(envl, s);
+        Py_DECREF(s);
+    }
+    PyObject *r = PyObject_CallFunction(g_runner, "(sOOz)", herramienta,
+                                        args, envl, log);
+    int codigo = 1;
+    if (r) { codigo = (int)PyLong_AsLong(r); Py_DECREF(r); }
+    else PyErr_Print();
+    if (g_py_interrumpido) {
+        PyThreadState_SetAsyncExc(g_py_hilo, NULL);
+        if (codigo != 0) codigo = 130;
+    }
+    g_py_hilo = 0;
+    if (PyErr_Occurred()) PyErr_Clear();
+    Py_DECREF(args);
+    Py_DECREF(envl);
+    PyGILState_Release(gil);
+    pthread_mutex_unlock(&g_py_lock);
+    return codigo;
+}
+#endif /* PN_CON_PYTHON */
+
+// ------------------------------------------- preparación de herramientas
+
+typedef struct {
+    char base[2048];        // .../peanuts/packer (desempaquetado)
+    char herramientas[2048]; // base/tools
+    char python_home[2048];  // base/python
+    char ejecutable[2048];
+} preparacion_t;
+
+static int preparar(const pn_constructor_peticion_t *peticion,
+                    preparacion_t *prep, char *error, size_t capacidad) {
+    // trabajo = Application Support/peanuts/trabajo/<title>
+    char trabajo_padre[2048], peanuts[2048];
+    directorio_padre(peticion->directorio_trabajo, trabajo_padre,
+                     sizeof trabajo_padre);
+    directorio_padre(trabajo_padre, peanuts, sizeof peanuts);
+    snprintf(prep->base, sizeof prep->base, "%s/packer", peanuts);
+    snprintf(prep->herramientas, sizeof prep->herramientas, "%s/tools", prep->base);
+    snprintf(prep->python_home, sizeof prep->python_home, "%s/python", prep->base);
+    ruta_ejecutable(prep->ejecutable, sizeof prep->ejecutable);
+
+    char bundle[2048], version_bundle[64] = "", version_puesta[64] = "";
+    directorio_padre(prep->ejecutable, bundle, sizeof bundle);
+    char ruta[4096];
+    snprintf(ruta, sizeof ruta, "%s/pack/version.txt", bundle);
+    leer_archivo(ruta, version_bundle, sizeof version_bundle);
+    snprintf(ruta, sizeof ruta, "%s/version.txt", prep->base);
+    leer_archivo(ruta, version_puesta, sizeof version_puesta);
+    // La stdlib vive en el bundle (python/, puesta por
+    // install_python del XCFramework oficial: los módulos binarios
+    // van como frameworks en Frameworks/, la única forma que iOS
+    // carga sin pelear con la firma). python.zip desempaquetado es
+    // solo el respaldo de las pruebas en ordenador.
+    char python_bundle[4096], os_py[4096];
+    snprintf(python_bundle, sizeof python_bundle, "%s/python", bundle);
+    snprintf(os_py, sizeof os_py, "%s/lib/python3.14/os.py", python_bundle);
+    int python_en_bundle = existe(os_py);
+    if (python_en_bundle)
+        snprintf(prep->python_home, sizeof prep->python_home, "%s", python_bundle);
+    int al_dia = version_bundle[0] &&
+                 !strcmp(version_bundle, version_puesta) &&
+                 existe(prep->herramientas) &&
+                 existe(prep->python_home);
+    if (!al_dia) {
+        char tools_zip[4096], python_zip[4096];
+        snprintf(tools_zip, sizeof tools_zip, "%s/pack/tools.zip", bundle);
+        snprintf(python_zip, sizeof python_zip, "%s/pack/python.zip", bundle);
+        if (!existe(tools_zip) || (!python_en_bundle && !existe(python_zip))) {
+            poner_error(error, capacidad,
+                        "Esta compilación no trae las herramientas del packer "
+                        "(pack/tools.zip y la stdlib python/ en el bundle), así "
+                        "que no se ha construido nada.");
+            return -1;
+        }
+        crear_directorios(prep->herramientas);
+        if (!python_en_bundle) crear_directorios(prep->python_home);
+        if (desempaquetar_zip(tools_zip, prep->herramientas) != 0 ||
+            (!python_en_bundle &&
+             desempaquetar_zip(python_zip, prep->python_home) != 0)) {
+            poner_error(error, capacidad,
+                        "No se pudieron desempaquetar las herramientas del "
+                        "packer en el iPhone (espacio o zip dañado).");
+            return -1;
+        }
+        snprintf(ruta, sizeof ruta, "%s/version.txt", prep->base);
+        escribir_archivo(ruta, version_bundle);
+    }
+    return 0;
+}
+
+// Vigilante del log: pasa las líneas «progress h t texto» de
+// pack_ios.py al progreso de la etapa y corta Python si cancelan.
+typedef struct {
+    const char *log;
+    pn_constructor_contexto_t *ctx;
+    volatile int parar;
+} vigilante_t;
+
+static void *vigilar(void *arg) {
+    vigilante_t *v = arg;
+    long leido = 0;
+    while (!v->parar) {
+        if (pn_constructor_cancelado(v->ctx)) {
+#if PN_CON_PYTHON
+            python_interrumpir();
+#endif
+            if (&nximport_cancel) nximport_cancel(1);
+            break;
+        }
+        FILE *f = fopen(v->log, "rb");
+        if (f) {
+            fseek(f, leido, SEEK_SET);
+            char linea[1024];
+            while (fgets(linea, sizeof linea, f)) {
+                leido = ftell(f);
+                long long hechos, total;
+                char texto[512];
+                if (sscanf(linea, "progress %lld %lld %511[^\n]",
+                           &hechos, &total, texto) == 3)
+                    pn_constructor_progreso(v->ctx, hechos, total, texto);
+            }
+            fclose(f);
+        }
+        usleep(200 * 1000);
+    }
+    return NULL;
+}
+
+static void ultimo_red(const char *log, char *error, size_t capacidad) {
+    FILE *f = fopen(log, "rb");
+    if (!f) return;
+    char linea[1024], ultimo[1024] = "";
+    while (fgets(linea, sizeof linea, f)) {
+        char *red = strstr(linea, "[RED] ");
+        if (red) snprintf(ultimo, sizeof ultimo, "%s", red + 6);
+    }
+    fclose(f);
+    size_t n = strlen(ultimo);
+    while (n && (ultimo[n - 1] == '\n' || ultimo[n - 1] == '\r'))
+        ultimo[--n] = '\0';
+    if (ultimo[0]) poner_error(error, capacidad, ultimo);
+}
+
+// Etapa Python genérica: pack_ios.py <etapa> con la petición entera.
+static pn_constructor_resultado_t etapa_python(
+        const char *etapa, const pn_constructor_peticion_t *peticion,
+        pn_constructor_contexto_t *ctx, char *error, size_t capacidad) {
+#if !PN_CON_PYTHON
+    (void)etapa; (void)peticion; (void)ctx;
+    poner_error(error, capacidad,
+                "Compilado sin cabeceras de Python: el packer no puede correr.");
+    return PN_CONSTRUCTOR_SIN_BACKEND;
+#else
+    preparacion_t prep;
+    if (preparar(peticion, &prep, error, capacidad) != 0)
+        return PN_CONSTRUCTOR_SIN_BACKEND;
+    if (python_arrancar(prep.python_home, error, capacidad) != 0)
+        return PN_CONSTRUCTOR_SIN_BACKEND;
+    char herramienta[4096], log[4096];
+    snprintf(herramienta, sizeof herramienta, "%s/scripts/pack_ios.py",
+             prep.herramientas);
+    if (!existe(herramienta)) {
+        poner_error(error, capacidad,
+                    "tools.zip no trae scripts/pack_ios.py: packer incompleto.");
+        return PN_CONSTRUCTOR_SIN_BACKEND;
+    }
+    snprintf(log, sizeof log, "%s/pack-%s.log", peticion->directorio_trabajo, etapa);
+    crear_directorios(peticion->directorio_trabajo);
+    crear_directorios(peticion->directorio_pack);
+    char permiso[8];
+    snprintf(permiso, sizeof permiso, "%d", (int)peticion->permiso_kit);
+    char *argv[] = {
+        (char *)etapa,
+        "--title", (char *)peticion->title_id,
+        "--juego", (char *)peticion->ruta_juego,
+        "--pack", (char *)peticion->directorio_pack,
+        "--trabajo", (char *)peticion->directorio_trabajo,
+        "--herramientas", prep.herramientas,
+        "--permiso", permiso,
+        NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+    };
+    int argc = 13;
+    if (peticion->ruta_claves) {
+        argv[argc++] = "--claves";
+        argv[argc++] = (char *)peticion->ruta_claves;
+    }
+    if (peticion->ruta_firmware) {
+        argv[argc++] = "--firmware";
+        argv[argc++] = (char *)peticion->ruta_firmware;
+    }
+    if (peticion->ruta_kit_local) {
+        argv[argc++] = "--kit-local";
+        argv[argc++] = (char *)peticion->ruta_kit_local;
+    }
+    char env_binario[4096], env_home[4096];
+    snprintf(env_binario, sizeof env_binario, "PN_BINARIO_APP=%s", prep.ejecutable);
+    snprintf(env_home, sizeof env_home, "PYTHONHOME=%s", prep.python_home);
+    const char *env[] = {env_binario, env_home, "DM_REWRITE_J=1",
+                         "DM_SPLIT_J=1", NULL};
+    vigilante_t vigilante = {log, ctx, 0};
+    pthread_t hilo;
+    int hay_hilo = pthread_create(&hilo, NULL, vigilar, &vigilante) == 0;
+    int codigo = python_correr(herramienta, argc, argv, env, log);
+    vigilante.parar = 1;
+    if (hay_hilo) pthread_join(hilo, NULL);
+    if (codigo == 0) return PN_CONSTRUCTOR_OK;
+    if (codigo == 2 && !strcmp(etapa, "kit"))
+        return (pn_constructor_resultado_t)PN_CONSTRUCTOR_ESPERANDO_PERMISO_KIT;
+    if (pn_constructor_cancelado(ctx)) {
+        poner_error(error, capacidad, "Cancelado.");
+        return PN_FALLO_ETAPA;
+    }
+    char texto[512];
+    snprintf(texto, sizeof texto,
+             "La etapa %s paró (código %d); el motivo está en pack-%s.log.",
+             etapa, codigo, etapa);
+    poner_error(error, capacidad, texto);
+    ultimo_red(log, error, capacidad);
+    return PN_FALLO_ETAPA;
+#endif
+}
+
+// -------------------------------------------------------------- importar
+
+typedef struct {
+    pn_constructor_contexto_t *ctx;
+} progreso_import_t;
+
+static void progreso_import(void *usuario, const char *paso,
+                            long long hechos, long long total) {
+    progreso_import_t *p = usuario;
+    pn_constructor_progreso(p->ctx, hechos, total, paso);
+    if (pn_constructor_cancelado(p->ctx) && &nximport_cancel)
+        nximport_cancel(1);
+}
+
+static int termina_en(const char *ruta, const char *sufijo) {
+    size_t a = strlen(ruta), b = strlen(sufijo);
+    if (a < b) return 0;
+    const char *cola = ruta + a - b;
+    for (size_t i = 0; i < b; i++) {
+        char x = cola[i], y = sufijo[i];
+        if (x >= 'A' && x <= 'Z') x += 32;
+        if (x != y) return 0;
+    }
+    return 1;
+}
+
+static pn_constructor_resultado_t etapa_importar(
+        void *usuario, const pn_constructor_peticion_t *peticion,
+        pn_constructor_contexto_t *ctx, char *error, size_t capacidad) {
+    (void)usuario;
+    if (!&nximport_keys || !&nximport_write_nup) {
+        poner_error(error, capacidad,
+                    "El importador de juegos no está enlazado en la app.");
+        return PN_CONSTRUCTOR_SIN_BACKEND;
+    }
+    crear_directorios(peticion->directorio_trabajo);
+    crear_directorios(peticion->directorio_pack);
+    if (peticion->ruta_claves) {
+        pn_constructor_progreso(ctx, 0, 0, "comprobando tus claves (prod.keys)");
+        if (nximport_keys(peticion->ruta_claves) != 0) {
+            char texto[512];
+            snprintf(texto, sizeof texto, "prod.keys no vale: %s",
+                     &nximport_last_error ? nximport_last_error() : "?");
+            poner_error(error, capacidad, texto);
+            return PN_FALLO_ETAPA;
+        }
+    }
+    if (peticion->ruta_firmware && &nximport_firmware_fonts) {
+        char fuentes[4096];
+        snprintf(fuentes, sizeof fuentes, "%s/fuentes", peticion->directorio_trabajo);
+        crear_directorios(fuentes);
+        pn_constructor_progreso(ctx, 0, 0, "sacando las fuentes de tu firmware");
+        // Sin fuentes el juego puede seguir (el host degrada); no es
+        // motivo para parar el build, pero queda en el detalle.
+        if (nximport_firmware_fonts(peticion->ruta_firmware, fuentes) != 0)
+            pn_constructor_progreso(ctx, 0, 0,
+                "sin fuentes del firmware (se sigue; faltarán glifos del sistema)");
+    }
+    const char *juego = peticion->ruta_juego;
+    char efectiva[4096];
+    snprintf(efectiva, sizeof efectiva, "%s", juego);
+    progreso_import_t progreso = {ctx};
+    if (es_directorio(juego)) {
+        // Carpeta de dump: se usa tal cual (base/, updates/, dlc/).
+    } else if (termina_en(juego, ".nup")) {
+        if (&nximport_verify_nup &&
+            nximport_verify_nup(juego, NULL, NULL) != 0) {
+            char texto[512];
+            snprintf(texto, sizeof texto, "el .nup no verifica: %s",
+                     &nximport_last_error ? nximport_last_error() : "?");
+            poner_error(error, capacidad, texto);
+            return PN_FALLO_ETAPA;
+        }
+    } else if (termina_en(juego, ".nsp") || termina_en(juego, ".xci") ||
+               termina_en(juego, ".nsz") || termina_en(juego, ".xcz")) {
+        if (!peticion->ruta_claves) {
+            poner_error(error, capacidad,
+                        "Para importar un NSP/XCI hacen falta tus prod.keys.");
+            return PN_FALLO_ETAPA;
+        }
+        const char *entradas[] = {juego};
+        int directo = 0;
+        if ((termina_en(juego, ".nsp") || termina_en(juego, ".xci")) &&
+            &nximport_extract_exefs) {
+            // Modo directo: solo ExeFS, el RomFS se lee donde está
+            // (cero gigabytes copiados; el defecto en iOS).
+            char salida[4096];
+            snprintf(salida, sizeof salida, "%s/importado/%s",
+                     peticion->directorio_trabajo, peticion->title_id);
+            crear_directorios(salida);
+            pn_constructor_progreso(ctx, 0, 0,
+                                    "importando en modo directo (sin copiar el RomFS)");
+            if (nximport_extract_exefs(salida, entradas, 1, peticion->title_id,
+                                       progreso_import, &progreso) == 0) {
+                snprintf(efectiva, sizeof efectiva, "%s", salida);
+                directo = 1;
+            }
+        }
+        if (!directo) {
+            char salida[4096];
+            snprintf(salida, sizeof salida, "%s/importado/%s.nup",
+                     peticion->directorio_trabajo, peticion->title_id);
+            char padre[4096];
+            directorio_padre(salida, padre, sizeof padre);
+            crear_directorios(padre);
+            if (!existe(salida)) {
+                pn_constructor_progreso(ctx, 0, 0, "importando el juego a .nup");
+                if (nximport_write_nup(salida, entradas, 1, peticion->title_id,
+                                       progreso_import, &progreso) != 0) {
+                    char texto[512];
+                    snprintf(texto, sizeof texto, "no se pudo importar: %s",
+                             &nximport_last_error ? nximport_last_error() : "?");
+                    poner_error(error, capacidad, texto);
+                    return PN_FALLO_ETAPA;
+                }
+            }
+            snprintf(efectiva, sizeof efectiva, "%s", salida);
+        }
+    } else {
+        poner_error(error, capacidad,
+                    "No reconozco el archivo del juego: se espera NSP, XCI, "
+                    "NSZ, XCZ, un .nup o una carpeta de dump.");
+        return PN_FALLO_ETAPA;
+    }
+    char registro[4096], contenido[8192];
+    snprintf(registro, sizeof registro, "%s/importado.tsv",
+             peticion->directorio_trabajo);
+    snprintf(contenido, sizeof contenido, "ruta\t%s\ntitle_id\t%s\n",
+             efectiva, peticion->title_id);
+    escribir_archivo(registro, contenido);
+    pn_constructor_progreso(ctx, 1, 1, "juego importado");
+    return PN_CONSTRUCTOR_OK;
+}
+
+// ---------------------------------------------------------------- etapas
+
+#define ETAPA_PYTHON(nombre, clave)                                     \
+    static pn_constructor_resultado_t nombre(                           \
+            void *usuario, const pn_constructor_peticion_t *peticion,   \
+            pn_constructor_contexto_t *ctx, char *error,                \
+            size_t capacidad) {                                         \
+        (void)usuario;                                                  \
+        return etapa_python(clave, peticion, ctx, error, capacidad);    \
+    }
+
+ETAPA_PYTHON(etapa_kit, "kit")
+ETAPA_PYTHON(etapa_reescribir, "reescribir")
+ETAPA_PYTHON(etapa_encontrar, "encontrar")
+ETAPA_PYTHON(etapa_shaders, "shaders")
+ETAPA_PYTHON(etapa_terminar, "terminar")
+
+void pn_packer_registrar(void) {
+    static const pn_constructor_backend_t backend = {
+        .comprobar_kit = etapa_kit,
+        .importar = etapa_importar,
+        .reescribir = etapa_reescribir,
+        .encontrar = etapa_encontrar,
+        .shaders = etapa_shaders,
+        .terminar = etapa_terminar,
+        .usuario = NULL,
+    };
+    pn_constructor_registrar_backend(&backend);
+}
+
+__attribute__((constructor)) static void pn_packer_al_cargar(void) {
+    pn_packer_registrar();
+}

@@ -1,0 +1,54 @@
+<!-- dmsh_xlate para iOS: el mismo Program.cs del original (packer/dmsh_xlate, traductor de shaders NVN -> SPIR-V sobre Ryujinx vendorizado), compilado con .NET NativeAOT para ios-arm64, como el gemelo Android hace para linux-bionic-arm64 (packer/dmsh_xlate_android). Sin JIT: NativeAOT es código nativo firmado dentro de la app, así que construir no necesita el JIT de LiveContainer (ese solo hace falta para jugar).
+     Forma de consumo: librería ESTÁTICA enlazada en PeanutsMotor (NativeLib=Static), no un .dylib/framework suelto: la IPA va sin firmar a LiveContainer y un framework aparte dependería de la firma del anfitrión. El enlace estático exige además bootstrapperdll.o y las .a de soporte del runtime pack (receta y paso de CI en audit/solucion-total/nativeaot-ci.yml y 02-construccion-iphone.md).
+     Fuentes: no se copian aquí. PeanutsSrc apunta al checkout fijado del original (upstream/peanuts-native, SHA en el informe); Program.cs y el csproj de escritorio se incrustan como src0/src1 igual que en Android, para que source-sha coincida con el traductor de Mac y dmsh_chain.py lo acepte. Sha256.cs del gemelo Android NO hace falta en Apple: .NET usa CommonCrypto y SHA256.HashData existe (en bionic buscaba OpenSSL, que Android no trae). -->
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Library</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>disable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <AssemblyName>dmsh_xlate</AssemblyName>
+    <RootNamespace>dmsh_xlate</RootNamespace>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <PublishAot>true</PublishAot>
+    <!-- La vía documentada por Microsoft para librerías sin APIs de SO en plataformas iOS desde .NET 9: PublishAot + PublishAotUsingRuntimePack + RID ios-arm64 (learn.microsoft.com/dotnet/core/deploying/native-aot/ios-like-platforms). Sin workload de iOS ni MAUI: Program.cs solo usa BCL. -->
+    <PublishAotUsingRuntimePack>true</PublishAotUsingRuntimePack>
+    <RuntimeIdentifier Condition="'$(RuntimeIdentifier)' == ''">ios-arm64</RuntimeIdentifier>
+    <!-- minos del Mach-O: IPHONEOS_DEPLOYMENT_TARGET no llega a ILC; sin esto el defecto de NativeAOT para ios es 12.2/13.0 y la librería no declararía la plataforma real de la app (26.0). Solo ios-arm64: el humo osx-arm64 conserva su defecto de macOS. -->
+    <AppleMinOSVersion Condition="'$(AppleMinOSVersion)' == '' and '$(RuntimeIdentifier)' == 'ios-arm64'">26.0</AppleMinOSVersion>
+    <!-- Tanda 38 (CI #106): la forma se elige por variable de entorno, NO con -p:NativeLib en la línea de comandos. Una propiedad -p: es global en MSBuild y se propaga a los proyectos Ryujinx referenciados, que entonces también intentan NativeLib y exigen el workload mobile-librarybuilder-net10 (NETSDK1147) aunque el workload restore de este proyecto pasara. La variable de entorno solo la lee este csproj; los referenciados no la conocen y compilan como librerías normales. OutputType ya es Library aquí arriba: tampoco va por -p:. -->
+    <NativeLib Condition="'$(DMSH_NATIVE_LIB)' != ''">$(DMSH_NATIVE_LIB)</NativeLib>
+    <NativeLib Condition="'$(NativeLib)' == ''">Static</NativeLib>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <UseSystemResourceKeys>true</UseSystemResourceKeys>
+    <!-- Mismo GC que el gemelo Android (no concurrente, gen0 y LOH de 16 MB): allí era porque el teléfono no reporta el tamaño de caché y el GC recolectaba sin parar. En iOS hay que medirlo; se parte de la misma configuración para que la salida sea byte a byte la misma y el tiempo comparable. -->
+    <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
+    <!-- Igual que Android: un aviso de trim/AOT es error. Una llamada que necesita reflexión funciona en el JIT de Mac y falla solo en el teléfono (pasó con JsonArray.Add(int), IL3050). -->
+    <WarningsAsErrors>$(WarningsAsErrors);IL2026;IL3050;IL3002</WarningsAsErrors>
+    <IlcTreatWarningsAsErrors>true</IlcTreatWarningsAsErrors>
+    <TrimmerSingleWarn>false</TrimmerSingleWarn>
+    <!-- Sin rutas de la máquina de build en el binario, como el original. -->
+    <PathMap>$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)../../'))=/_/</PathMap>
+    <Deterministic>true</Deterministic>
+    <EnableSourceLink>false</EnableSourceLink>
+    <EnableSourceControlManagerQueries>false</EnableSourceControlManagerQueries>
+    <PeanutsSrc Condition="'$(PeanutsSrc)' == ''">$(MSBuildThisFileDirectory)../../upstream/peanuts-native</PeanutsSrc>
+    <RyuSrc Condition="'$(RyuSrc)' == ''">$(PeanutsSrc)/third_party/ryujinx</RyuSrc>
+  </PropertyGroup>
+  <ItemGroup>
+    <IlcArg Include="--runtimeopt:GCgen0size=1000000" />
+    <IlcArg Include="--runtimeopt:GCLOHThreshold=1000000" />
+  </ItemGroup>
+  <ItemGroup>
+    <Compile Include="$(PeanutsSrc)/packer/dmsh_xlate/Program.cs" />
+    <Compile Include="EntradaIos.cs" />
+    <EmbeddedResource Include="$(PeanutsSrc)/packer/dmsh_xlate/Program.cs" LogicalName="src0" />
+    <EmbeddedResource Include="$(PeanutsSrc)/packer/dmsh_xlate/dmsh_xlate.csproj" LogicalName="src1" />
+    <!-- Digest del árbol de fuentes (packer/xlate_tree.py), escrito por CI antes de publicar: el tree-sha que la cadena de shaders comprueba. -->
+    <EmbeddedResource Include="obj/tree.sha" LogicalName="tree" Condition="Exists('obj/tree.sha')" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="$(RyuSrc)/src/Ryujinx.Graphics.Shader/Ryujinx.Graphics.Shader.csproj" />
+    <ProjectReference Include="$(RyuSrc)/src/Ryujinx.Common/Ryujinx.Common.csproj" />
+  </ItemGroup>
+</Project>

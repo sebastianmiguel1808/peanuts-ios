@@ -1,0 +1,154 @@
+#ifndef PEANUTS_ARRANQUE_HOST_H
+#define PEANUTS_ARRANQUE_HOST_H
+
+#include <stddef.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/// Arranque real del host de Peanuts Native en iOS (frente 1/5).
+///
+/// Es el equivalente iOS de las dos piezas que arrancan el host en los
+/// originales, fundidas en una porque aquí la app es biblioteca (muchos
+/// juegos) y no una app por juego ni un proceso `:game` aparte:
+///
+/// - nxnative `dm/ios/Sources/main.m`: `boot_env()` fija el entorno
+///   (DM_ROMFS/DM_SAVE/DM_TEMP/…, log a Documents/log.txt, cwd), llama a
+///   `dm_host_preload_start(argc, argv)` y, cuando la ventana Metal ya
+///   existe, `front_ios_boot()` lanza `dm_main` en un hilo de pila
+///   grande (64 MiB). `front_ios.m` (DmRootVC/DmGameView) es la ventana:
+///   CAMetalLayer, mando táctil, layout, foco, thermal y Hz de pantalla.
+/// - Peanuts Android `GameActivity.start()` + `nxlaunch.c`:
+///   `Native.start({"nxhost", packDir}, env, log, cwd)` aplica las
+///   líneas KEY=VALUE con `setenv(…, 1)` en orden (la última gana),
+///   protege las rutas que solo pone el launcher (PROTECTED), tira las
+///   claves online que no vengan del launcher, redirige stdout/stderr
+///   al log y corre `nxhost_main` en su hilo. Un juego por proceso:
+///   al volver `nxhost_main`, el proceso termina (`_exit(rc)`).
+///
+/// Aquí `peanuts_host_main` es `engine/peanuts/host/main.c` compilado
+/// con `-Dmain=peanuts_host_main` (tools/generar_proyecto_motor.py).
+/// Su contrato: `argv[1]` es la carpeta del pack construido
+/// (`<pack>/main.patched.bin`, `pack.tsv`, tablas del rewriter) y el
+/// entorno ya debe traer DM_PROFILE_PATH (host genérico: sin él,
+/// `host_preload` hace `die()`), DM_ROMFS, DM_SAVE y demás rutas.
+/// `front_run(guest_main)` de front_ios.m corre el guest en el hilo
+/// que llama, así que ese hilo es el de pila grande de aquí.
+///
+/// Un juego por proceso, como en los dos originales: preparar un
+/// segundo juego, o volver a la biblioteca y lanzar otro sin cerrar la
+/// app, no está soportado por el host (perfil cargado una vez,
+/// `dm_host_preload_start` una vez, `front_ios_boot` una vez, globales
+/// del guest). Parar es la salida limpia del host
+/// (`dm_host_shutdown`, la misma de front_ios_quit), que termina el
+/// proceso; no se finge un «volver a la biblioteca» que el host no da.
+///
+/// Convenciones como PeanutsMotor.h: cadenas UTF-8 con NUL, `error`
+/// recibe el motivo en español, ningún puntero se retiene tras volver
+/// (todo se copia al preparar).
+
+typedef enum {
+    PN_ARRANQUE_SIN_PREPARAR = 0,  ///< aún no se ha preparado ningún juego
+    PN_ARRANQUE_PREPARADO = 1,     ///< env/log/cwd fijados y preload en marcha; falta presentar la ventana
+    PN_ARRANQUE_EN_MARCHA = 2,     ///< front_ios_boot lanzó el hilo host
+    PN_ARRANQUE_TERMINADO = 3,     ///< peanuts_host_main volvió (el proceso debe terminar)
+    PN_ARRANQUE_ERROR = 4          ///< preparación rechazada; ver pn_arranque_mensaje()
+} pn_arranque_estado_t;
+
+typedef enum {
+    PN_ARRANQUE_OK = 0,
+    PN_ARRANQUE_ARGUMENTO_INVALIDO = -1,
+    PN_ARRANQUE_YA_PREPARADO = -2,   ///< un juego por proceso: ya hay uno preparado/en marcha
+    PN_ARRANQUE_NO_PREPARADO = -3,
+    PN_ARRANQUE_FALTA_ARCHIVO = -4   ///< pack/perfil/romfs no están donde se dijo
+} pn_arranque_resultado_t;
+
+/// Todo lo que el launcher (Swift) sabe del juego construido y el host
+/// necesita antes de cargar módulos. NULL = no fijar esa variable
+/// (salvo los obligatorios). Las rutas son absolutas salvo
+/// `romfs`, que es la especificación DM_ROMFS tal cual la acepta el
+/// host: carpeta, imagen .img, o `nup:`/`nsp:` (hle_fs.c).
+typedef struct {
+    const char *title_id;            ///< obligatorio, p. ej. "0100…"
+    const char *directorio_pack;     ///< obligatorio: argv[1] (main.patched.bin, pack.tsv…)
+    const char *romfs;               ///< obligatorio: DM_ROMFS
+    const char *ruta_perfil;         ///< obligatorio: DM_PROFILE_PATH (<titleID>.profile.bin)
+    const char *ruta_semilla;        ///< DM_PROFILE_SEED ("" si no hay, como Android)
+    const char *directorio_guardado; ///< DM_SAVE (se crea si falta)
+    const char *directorio_temporal; ///< DM_TEMP (se crea si falta)
+    const char *directorio_raiz;     ///< DM_ROOT (se crea si falta)
+    const char *directorio_aoc;      ///< DM_AOC_DIR (DLC; se crea si falta)
+    const char *ruta_claves;         ///< DM_NX_KEYS (prod.keys; solo arranque directo NSP/XCI)
+    const char *directorio_msl;      ///< DM_MSL_DIR (caché de librerías Metal del juego)
+    const char *ruta_mapa_shaders;   ///< DM_NVN_SHMAP (shader_map.tsv del pack/kit)
+    const char *directorio_fuentes;  ///< DM_FONT_DIR (fuentes compartidas de reserva)
+    const char *directorio_casa;     ///< HOME
+    const char *directorio_tmp;      ///< TMPDIR
+    const char *ruta_registro;       ///< log del host (stdout+stderr); NULL = no redirigir
+    const char *directorio_trabajo;  ///< cwd del proceso; NULL = no cambiar
+    const char *env_txt;             ///< líneas KEY=VALUE del jugador (global+juego+extra ya fusionadas); se aplican al final y ganan, salvo rutas protegidas y claves online
+    int hz_pantalla;                 ///< Hz máximos de la pantalla (maximumFramesPerSecond); 0 = desconocido. Solo se registra y se avisa si DM_PRESENT_HZ lo supera: el ritmo lo manda el env/perfil, como en Android
+} pn_arranque_params_t;
+
+/// Valida, copia, fija entorno/log/cwd y arranca la precarga del host
+/// (`dm_host_preload_start` con los mismos argumentos que luego recibe
+/// `peanuts_host_main`, como exige main.c). Desde que devuelve OK el
+/// proceso queda comprometido con ese juego: la precarga ya carga
+/// módulos en segundo plano y un fallo ahí es `die()` del host, con su
+/// línea en el log. Por eso la validación de archivos va antes.
+/// Llamar una sola vez por proceso, desde el hilo principal, justo
+/// antes de presentar la ventana del juego.
+pn_arranque_resultado_t pn_arranque_preparar(const pn_arranque_params_t *params,
+                                             char *error, size_t capacidad_error);
+
+pn_arranque_estado_t pn_arranque_estado(void);
+
+/// Estado en palabras, en español, listo para mostrar.
+const char *pn_arranque_estado_texto(void);
+
+/// Último motivo de rechazo/error en español ("" si no hay).
+const char *pn_arranque_mensaje(void);
+
+/// Código con el que volvió peanuts_host_main (válido en TERMINADO).
+int pn_arranque_codigo_salida(void);
+
+/// La ventana del juego: el DmRootVC de front_ios.m (CAMetalLayer +
+/// mando táctil + layout del original). Devuelve el UIViewController*
+/// como puntero opaco para no arrastrar UIKit a esta cabecera C; en
+/// Swift se recupera con Unmanaged. NULL si aún no está preparado
+/// (front_ios_boot_ok() sería 0 y DmRootVC mostraría el aviso de
+/// «sin archivos» en inglés del original en vez del juego).
+/// Cada llamada crea un controlador nuevo; el que se presente es el
+/// dueño de la capa Metal (g_layer) y no debe descartarse en marcha.
+void *pn_arranque_vista_raiz(void);
+
+/// Ciclo de vida de la escena, como el SceneDelegate de main.m:
+/// 0 resign active, 1 segundo plano, 2 primer plano, 3 activa.
+/// Va a front_ios_focus_event: foco Horizon (dm_focus_set), audio
+/// suspendido, reloj guest congelado, dm_gfx_suspend y guardado en la
+/// nube antes de que iOS suspenda. Sin ventana aún, front_ios lo
+/// ignora (g_layer NULL) y aquí queda registrado el último evento.
+void pn_arranque_evento_foco(int evento);
+
+/// Nota del launcher en el log del host, como Native.note de Android.
+void pn_arranque_nota(const char *linea);
+
+/// Hz que front_ios ha leído de la pantalla del juego
+/// (front_screen_max_fps; 60 en Low Power Mode, 0 hasta que la
+/// ventana existe). Es el dato que el display link de nvn_mtl.m usa
+/// para su preferredFrameRateRange (120 solo si la pantalla da 120).
+int pn_arranque_hz_pantalla(void);
+
+/// Parada segura: la salida limpia del host (dm_host_shutdown:
+/// suspende audio/gráficos, drena GPU y _exit(0) con red de 1,5 s).
+/// No vuelve. Sin juego en marcha devuelve PN_ARRANQUE_NO_PREPARADO
+/// y no mata nada. La confirmación «se pierde lo no guardado» es de
+/// la UI, como el diálogo del original.
+pn_arranque_resultado_t pn_arranque_parar(char *error, size_t capacidad_error);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* PEANUTS_ARRANQUE_HOST_H */
