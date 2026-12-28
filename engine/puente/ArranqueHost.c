@@ -53,6 +53,9 @@ static char *g_argv[3];          /* {"peanuts", <pack>, NULL} */
 static int g_codigo_salida;
 static int g_ultimo_foco = -1;
 static _Atomic int g_hilo_lanzado;
+static _Atomic int g_preparando;   /* una preparación a la vez: dos llamadas
+                                    * concurrentes pasaban ambas el chequeo de
+                                    * estado y precargaban dos veces */
 
 static void escribir_error(char *error, size_t capacidad, const char *texto) {
     if (error == NULL || capacidad == 0) return;
@@ -67,7 +70,10 @@ static pn_arranque_resultado_t rechazar(pn_arranque_resultado_t codigo,
                                         char *error, size_t capacidad) {
     pthread_mutex_lock(&g_mu);
     if (g_estado == PN_ARRANQUE_SIN_PREPARAR) g_estado = PN_ARRANQUE_ERROR;
-    snprintf(g_mensaje, sizeof g_mensaje, "%s", motivo);
+    /* Con un juego preparado/en marcha el mensaje es suyo: un rechazo
+     * posterior no debe convertirse en el aviso de front_ios. */
+    if (g_estado == PN_ARRANQUE_ERROR)
+        snprintf(g_mensaje, sizeof g_mensaje, "%s", motivo);
     pthread_mutex_unlock(&g_mu);
     fprintf(stderr, "[arranque] rechazado: %s\n", motivo);
     escribir_error(error, capacidad, motivo);
@@ -134,7 +140,10 @@ static int clave_protegida(const char *clave) {
         "DM_GUEST_VULKAN", "HOME",
         "DM_PROFILE_PATH", "DM_PROFILE_SEED", "DM_PROFILE_PAIRS",
         "DM_PROFILE_PROGRAMS", "DM_PROFILE_MANIFEST",
-        "DM_NX_KEYS", "DM_MSL_DIR", "DM_NVN_SHMAP", "DM_FONT_DIR",
+        "DM_NX_KEYS", "DM_MSL_DIR", "DM_NVN_SHMAP",
+        /* DM_FONT_DIR no: en el original la línea del jugador gana a
+         * la del launcher (GameFonts/GameActivity), y es su vía para
+         * poner sus fuentes compartidas. */
         "TMPDIR",
     };
     for (size_t i = 0; i < sizeof protegidas / sizeof *protegidas; i++)
@@ -245,8 +254,8 @@ static int abrir_registro(const char *ruta) {
     return 0;
 }
 
-pn_arranque_resultado_t pn_arranque_preparar(const pn_arranque_params_t *p,
-                                             char *error, size_t capacidad_error) {
+static pn_arranque_resultado_t preparar_interno(const pn_arranque_params_t *p,
+                                                char *error, size_t capacidad_error) {
     char motivo[512];
     if (!p)
         return rechazar(PN_ARRANQUE_ARGUMENTO_INVALIDO,
@@ -255,7 +264,12 @@ pn_arranque_resultado_t pn_arranque_preparar(const pn_arranque_params_t *p,
     pthread_mutex_lock(&g_mu);
     pn_arranque_estado_t estado = g_estado;
     pthread_mutex_unlock(&g_mu);
-    if (estado == PN_ARRANQUE_PREPARADO || estado == PN_ARRANQUE_EN_MARCHA)
+    /* TERMINADO también: el host no se rearranca en el mismo proceso
+     * (estado residual de módulos/env/señales entre títulos); el hilo
+     * del host sale del proceso tras terminar, pero entre el retorno
+     * y el _exit no debe colarse una segunda preparación. */
+    if (estado == PN_ARRANQUE_PREPARADO || estado == PN_ARRANQUE_EN_MARCHA ||
+        estado == PN_ARRANQUE_TERMINADO)
         return rechazar(PN_ARRANQUE_YA_PREPARADO,
                         "Ya hay un juego preparado en este proceso: el host "
                         "corre un juego por proceso, como en Android. Cierra "
@@ -368,19 +382,25 @@ pn_arranque_resultado_t pn_arranque_preparar(const pn_arranque_params_t *p,
         fprintf(stderr, "[arranque] aviso: chdir %s: %s\n",
                 p->directorio_trabajo, strerror(errno));
 
+    /* strdup antes de comprometer el estado: si falla, el estado no
+     * debe quedar PREPARADO con argv a NULL (front_ios_boot_ok diría
+     * que sí y el host arrancaría con un argumento nulo). */
+    char *argv0 = strdup("peanuts"), *argv1 = strdup(p->directorio_pack);
+    if (!argv0 || !argv1) {
+        free(argv0); free(argv1);
+        return rechazar(PN_ARRANQUE_ARGUMENTO_INVALIDO,
+                        "Sin memoria para preparar el arranque.",
+                        error, capacidad_error);
+    }
     pthread_mutex_lock(&g_mu);
     free(g_argv[0]);
     free(g_argv[1]);
-    g_argv[0] = strdup("peanuts");
-    g_argv[1] = strdup(p->directorio_pack);
+    g_argv[0] = argv0;
+    g_argv[1] = argv1;
     g_argv[2] = NULL;
     g_estado = PN_ARRANQUE_PREPARADO;
     g_mensaje[0] = '\0';
     pthread_mutex_unlock(&g_mu);
-    if (!g_argv[0] || !g_argv[1])
-        return rechazar(PN_ARRANQUE_ARGUMENTO_INVALIDO,
-                        "Sin memoria para preparar el arranque.",
-                        error, capacidad_error);
 
     /* Precarga en segundo plano con los mismos argumentos que luego
      * recibe peanuts_host_main (main.c lo exige item a item): carga
@@ -391,6 +411,17 @@ pn_arranque_resultado_t pn_arranque_preparar(const pn_arranque_params_t *p,
                     "presenta la ventana del juego\n");
     escribir_error(error, capacidad_error, "");
     return PN_ARRANQUE_OK;
+}
+
+pn_arranque_resultado_t pn_arranque_preparar(const pn_arranque_params_t *p,
+                                             char *error, size_t capacidad_error) {
+    if (atomic_exchange(&g_preparando, 1))
+        return rechazar(PN_ARRANQUE_YA_PREPARADO,
+                        "Ya se está preparando un juego en este proceso.",
+                        error, capacidad_error);
+    pn_arranque_resultado_t r = preparar_interno(p, error, capacidad_error);
+    atomic_store(&g_preparando, 0);
+    return r;
 }
 
 pn_arranque_estado_t pn_arranque_estado(void) {

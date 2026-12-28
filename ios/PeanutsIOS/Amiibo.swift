@@ -49,7 +49,24 @@ struct AmiiboColeccionView: View {
                      + "virtual, por software: no hay NFC de consola que fingir. "
                      + "Las fotos, si las enciendes, se bajan de AmiiboAPI "
                      + "cuando una página las muestra y se guardan; sin "
-                     + "encenderlas no se baja nada.")
+                     + "encenderlas no se baja nada."
+                     + (amiiboEncendidoEnAlgunSitio ? ""
+                        : " Con amiibo apagado en todas partes no se "
+                          + "baja ninguna foto aunque el interruptor "
+                          + "esté encendido, como en el original."))
+                    .font(.caption).foregroundStyle(.secondary)
+                Picker("Cuando un juego busca un amiibo",
+                       selection: $tienda.superficie.amiiboCuando) {
+                    Text("Sugerir uno de los míos").tag(0)
+                    Text("Solo encender la pestaña").tag(1)
+                    Text("Colocar el último al momento").tag(2)
+                }
+                Text("Sugerir enseña una tarjeta sobre el juego tras "
+                     + "un momento buscando; el juego sigue buscando "
+                     + "hasta que colocas uno o deja de buscar. En iOS "
+                     + "esta elección se guarda pero aún no tiene "
+                     + "efecto: la tarjeta en el juego todavía no la "
+                     + "lee (sin efecto en iOS).")
                     .font(.caption).foregroundStyle(.secondary)
             }
             Section("Tu colección") {
@@ -128,11 +145,14 @@ struct AmiiboColeccionView: View {
                 let accediendo = url.startAccessingSecurityScopedResource()
                 defer { if accediendo { url.stopAccessingSecurityScopedResource() } }
                 if let datos = try? Data(contentsOf: url),
-                   datos.count <= 5 * 1024 * 1024 {
-                    tienda.guardarFotoUsuario(id: "amiibo-" + amiibo.id, datos: datos)
-                    if let i = tienda.superficie.amiibos
-                        .firstIndex(where: { $0.id == amiibo.id }) {
-                        tienda.superficie.amiibos[i].tieneFoto = true
+                   datos.count <= 5 * 1024 * 1024,
+                   UIImage(data: datos) != nil {
+                    if guardarFotoVerificada(datos, de: amiibo) {
+                        aviso = nil
+                    } else {
+                        aviso = "La foto no se pudo guardar en el "
+                            + "iPhone: no se ha marcado como foto "
+                            + "del amiibo."
                     }
                 } else {
                     aviso = "Esa imagen no se pudo leer o pesa más de 5 MB."
@@ -140,17 +160,27 @@ struct AmiiboColeccionView: View {
                 fotoPara = nil
             } else {
                 var importados = 0
+                var yaEstaban = 0
                 var rechazados: [String] = []
                 for url in urls {
-                    if importar(url) { importados += 1 }
-                    else { rechazados.append(url.lastPathComponent) }
+                    switch importar(url) {
+                    case .nuevo: importados += 1
+                    case .yaEstaba: yaEstaban += 1
+                    case .rechazado:
+                        rechazados.append(url.lastPathComponent)
+                    }
                 }
                 if !rechazados.isEmpty {
                     aviso = "No son volcados de amiibo que se puedan leer: "
                         + rechazados.joined(separator: ", ")
                         + ". Un .bin de amiibo tiene 532, 540 o 572 bytes."
-                } else if importados > 0 {
-                    aviso = "\(importados) amiibo importado(s) a tu colección."
+                } else if importados > 0 || yaEstaban > 0 {
+                    aviso = "\(importados) amiibo importado(s) a tu "
+                        + "colección."
+                        + (yaEstaban > 0
+                           ? " \(yaEstaban) ya estaba(n): no se ha "
+                               + "duplicado ni reemplazado su área."
+                           : "")
                 }
             }
         }
@@ -160,17 +190,46 @@ struct AmiiboColeccionView: View {
         } message: { Text(aviso ?? "") }
     }
 
+    /// Guarda la foto y solo marca tieneFoto si la escritura
+    /// en disco se verifica byte a byte (el mismo archivo que
+    /// escribe la Tienda), como la foto de usuario: sin foto
+    /// fingida que desaparece al reabrir.
+    private func guardarFotoVerificada(_ datos: Data,
+                                       de amiibo: AmiiboVirtual) -> Bool {
+        let clave = "amiibo-" + amiibo.id
+        tienda.guardarFotoUsuario(id: clave, datos: datos)
+        let carpeta = FileManager.default.urls(
+            for: .applicationSupportDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("fotos-usuarios", isDirectory: true)
+        let archivo = carpeta?.appendingPathComponent(clave + ".img")
+        let enDisco = archivo.flatMap { try? Data(contentsOf: $0) }
+        let indice = tienda.superficie.amiibos
+            .firstIndex { $0.id == amiibo.id }
+        guard enDisco == datos, let indice else {
+            tienda.borrarFotoUsuario(id: clave)
+            if let indice {
+                tienda.superficie.amiibos[indice].tieneFoto = false
+            }
+            return false
+        }
+        tienda.superficie.amiibos[indice].tieneFoto = true
+        return true
+    }
+
     /// Importa un .bin: ID y UID de AmiiboBin, nombre y serie de la
     /// tabla, área si el volcado venía descifrado. El mismo ID y UID
     /// es el mismo amiibo: no se duplica ni se reemplaza su área.
-    private func importar(_ url: URL) -> Bool {
+    private enum ResultadoImportar { case nuevo, yaEstaba, rechazado }
+
+    private func importar(_ url: URL) -> ResultadoImportar {
         let accediendo = url.startAccessingSecurityScopedResource()
         defer { if accediendo { url.stopAccessingSecurityScopedResource() } }
         guard let datos = try? Data(contentsOf: url), datos.count <= 1024,
-              let volcado = AmiiboBase.leerVolcado(datos) else { return false }
+              let volcado = AmiiboBase.leerVolcado(datos)
+        else { return .rechazado }
         if tienda.superficie.amiibos.contains(where: {
             $0.amiiboID == volcado.id && $0.uid == volcado.uid
-        }) { return true }
+        }) { return .yaEstaba }
         let entrada = AmiiboBase.entrada(id: volcado.id)
         var amiibo = AmiiboVirtual(
             nombre: entrada.titulo,
@@ -185,7 +244,7 @@ struct AmiiboColeccionView: View {
         amiibo.areaAccess = volcado.areaAccess
         amiibo.areaHex = volcado.areaHex
         tienda.superficie.amiibos.append(amiibo)
-        return true
+        return .nuevo
     }
 
     /// De la lista a tu colección: un segundo toque del mismo amiibo
@@ -356,6 +415,16 @@ struct AmiiboColeccionView: View {
         for id in borrados {
             tienda.borrarFotoUsuario(id: "amiibo-" + id)
         }
+        // Su carpeta propia (áreas que el juego guardó) se va
+        // con él, como AmiiboStore.remove: si no, reimportar
+        // el mismo .bin resucitaba datos de un amiibo borrado.
+        for indice in indices {
+            let amiibo = tienda.superficie.amiibos[indice]
+            if let id = amiibo.amiiboID, let uid = amiibo.uid,
+               let carpeta = AmiiboBase.carpetaPropia(id: id, uid: uid) {
+                try? FileManager.default.removeItem(at: carpeta)
+            }
+        }
         for (juegoID, amiiboID) in tienda.superficie.amiiboPorJuego
         where borrados.contains(amiiboID) {
             sincronizarAjuste(juegoID: juegoID, nombre: nil)
@@ -383,7 +452,12 @@ struct FotoAmiibo: View {
             }
         }
         .frame(width: 36, height: 36)
-        .task(id: amiiboID) {
+        .task(id: amiiboID + (encendido ? "-on" : "-off")) {
+            // Al encender amiibo/fotos la tarea se relanza (con
+            // id solo amiiboID no lo hacía y la foto nunca
+            // llegaba); al cambiar de amiibo no se enseña la
+            // foto del anterior mientras baja la suya.
+            datos = nil
             datos = await AmiiboBase.foto(id: amiiboID,
                                           amiiboEncendido: encendido)
         }

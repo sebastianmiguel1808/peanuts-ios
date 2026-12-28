@@ -220,14 +220,19 @@ size_t pn_motor_registro(char *buffer, size_t capacidad) {
 }
 
 /* ---- Sonda JIT/memoria ----
- * mmap RW -> escribir un `ret` -> mprotect RX -> invalidar icache ->
- * ejecutar; aparte, alias vm_remap RW del mismo contenido. Cada paso
- * deja veredicto: si mprotect se deniega no se ejecuta nada, y la
+ * mmap RW -> escribir una función generada (mov w0,#42; ret) ->
+ * mprotect RX -> invalidar icache -> ejecutarla y comprobar el 42;
+ * aparte, alias vm_remap RW del mismo contenido. Cada paso deja
+ * veredicto: si mprotect se deniega no se ejecuta nada, y la
  * ejecución va tras sigsetjmp con manejadores de SIGBUS/SIGSEGV para
  * que un fallo al ejecutar sea un veredicto, no la muerte del proceso
  * (un SIGKILL de firma de código no se puede interceptar, pero ese
  * camino lo corta antes el mprotect denegado). La sonda se serializa
- * con su propio mutex por los manejadores de señal. */
+ * con su propio mutex por los manejadores de señal, y su resultado
+ * ejecutable se cachea: repetirla con el juego en marcha sustituiría
+ * los manejadores de crash/dirty del host durante la ventana de la
+ * prueba, y un fallo de otro hilo caería en el manejador de la sonda.
+ * La memoria sí se remide en cada llamada. */
 static pthread_mutex_t g_sonda_mu = PTHREAD_MUTEX_INITIALIZER;
 static sigjmp_buf g_sonda_salto;
 static volatile sig_atomic_t g_sonda_armada;
@@ -250,6 +255,10 @@ static void sonda_detalle(pn_motor_sonda_t *s, const char *motivo) {
              motivo ? motivo : "");
 }
 
+static int g_sonda_cache_ok;
+static pn_motor_sonda_t g_sonda_cache;
+static char g_sonda_cache_motivo[160];
+
 pn_motor_resultado_t pn_motor_sonda(pn_motor_sonda_t *salida) {
     if (!salida) return PN_MOTOR_ARGUMENTO_INVALIDO;
     memset(salida, 0, sizeof *salida);
@@ -260,7 +269,21 @@ pn_motor_resultado_t pn_motor_sonda(pn_motor_sonda_t *salida) {
     long pg = sysconf(_SC_PAGESIZE);
     size_t pagina = pg > 0 ? (size_t)pg : 16384;
 
-    /* 1) mmap RW + escribir ret + mprotect RX + icache + ejecutar. */
+    if (g_sonda_cache_ok) {
+        /* Solo se cachea el veredicto ejecutable (JIT + alias): la
+         * memoria de abajo se remide siempre. */
+        salida->mmap_rw = g_sonda_cache.mmap_rw;
+        salida->mprotect_rx = g_sonda_cache.mprotect_rx;
+        salida->ejecutar = g_sonda_cache.ejecutar;
+        salida->alias_rw = g_sonda_cache.alias_rw;
+        snprintf(motivo, sizeof motivo, "%s", g_sonda_cache_motivo);
+        goto memoria;
+    }
+
+    /* 1) mmap RW + función generada + mprotect RX + icache + ejecutar
+     * y comprobar su retorno: un `ret` pelado también «funcionaría»
+     * si la página contuviera ceros interpretados o no se hubiera
+     * escrito de verdad; el 42 prueba escritura, sellado e icache. */
     uint8_t *p = mmap(NULL, pagina, PROT_READ | PROT_WRITE,
                       MAP_PRIVATE | MAP_ANON, -1, 0);
     if (p == MAP_FAILED) {
@@ -269,10 +292,11 @@ pn_motor_resultado_t pn_motor_sonda(pn_motor_sonda_t *salida) {
     } else {
         salida->mmap_rw = 1;
 #if defined(__aarch64__)
-        uint32_t ret = 0xd65f03c0u;   /* ret */
-        memcpy(p, &ret, sizeof ret);
+        uint32_t fn[2] = {0x52800540u, 0xd65f03c0u};   /* mov w0,#42; ret */
+        memcpy(p, fn, sizeof fn);
 #elif defined(__x86_64__)
-        p[0] = 0xc3;                  /* ret */
+        uint8_t fn[6] = {0xb8, 42, 0, 0, 0, 0xc3};     /* mov eax,42; ret */
+        memcpy(p, fn, sizeof fn);
 #else
         snprintf(motivo, sizeof motivo,
                  "arquitectura sin `ret` conocido para la sonda");
@@ -297,8 +321,12 @@ pn_motor_resultado_t pn_motor_sonda(pn_motor_sonda_t *salida) {
             sigaction(SIGSEGV, &sa, &vieja_segv);
             g_sonda_armada = 1;
             if (sigsetjmp(g_sonda_salto, 1) == 0) {
-                ((void (*)(void))(void *)p)();
-                salida->ejecutar = 1;
+                int valor = ((int (*)(void))(void *)p)();
+                salida->ejecutar = valor == 42;
+                if (!salida->ejecutar)
+                    snprintf(motivo, sizeof motivo,
+                             "la función generada devolvió %d, no 42: "
+                             "la página RX no contiene lo escrito", valor);
             } else {
                 snprintf(motivo, sizeof motivo,
                          "ejecutar la página RX falló con señal: "
@@ -337,6 +365,11 @@ pn_motor_resultado_t pn_motor_sonda(pn_motor_sonda_t *salida) {
         snprintf(motivo, sizeof motivo, "alias vm_remap RW no disponible");
 #endif
 
+    g_sonda_cache = *salida;
+    snprintf(g_sonda_cache_motivo, sizeof g_sonda_cache_motivo, "%s", motivo);
+    g_sonda_cache_ok = 1;
+
+memoria:
     /* 3) Memoria: disponible antes de que el sistema mate el proceso
      * y huella física actual. */
 #if defined(__APPLE__) && !TARGET_OS_OSX

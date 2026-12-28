@@ -56,6 +56,12 @@ struct JuegoView: View {
         .fullScreenCover(isPresented: $jugando) {
             VentanaJuegoView()
         }
+        .onChange(of: jugando) { _, ahora in
+            // Al cerrar la ventana, la sesión se guarda entera;
+            // si el proceso muere con el juego, queda lo
+            // guardado cada 15 s (TiempoJugado).
+            if !ahora { TiempoJugado.compartido.detener() }
+        }
         .alert("Construir igualmente", isPresented: $confirmarConstruirIgualmente) {
             Button("Cancelar", role: .cancel) {}
             Button("Construir igualmente") {
@@ -68,9 +74,12 @@ struct JuegoView: View {
 
     private var mensajeVersionNoProbada: String {
         guard let juego else { return "" }
+        let probada = juego.catalogo.versiones.isEmpty
+            ? "no hay una versión probada registrada"
+            : "la probada es "
+                + juego.catalogo.versiones.joined(separator: ", ")
         return "Tu copia es la versión \(juego.versionDetectada ?? "desconocida") y "
-            + "la probada es \(juego.catalogo.versiones.joined(separator: ", ")). "
-            + "Puede que no arranque o que dibuje mal."
+            + "\(probada). Puede que no arranque o que dibuje mal."
     }
 
     // MARK: Cabecera y Jugar
@@ -95,7 +104,9 @@ struct JuegoView: View {
                     .font(.subheadline)
                     .foregroundStyle(tema.texto2)
                 if juego.tiempoJugadoSegundos > 0 {
-                    Text("Jugado: \(textoTiempo(juego.tiempoJugadoSegundos))")
+                    // PlayTime.line: total y última vez.
+                    Text("Jugado: \(textoTiempo(juego.tiempoJugadoSegundos))"
+                         + textoUltimaVez(juego))
                         .font(.caption)
                         .foregroundStyle(tema.texto2)
                 }
@@ -109,6 +120,16 @@ struct JuegoView: View {
 
     private func botonJugar(_ juego: JuegoBiblioteca) -> some View {
         HStack(spacing: 12) {
+            if !juego.tienePerfil {
+                // Sin perfil no hay Construir que ofrecer, como
+                // el original: solo Partidas y Almacenamiento.
+                Label("Sin perfil todavía", systemImage: "hammer")
+                    .font(.headline)
+                    .foregroundStyle(tema.texto2)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 14)
+                    .background(tema.tinte, in: Capsule())
+            } else {
             Button {
                 accionPrincipal(juego)
             } label: {
@@ -125,6 +146,7 @@ struct JuegoView: View {
                     .font(.subheadline.bold())
                     .foregroundStyle(tema.acento)
             }
+            }
         }
     }
 
@@ -133,23 +155,59 @@ struct JuegoView: View {
     /// presenta la ventana del juego; si algo falta, el aviso dice qué.
     private func accionPrincipal(_ juego: JuegoBiblioteca) {
         if juego.estaListo {
+            // Mods, trucos y companion se sincronizan antes de
+            // leer el entorno: overlay DM_ROMFS_OVERLAY, DM_CHEATS
+            // y PN_COMPANION=off salen de lo activado ahora, no de
+            // la última visita a cada pantalla.
+            _ = ModsYTrucosAplicados.sincronizarMods(
+                tienda: tienda, juegoID: juego.id)
+            _ = ModsYTrucosAplicados.sincronizarTrucos(
+                tienda: tienda, juegoID: juego.id)
+            _ = CompanionRuntime.sincronizarLineaArranque(
+                tienda: tienda, juegoID: juego.id)
+            let juegoFresco = tienda.biblioteca.first {
+                $0.id == juego.id
+            } ?? juego
+            // Local es solo LAN: ninguna línea manual de internet
+            // (DM_COOP_INTERNET/ROOM/RELAY) llega al arranque; las
+            // del arranque armado ya emiten internet apagado.
+            let entornoExtra = juegoFresco.ajustes.entornoExtra
+                .split(separator: "\n").map(String.init)
+                .filter { linea in
+                    let limpia = linea.trimmingCharacters(
+                        in: .whitespaces)
+                    return !limpia.hasPrefix("DM_COOP_INTERNET=")
+                        && !limpia.hasPrefix("DM_COOP_ROOM=")
+                        && !limpia.hasPrefix("DM_COOP_RELAY=")
+                }.joined(separator: "\n")
             let env: String = CatalogoInterruptores.fusionando(
-                entornoExtra: juego.ajustes.entornoExtra,
+                entornoExtra: entornoExtra,
                 sobre: CatalogoInterruptores.envTxt(
                     global: tienda.ajustes.interruptoresGlobales,
-                    juego: juego.ajustes.interruptores),
-                amiibo: juego.ajustes.amiiboEfectivo(
-                    global: tienda.ajustes.amiiboGlobal))
+                    juego: juegoFresco.ajustes.interruptores),
+                amiibo: juegoFresco.ajustes.amiiboEfectivo(
+                    global: tienda.ajustes.amiiboGlobal),
+                titleID: juegoFresco.catalogo.titleID)
+            // Hora concreta, CRT y DRS por rango antes de las
+            // líneas del jugador, que ganan (settingsEnv).
+            let envParidad: String = (
+                LineasArranqueParidad.lineas(
+                    juego: juegoFresco.ajustes, global: tienda.ajustes)
+                + [env]).filter { !$0.isEmpty }
+                .joined(separator: "\n")
             let resultado = ArranqueJuego.preparar(
-                juego: juego,
+                juego: juegoFresco,
                 carpetaJuegos: tienda.urlCarpetaJuegosParaJugar(),
-                envTxt: env,
+                envTxt: envParidad,
                 ajustesGlobales: tienda.ajustes,
                 lineasLocal: LocalRed.lineasEntornoArmado(
                     local: tienda.superficie.local,
                     trucos: tienda.superficie.trucos,
-                    juegoID: juego.id))
+                    juegoID: juegoFresco.id))
             if resultado.correcto {
+                // El tiempo jugado empieza a contar con el
+                // juego en pantalla (TiempoJugado, PlayTime).
+                TiempoJugado.compartido.empezar(juegoID: juegoFresco.id)
                 jugando = true
             } else {
                 aviso = resultado.mensaje
@@ -171,7 +229,8 @@ struct JuegoView: View {
                 global: tienda.ajustes.interruptoresGlobales,
                 juego: juego.ajustes.interruptores),
             amiibo: juego.ajustes.amiiboEfectivo(
-                global: tienda.ajustes.amiiboGlobal))
+                global: tienda.ajustes.amiiboGlobal),
+            titleID: juego.catalogo.titleID)
         _ = PuenteMotor.aplicarEnv(titleID: juego.catalogo.titleID,
                                   envTxt: env)
         if let motivo = ConstructorJuego.compartido.construir(
@@ -201,13 +260,14 @@ struct JuegoView: View {
             Area(titulo: "Partidas", icono: "externaldrive",
                  subtitulo: "Copia, restaurar, importar"),
             Area(titulo: "Opciones del juego", icono: "slider.horizontal.3",
-                 subtitulo: juego.ajustes.idiomaJuego ?? "Idioma de la consola"),
+                 subtitulo: juego.ajustes.idiomaJuego.map(IdiomasConsola.nombre)
+                    ?? "Idioma de la consola"),
             Area(titulo: "Controles", icono: "gamecontroller",
                  subtitulo: juego.ajustes.controlesTactiles
                     ? "Táctiles activados" : "Solo mando"),
             Area(titulo: "amiibo", icono: "figure.stand",
                  subtitulo: juego.ajustes.amiiboVirtual ?? "Sin amiibo virtual"),
-            Area(titulo: "Companion", icono: "rectangle.on.rectangle",
+            Area(titulo: "Pantalla compañera", icono: "rectangle.on.rectangle",
                  subtitulo: juego.ajustes.panelCompanion
                     ? "Panel en el juego" : "Oculto"),
             Area(titulo: "Construir", icono: "hammer",
@@ -229,7 +289,11 @@ struct JuegoView: View {
     }
 
     private func subtituloGraficos(_ juego: JuegoBiblioteca) -> String {
-        let modo = (juego.ajustes.modoConsola ?? tienda.ajustes.modoConsolaGlobal).rawValue
+        // Sin elección en ningún sitio manda el perfil, no
+        // Sobremesa: se dice tal cual.
+        let modo = juego.ajustes.modoConsola?.rawValue
+            ?? tienda.ajustes.modoConsolaGlobalEleccion?.rawValue
+            ?? "El de cada juego"
         let escala = juego.ajustes.escalaResolucion ?? tienda.ajustes.escalaResolucionGlobal
         return "\(modo) · \(String(format: "%.2gx", locale: Locale(identifier: "es_ES"), escala))"
     }
@@ -299,7 +363,7 @@ struct JuegoView: View {
         case "Opciones del juego": AreaOpciones(juegoID: juego.id)
         case "Controles": AreaControles(juegoID: juego.id)
         case "amiibo": AreaAmiibo(juegoID: juego.id)
-        case "Companion": AreaCompanion(juegoID: juego.id)
+        case "Pantalla compañera": AreaCompanion(juegoID: juego.id)
         case "Construir": AreaConstruir(juegoID: juego.id)
         case "Archivos": AreaArchivos(juegoID: juego.id)
         case "Ayuda": AreaAyuda(juegoID: juego.id)
@@ -309,11 +373,21 @@ struct JuegoView: View {
     }
 }
 
+/// «Menos de un minuto», «42 min», «3 h 5 min», «120 h»
+/// (PlayLedger.text, en español; TiempoJugado.texto).
 func textoTiempo(_ segundos: Int) -> String {
-    let horas = segundos / 3600
-    let minutos = (segundos % 3600) / 60
-    if horas > 0 { return "\(horas) h \(minutos) min" }
-    return "\(minutos) min"
+    TiempoJugado.texto(segundos: segundos)
+}
+
+/// « · última vez 20 nov 2026» para la línea de jugado
+/// (PlayTime.line), o nada si nunca se jugó.
+func textoUltimaVez(_ juego: JuegoBiblioteca) -> String {
+    guard let ultimo = juego.ultimoJugado else { return "" }
+    let formato = DateFormatter()
+    formato.locale = Locale(identifier: "es_ES")
+    formato.dateStyle = .medium
+    formato.timeStyle = .none
+    return " · última vez \(formato.string(from: ultimo))"
 }
 
 // MARK: - Selector con «Predeterminado (…)» primero, como el original
@@ -388,33 +462,46 @@ struct AreaGraficos: View {
             }
             SelectorPredeterminado(
                 titulo: "Modo consola",
-                textoPredeterminado: tienda.ajustes.modoConsolaGlobal.rawValue,
+                textoPredeterminado: tienda.ajustes.modoConsolaGlobalEleccion?.rawValue
+                    ?? "El de cada juego",
                 opciones: AjustesJuego.ModoConsola.allCases.map { (valor: $0, texto: $0.rawValue) },
                 seleccion: ajustes.modoConsola)
             Section("Imagen") {
-                HStack {
-                    Text("Escala de resolución")
-                    Slider(value: Binding<Double>(
-                        get: { ajustes.wrappedValue.escalaResolucion
-                            ?? tienda.ajustes.escalaResolucionGlobal },
-                        set: { ajustes.wrappedValue.escalaResolucion = $0 }),
-                           in: 0.5...2.0, step: 0.25)
-                    Text(String(format: "%.2gx",
-                                locale: Locale(identifier: "es_ES"),
-                                ajustes.wrappedValue.escalaResolucion
-                                    ?? tienda.ajustes.escalaResolucionGlobal))
-                        .monospacedDigit()
+                // Pasos exactos del original, sin la posición
+                // 1,75 que el deslizador ofrecía y luego saltaba.
+                Picker("Escala de resolución", selection: Binding<Double>(
+                    get: { ajustes.wrappedValue.escalaResolucion
+                        ?? tienda.ajustes.escalaResolucionGlobal },
+                    set: { ajustes.wrappedValue.escalaResolucion = $0 })) {
+                    ForEach(EscalaResolucion.pasos, id: \.self) { paso in
+                        Text(paso == 1.0 ? "1x (el del juego)"
+                             : EscalaResolucion.texto(paso)).tag(paso)
+                    }
                 }
                 if ajustes.wrappedValue.escalaResolucion != nil {
                     Button("Predeterminado (\(String(format: "%.2gx", locale: Locale(identifier: "es_ES"), tienda.ajustes.escalaResolucionGlobal)))") {
                         ajustes.wrappedValue.escalaResolucion = nil
                     }
                 }
-                HStack {
-                    Text("Nitidez")
-                    Slider(value: ajustes.nitidez, in: 0...1)
+                Picker("Nitidez", selection: ajustes.nitidez) {
+                    ForEach(Array(Nitidez.pasos.enumerated()),
+                            id: \.offset) { _, paso in
+                        Text(paso.nombre).tag(paso.valor)
+                    }
                 }
             }
+            // Los 6 modos del original (CrtFilter.MODES), con
+            // «Predeterminado» primero: sin elección manda el
+            // global. Viaja como DM_VK_CRT; el present Metal
+            // aún no lo lee y no cambia la imagen.
+            SelectorPredeterminado(
+                titulo: "Filtro CRT",
+                textoPredeterminado: FiltroCRT.texto(
+                    tienda.ajustes.filtroCRTModo),
+                opciones: FiltroCRT.modos.enumerated().map {
+                    (valor: $0.offset, texto: $0.element)
+                },
+                seleccion: ajustes.filtroCRTModo)
             SelectorPredeterminado(
                 titulo: "Reescalador",
                 textoPredeterminado: tienda.ajustes.reescaladorGlobal.rawValue,
@@ -435,7 +522,7 @@ struct AreaGraficos: View {
                 titulo: "Límite de fps",
                 textoPredeterminado: tienda.ajustes.limiteFpsGlobal == 0
                     ? "El del juego" : "\(tienda.ajustes.limiteFpsGlobal)",
-                opciones: [(valor: 0, texto: "El del juego"), (valor: 30, texto: "30"),
+                opciones: [(valor: 0, texto: "El del juego"), (valor: 15, texto: "15"), (valor: 20, texto: "20"), (valor: 30, texto: "30"), (valor: 40, texto: "40"), (valor: 45, texto: "45"),
                            (valor: 60, texto: "60"),
                            (valor: 90, texto: "90 (experimental)"),
                            (valor: 120, texto: "120 (experimental)")],
@@ -443,10 +530,22 @@ struct AreaGraficos: View {
             Section("Velocidad") {
                 Toggle("Mantener 60 fps", isOn: ajustes.mantener60)
                 Toggle("Velocidad completa del juego", isOn: ajustes.velocidadCompleta)
-                Toggle("Resolución dinámica", isOn: Binding<Bool>(
-                    get: { ajustes.wrappedValue.resolucionDinamica
-                        ?? tienda.ajustes.resolucionDinamicaGlobal },
-                    set: { ajustes.wrappedValue.resolucionDinamica = $0 }))
+                // Por rango, como el original (Prefs.DRS): el
+                // tamaño de render más bajo, hasta el 100 %.
+                Picker("Resolución dinámica", selection: Binding<Int>(
+                    get: { ajustes.wrappedValue.resolucionDinamicaIndice
+                        ?? tienda.ajustes.resolucionDinamicaIndiceGlobal },
+                    set: { ajustes.wrappedValue.resolucionDinamicaIndice = $0 })) {
+                    ForEach(Array(ResolucionDinamica.minimos.enumerated()),
+                            id: \.offset) { indice, _ in
+                        Text(ResolucionDinamica.texto(indice)).tag(indice)
+                    }
+                }
+                if ajustes.wrappedValue.resolucionDinamicaIndice != nil {
+                    Button("Predeterminado (\(ResolucionDinamica.texto(tienda.ajustes.resolucionDinamicaIndiceGlobal)))") {
+                        ajustes.wrappedValue.resolucionDinamicaIndice = nil
+                    }
+                }
                 Toggle("Generación de fotogramas", isOn: ajustes.generacionFotogramas)
                 Text("Sin Lossless.dll en iOS: la generación de fotogramas se "
                      + "aplicará con el método de Metal cuando llegue el motor. "
@@ -478,14 +577,13 @@ struct AreaOpciones: View {
             SelectorPredeterminado(
                 titulo: "Idioma del juego",
                 textoPredeterminado: "El de la consola",
-                opciones: [(valor: "Español", texto: "Español"),
-                           (valor: "Inglés", texto: "Inglés"),
-                           (valor: "Francés", texto: "Francés"),
-                           (valor: "Japonés", texto: "Japonés")],
+                opciones: IdiomasConsola.lista.map {
+                    (valor: $0.0, texto: $0.1)
+                },
                 seleccion: ajustes.idiomaJuego)
             Section {
                 Toggle("Trucos", isOn: ajustes.trucosActivados)
-                Toggle("Link Play", isOn: ajustes.linkPlay)
+                Toggle("Juego enlazado", isOn: ajustes.linkPlay)
             }
             // Tri-estado del original: la elección de este juego
             // manda; sin elección, el interruptor global.
@@ -497,18 +595,23 @@ struct AreaOpciones: View {
                 opciones: [(valor: true, texto: "Activado en este juego"),
                            (valor: false, texto: "Apagado en este juego")],
                 seleccion: ajustes.amiiboEleccion)
-            SelectorPredeterminado(
-                titulo: "Hora del día",
-                textoPredeterminado: "La real",
-                opciones: [(valor: "Mañana", texto: "Mañana"),
-                           (valor: "Mediodía", texto: "Mediodía"),
-                           (valor: "Tarde", texto: "Tarde"),
-                           (valor: "Noche", texto: "Noche")],
-                seleccion: ajustes.horaDelDia)
+            Section {
+                // La hora del día es global y concreta en el
+                // original (TimeOfDay): no hay hora por juego
+                // ni presets de mañana/noche.
+                LabeledContent(
+                    "Hora del día",
+                    value: HoraConsola.etiqueta(
+                        tienda.ajustes.horaDelDiaGlobal))
+                Text("Se elige en Ajustes › Consola › Reloj: una fecha "
+                     + "y hora concretas o el reloj del teléfono, para "
+                     + "todos los juegos, como en el original.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             Section {
                 Text("Los interruptores propios del perfil de este juego "
                      + "aparecerán aquí con el motor, como en el original. "
-                     + "Idioma, trucos, amiibo, Link Play y hora se guardan "
+                     + "Idioma, trucos, amiibo y juego enlazado se guardan "
                      + "por juego; salvo amiibo (env.txt), el host aún no "
                      + "los lee al jugar.")
                     .font(.caption).foregroundStyle(.secondary)
@@ -528,23 +631,31 @@ struct AreaControles: View {
                 if ajustes.wrappedValue.controlesTactiles {
                     HStack {
                         Text("Opacidad")
-                        Slider(value: ajustes.opacidadControles, in: 0.45...1.0)
+                        Slider(value: ajustes.opacidadControles,
+                               in: 0.1...1.0, step: 0.05)
+                        Text("\(Int((ajustes.wrappedValue.opacidadControles * 100).rounded())) %")
+                            .monospacedDigit()
                     }
                 }
-                HStack {
-                    Text("Sensibilidad de movimiento")
-                    Slider(value: ajustes.sensibilidadMovimiento, in: 0.25...2.0)
+                // Pasos del original (Prefs.MOTION_PCT); las
+                // etiquetas Xbox ya no son una fila del original
+                // (quedan como interruptor avanzado DM_XBOX_LABELS).
+                Picker("Sensibilidad de movimiento",
+                       selection: ajustes.sensibilidadMovimiento) {
+                    ForEach(SensibilidadMovimiento.pasos, id: \.self) {
+                        Text(SensibilidadMovimiento.texto($0)).tag($0)
+                    }
                 }
-                Toggle("Etiquetas Xbox", isOn: ajustes.etiquetasXbox)
             }
             Section("Mando en pantalla") {
                 NavigationLink("Editar disposición táctil") {
                     EditorTactilView(juegoID: juegoID)
                 }
                 Text("Cada botón por separado: arrastrar, tamaño, opacidad, "
-                     + "color y ocultar, como el editor del original. "
-                     + "Vibración, opacidad, movimiento y etiquetas Xbox se "
-                     + "guardan por juego; el host aún no los lee al jugar.")
+                     + "color y ocultar, como el editor del original. La "
+                     + "disposición guardada se dibuja y se toca sobre el "
+                     + "juego real; vibración y movimiento van en vivo y "
+                     + "la opacidad multiplica la de la disposición.")
                     .font(.caption).foregroundStyle(.secondary)
             }
             Section("Asignación de botones") {
@@ -596,31 +707,50 @@ struct AreaCompanion: View {
     @State private var aviso: String?
     @State private var catalogo: [CompanionRuntime.EntradaCatalogo]?
     @State private var trabajando = false
+    @State private var instalado: CompanionRuntime.InstaladoEnDisco?
+    @State private var estadoLinea: String?
 
     var body: some View {
-        AreaBase(juegoID: juegoID, titulo: "Companion") { _, ajustes in
+        AreaBase(juegoID: juegoID, titulo: "Pantalla compañera") { _, ajustes in
             Section {
+                // Desde el disco, no desde el registro guardado:
+                // si se borró a mano o se instaló fuera, manda
+                // lo que hay en packs/peanuts.
                 LabeledContent("Companion instalado",
-                               value: ajustes.wrappedValue.companionPaquete
-                                   ?? "Ninguno todavía")
+                               value: instalado?.texto
+                                   ?? "Ninguno en disco")
+                if instalado == nil,
+                   let registro = ajustes.wrappedValue.companionPaquete {
+                    Text("El registro guardado decía «\(registro)», "
+                         + "pero en disco no está: no se cargará nada.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 Button("Instalar companion desde archivo (.dsmod.zip)") {
                     instalando = true
                 }
                 .disabled(trabajando)
-                if ajustes.wrappedValue.companionPaquete != nil {
+                if instalado != nil
+                    || ajustes.wrappedValue.companionPaquete != nil {
                     Button("Quitar companion", role: .destructive) {
-                        CompanionRuntime.quitar(titleID: juegoID)
-                        ajustes.wrappedValue.companionPaquete = nil
-                        ajustes.wrappedValue.companionBookmark = nil
-                        aviso = "Companion quitado. El panel mostrará "
-                            + "las estadísticas, como sin companion."
+                        quitarCompanion(ajustes)
                     }
                 }
                 Toggle("Mostrar el companion", isOn: ajustes.panelCompanion)
-                Picker("Qué muestra", selection: ajustes.companionMuestra) {
-                    ForEach(["Automático", "Mapa", "Equipo", "Objetos", "Misiones",
-                             "Estadísticas"], id: \.self) { Text($0).tag($0) }
+                    .onChange(of: ajustes.wrappedValue.panelCompanion) {
+                        _, _ in
+                        estadoLinea = CompanionRuntime
+                            .sincronizarLineaArranque(
+                                tienda: tienda, juegoID: juegoID)
+                    }
+                if let estadoLinea {
+                    Text(estadoLinea)
+                        .font(.caption).foregroundStyle(.secondary)
                 }
+                Text("Qué muestra el panel lo decide el paquete del "
+                     + "companion, como en el original; no hay un "
+                     + "selector de mapa/equipo que la app pueda "
+                     + "imponerle.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
             Section("Catálogo de companions") {
                 if let catalogo {
@@ -675,14 +805,51 @@ struct AreaCompanion: View {
         }
         .fileImporter(isPresented: $instalando, allowedContentTypes: [.item, .zip],
                       allowsMultipleSelection: false) { resultado in
-            guard case .success(let urls) = resultado, let url = urls.first
-            else { return }
-            instalarArchivo(url)
+            switch resultado {
+            case .success(let urls):
+                if let url = urls.first {
+                    instalarArchivo(url)
+                } else {
+                    aviso = "El selector no devolvió ningún archivo. "
+                        + "Inténtalo de nuevo."
+                }
+            case .failure(let error):
+                aviso = mensajeErrorSelector(error,
+                                             que: "el companion")
+            }
         }
-        .alert("Companion", isPresented: Binding(
+        .alert("Pantalla compañera", isPresented: Binding(
                     get: { aviso != nil }, set: { if !$0 { aviso = nil } })) {
             Button("Vale", role: .cancel) {}
         } message: { Text(aviso ?? "") }
+        .onAppear { refrescar() }
+    }
+
+    private func refrescar() {
+        instalado = CompanionRuntime.instaladoEnDisco(titleID: juegoID)
+        estadoLinea = CompanionRuntime.sincronizarLineaArranque(
+            tienda: tienda, juegoID: juegoID)
+    }
+
+    /// Quitar veraz: el registro solo se limpia si en disco ya
+    /// no queda companion (quitado ahora o ausente de antes); si
+    /// la carpeta sigue ahí, se dice y el registro se queda.
+    private func quitarCompanion(_ ajustes: Binding<AjustesJuego>) {
+        let quitadas = CompanionRuntime.quitar(titleID: juegoID)
+        instalado = CompanionRuntime.instaladoEnDisco(titleID: juegoID)
+        if quitadas < 0 || instalado != nil {
+            aviso = "No se pudo quitar el companion: su carpeta "
+                + "sigue en packs/peanuts. El registro no se ha "
+                + "limpiado."
+            return
+        }
+        ajustes.wrappedValue.companionPaquete = nil
+        ajustes.wrappedValue.companionBookmark = nil
+        aviso = quitadas > 0
+            ? "Companion quitado de disco. El panel mostrará las "
+              + "estadísticas, como sin companion."
+            : "En disco no había companion que quitar; el registro "
+              + "guardado se ha limpiado."
     }
 
     /// Archivo elegido: leer + decidir + instalar de verdad
@@ -714,8 +881,10 @@ struct AreaCompanion: View {
                 }
             } catch {
                 await MainActor.run {
-                    aviso = "No se pudo leer ese archivo: "
-                        + error.localizedDescription
+                    aviso = mensajeErrorArchivo(
+                        error, accion: "leer ese archivo",
+                        consejo: "Comprueba que sigue donde estaba "
+                            + "y vuelve a elegirlo.")
                     trabajando = false
                 }
             }
@@ -761,6 +930,7 @@ struct AreaCompanion: View {
         ajustes.wrappedValue.companionPaquete =
             "\(info.paqueteArchivo ?? info.nombre) \(info.version)"
         ajustes.wrappedValue.companionBookmark = marca
+        instalado = CompanionRuntime.instaladoEnDisco(titleID: juegoID)
     }
 }
 
@@ -775,7 +945,14 @@ struct AreaConstruir: View {
     var body: some View {
         AreaBase(juegoID: juegoID, titulo: "Construir") { juego, _ in
             Section("Archivos encontrados") {
-                tarjetaArchivo("Base", juego.archivoBase)
+                // Solo .nup: es el construido, no un «Base: No
+                // encontrado» cuando sí se puede construir.
+                if juego.archivoBase == nil,
+                   let construido = juego.archivoConstruido {
+                    tarjetaArchivo("Construido (.nup)", construido)
+                } else {
+                    tarjetaArchivo("Base", juego.archivoBase)
+                }
                 tarjetaArchivo("Actualización", juego.archivoActualizacion)
                 if juego.archivosDLC.isEmpty {
                     LabeledContent("DLC", value: "Ninguno")
@@ -788,7 +965,7 @@ struct AreaConstruir: View {
             Section {
                 LabeledContent("Estado", value: juego.textoEstado)
                 LabeledContent("Versión con perfil",
-                               value: juego.catalogo.versiones.joined(separator: ", "))
+                               value: juego.textoVersionPerfil)
                 if let detectada = juego.versionDetectada {
                     LabeledContent("Versión de tu copia", value: detectada)
                 }
@@ -852,7 +1029,8 @@ struct AreaConstruir: View {
                 global: tienda.ajustes.interruptoresGlobales,
                 juego: interruptores),
             amiibo: juego?.ajustes.amiiboEfectivo(
-                global: tienda.ajustes.amiiboGlobal) ?? false)
+                global: tienda.ajustes.amiiboGlobal) ?? false,
+            titleID: juego?.catalogo.titleID)
         _ = PuenteMotor.aplicarEnv(titleID: juego?.catalogo.titleID,
                                   envTxt: env)
         guard let juego else {
@@ -933,14 +1111,28 @@ struct AreaArchivos: View {
         .fileImporter(isPresented: $eligiendoCaratula,
                       allowedContentTypes: [.image],
                       allowsMultipleSelection: false) { resultado in
-            guard case .success(let urls) = resultado, let url = urls.first else { return }
-            let accediendo = url.startAccessingSecurityScopedResource()
-            defer { if accediendo { url.stopAccessingSecurityScopedResource() } }
-            if let datos = try? Data(contentsOf: url), datos.count <= 5 * 1024 * 1024 {
-                tienda.guardarCaratulaPropia(id: juegoID, datos: datos)
-            } else {
-                aviso = "Esa imagen no se pudo leer o pesa más de 5 MB."
+            switch resultado {
+            case .failure(let error):
+                aviso = mensajeErrorSelector(error, que: "la carátula")
+                return
+            case .success(let urls):
+                guard let url = urls.first else {
+                    aviso = "El selector no devolvió ninguna imagen. "
+                        + "Inténtalo de nuevo."
+                    return
+                }
+                elegirCaratula(url)
             }
+        }
+    }
+
+    private func elegirCaratula(_ url: URL) {
+        let accediendo = url.startAccessingSecurityScopedResource()
+        defer { if accediendo { url.stopAccessingSecurityScopedResource() } }
+        if let datos = try? Data(contentsOf: url), datos.count <= 5 * 1024 * 1024 {
+            tienda.guardarCaratulaPropia(id: juegoID, datos: datos)
+        } else {
+            aviso = "Esa imagen no se pudo leer o pesa más de 5 MB."
         }
     }
 }
@@ -953,10 +1145,19 @@ struct AreaAyuda: View {
         AreaBase(juegoID: juegoID, titulo: "Ayuda") { juego, ajustes in
             Section {
                 LabeledContent("Jugado", value: textoTiempo(juego.tiempoJugadoSegundos))
-                LabeledContent("Title ID", value: juego.catalogo.titleID)
+                if juego.ultimaSesionSegundos > 0 {
+                    LabeledContent("Última sesión",
+                                   value: textoTiempo(juego.ultimaSesionSegundos))
+                }
+                if let ultimo = juego.ultimoJugado {
+                    LabeledContent("Última vez",
+                                   value: ultimo.formatted(
+                                    date: .abbreviated, time: .shortened))
+                }
+                LabeledContent("ID del juego", value: juego.catalogo.titleID)
                 LabeledContent("Estado", value: juego.textoEstado)
                 LabeledContent("Versión con perfil",
-                               value: juego.catalogo.versiones.joined(separator: ", "))
+                               value: juego.textoVersionPerfil)
                 if let detectada = juego.versionDetectada {
                     LabeledContent("Versión de tu copia", value: detectada)
                 }
@@ -987,7 +1188,7 @@ struct AreaAyuda: View {
         Peanuts Native iOS 0.2.3
         Juego: \(juego.catalogo.nombre) (\(juego.catalogo.titleID))
         Estado: \(juego.textoEstado)
-        Versión con perfil: \(juego.catalogo.versiones.joined(separator: ", "))
+        Versión con perfil: \(juego.textoVersionPerfil)
         Versión detectada: \(juego.versionDetectada ?? "sin detectar")
         Archivos: \(juego.archivos.map(\.nombre).joined(separator: ", "))
 
@@ -1007,7 +1208,7 @@ struct AreaOnline: View {
                     LocalView(juegoID: juegoID)
                 }
                 Text("Juego local inalámbrico desde el propio juego, como el "
-                     + "original; la red real espera al motor.")
+                     + "original, en tu misma Wi-Fi.")
                     .font(.caption).foregroundStyle(.secondary)
             }
             Section("Peanuts Online") {
@@ -1027,10 +1228,10 @@ struct AreaAvanzado: View {
         AreaBase(juegoID: juegoID, titulo: "Avanzado") { _, ajustes in
             Section {
                 Toggle("Ahorro de RAM", isOn: ajustes.ahorroRAM)
-                Text("RAM saver: usa menos memoria a cambio de cargar más a menudo.")
+                Text("Usa menos memoria a cambio de cargar más a menudo.")
                     .font(.caption).foregroundStyle(.secondary)
                 Toggle("Usar núcleos rápidos", isOn: ajustes.nucleosRapidos)
-                Text("Use fast cores: pone el juego en los núcleos de rendimiento.")
+                Text("Pone el juego en los núcleos de rendimiento.")
                     .font(.caption).foregroundStyle(.secondary)
             }
             Section("Gráficos") {
@@ -1052,8 +1253,12 @@ struct AreaAvanzado: View {
                 }
             }
             Section {
-                Text("Estos interruptores se guardan por juego; el host aún "
-                     + "no los lee al jugar. Los DM_ de abajo sí viajan en "
+                Text("Sin efecto en iOS todavía: ahorro de RAM, núcleos "
+                     + "rápidos, dibujos instanciados, pasadas clásicas, "
+                     + "pipelines en segundo plano y pausa al volver se "
+                     + "guardan por juego y nada los lee aún; la "
+                     + "temporización de GPU sí viaja al arranque "
+                     + "(DM_NVN_GPU_TS). Los DM_ del catálogo viajan en "
                      + "el env.txt del arranque.")
                     .font(.caption).foregroundStyle(.secondary)
             }

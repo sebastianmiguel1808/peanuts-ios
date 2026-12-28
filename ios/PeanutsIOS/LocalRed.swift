@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 
@@ -113,12 +114,18 @@ enum LocalRed {
                 cuenta: 0, maximo: 0, puerto: puertoPorDefecto,
                 versionVisible: nil)
         }
+        // Nombre de la red: sin controles ni tabuladores
+        // (viaja luego en líneas nombre\tip\tpuerto al motor).
+        let nombreLimpio = (txt["n"] ?? "").unicodeScalars.map {
+            CharacterSet.controlCharacters.contains($0)
+                ? " " : String($0)
+        }.joined().trimmingCharacters(in: .whitespaces)
         guard let titleID,
               let mods = txt["m"],
               mods.range(of: "^[0-9a-f]{16}$",
                          options: .regularExpression) != nil,
-              let nombre = txt["n"], !nombre.isEmpty,
-              nombre.utf8.count <= 32,
+              !nombreLimpio.isEmpty,
+              nombreLimpio.utf8.count <= 32,
               let puertoTexto = txt["p"], let puerto = Int(puertoTexto),
               (1...65535).contains(puerto)
         else { return nil }
@@ -148,7 +155,7 @@ enum LocalRed {
         }
         return SalaAnunciada(
             version: 1, titleID: titleID, build: build, mods: mods,
-            nombre: nombre, cuenta: cuenta, maximo: maximo,
+            nombre: nombreLimpio, cuenta: cuenta, maximo: maximo,
             puerto: puerto, versionVisible: visible)
     }
 
@@ -344,15 +351,18 @@ enum LocalRed {
         sala: SalaAnunciada, titleID: String, build: String?,
         mods: String, construido: Bool
     ) -> Compatibilidad {
+        // Orden de RoomCompat: protocolo, juego, construido,
+        // build, mods; llena al final (antes una sala llena
+        // tapaba el «construye el juego primero»).
         if sala.version != 1 { return .otroProtocolo }
         if sala.titleID != titleID.uppercased() { return .otroJuego }
-        if sala.llena { return .llena }
         if !construido || build == nil { return .sinConstruir }
         if let suya = sala.build, let mia = build,
            suya != String(mia.prefix(16)).lowercased() {
             return .otraVersion
         }
         if sala.mods != mods.lowercased() { return .otrosMods }
+        if sala.llena { return .llena }
         return .bien
     }
 
@@ -373,47 +383,250 @@ enum LocalRed {
         return String(format: "%016llx", h)
     }
 
-    /// Líneas de trucos activos para la huella: clave el build,
-    /// valor el SHA-256 de sus palabras de código en mayúsculas.
-    static func lineasTrucos(_ trucos: [TrucoJuego]) -> [String] {
-        trucos.filter { $0.activado }.compactMap { truco in
-            guard let codigo = truco.codigo, !codigo.isEmpty
+    /// Líneas de trucos que corren para la huella, como
+    /// ModsFingerprint: master siempre (con «Trucos
+    /// activados») y los encendidos; clave = build (el stem
+    /// del archivo fusionado), no el nombre del archivo
+    /// importado, que en otro dispositivo puede ser otro.
+    /// Palabras de código en mayúsculas cortadas a 8 dígitos.
+    static func lineasTrucos(_ trucos: [TrucoJuego],
+                             build: String? = nil,
+                             trucosActivados: Bool = true) -> [String] {
+        guard trucosActivados else { return [] }
+        return trucos.compactMap { truco in
+            let esMaster = truco.codigo?.hasPrefix("{master}") ?? false
+            guard esMaster || truco.activado,
+                  let codigo = truco.codigo, !codigo.isEmpty
             else { return nil }
-            let palabras = codigo.split(whereSeparator: {
-                $0.isWhitespace
-            }).map(String.init).filter {
-                $0.allSatisfy { $0.isHexDigit }
+            var palabras: [String] = []
+            for linea in codigo.split(separator: "\n") {
+                let trozos = linea.split(whereSeparator: {
+                    $0 == " " || $0 == "\t" || $0 == "\r"
+                }).map(String.init)
+                guard !trozos.isEmpty, trozos.allSatisfy({
+                    $0.count % 8 == 0
+                        && $0.allSatisfy { $0.isHexDigit }
+                }) else { continue }
+                for trozo in trozos {
+                    var resto = trozo.uppercased()
+                    while !resto.isEmpty {
+                        palabras.append(String(resto.prefix(8)))
+                        resto = String(resto.dropFirst(8))
+                    }
+                }
             }
             guard !palabras.isEmpty else { return nil }
-            let normalizado = palabras.map { $0.uppercased() }
-                .joined(separator: " ")
-            return "k\t\(truco.nombreArchivo ?? truco.nombre)\t"
-                + ModKits.sha256Hex(Data(normalizado.utf8))
+            let clave = build.map {
+                String($0.prefix(16)).uppercased()
+            } ?? (truco.nombreArchivo as NSString?)?
+                .deletingPathExtension.uppercased()
+                ?? truco.nombre
+            return "k\t\(clave)\t"
+                + ModKits.sha256Hex(
+                    Data(palabras.joined(separator: " ").utf8))
+        }
+    }
+
+    /// Huella completa del próximo arranque, como
+    /// ModsFingerprint: romfs de los mods activados (el
+    /// primero en el orden gana cada ruta, sobre lo ya
+    /// escenificado en root/mods-stage) + trucos que corren.
+    /// Antes solo contaban los trucos y con otra clave: dos
+    /// dispositivos con mods distintos se veían compatibles
+    /// aquí y el módulo los rechazaba al unirse. Un archivo
+    /// ilegible vale «unreadable», como el original.
+    static func huellaActual(juegoID: String, mods: [ModJuego],
+                             trucos: [TrucoJuego],
+                             trucosActivados: Bool,
+                             build: String?) -> String {
+        var lineas = lineasTrucos(
+            trucos.filter { $0.juegoID == juegoID },
+            build: build, trucosActivados: trucosActivados)
+        if let base = RutasJuego.base {
+            var ganadas: Set<String> = []
+            for mod in mods where mod.juegoID == juegoID
+                && mod.activado {
+                let romfs = base.appendingPathComponent(
+                    "root/mods-stage/\(juegoID)/\(mod.id)/romfs",
+                    isDirectory: true)
+                let enumerador = FileManager.default.enumerator(
+                    at: romfs,
+                    includingPropertiesForKeys: [.isRegularFileKey])
+                while let hijo = enumerador?.nextObject() as? URL {
+                    guard (try? hijo.resourceValues(
+                        forKeys: [.isRegularFileKey]))?
+                        .isRegularFile == true else { continue }
+                    let relativo = String(hijo.path.dropFirst(
+                        romfs.path.count + 1))
+                    guard ganadas.insert(relativo).inserted
+                    else { continue }
+                    lineas.append(
+                        "r\t\(relativo)\t\(sha256Archivo(hijo))")
+                }
+            }
+        }
+        return huellaMods(lineas: lineas)
+    }
+
+    private static func sha256Archivo(_ url: URL) -> String {
+        guard let lector = try? FileHandle(forReadingFrom: url)
+        else { return "unreadable" }
+        defer { try? lector.close() }
+        var hash = SHA256()
+        while true {
+            let trozo = lector.readData(ofLength: 1 << 16)
+            if trozo.isEmpty { break }
+            hash.update(data: trozo)
+        }
+        return hash.finalize().map {
+            String(format: "%02x", $0)
+        }.joined()
+    }
+
+    /// Build principal del pack (pack.tsv), para la clave de
+    /// trucos de la huella; nil sin construir.
+    static func buildDelPack(juegoID: String) -> String? {
+        guard let pack = RutasJuego.pack(titleID: juegoID),
+              let texto = try? String(
+                contentsOf: pack.appendingPathComponent("pack.tsv"),
+                encoding: .utf8) else { return nil }
+        for linea in texto.split(separator: "\n") {
+            let partes = linea.split(separator: "\t").map(String.init)
+            if partes.count >= 2,
+               partes[0] == "build" || partes[0] == "mod_build",
+               partes[1].hasPrefix("main=") {
+                let id = String(partes[1].dropFirst("main=".count))
+                if id.count >= 16, id.allSatisfy({ $0.isHexDigit }) {
+                    return String(id.prefix(16)).uppercased()
+                }
+            }
+        }
+        return nil
+    }
+
+    // MARK: Unión armada (caduca a los 2 minutos, por título)
+
+    /// Una unión armada solo vale para el título en el que se
+    /// armó y durante 2 minutos: pasado eso, o al arrancar otro
+    /// juego, el arranque es normal y la unión guardada se
+    /// limpia (antes el endpoint persistía para siempre y cada
+    /// arranque entraba como estación de una sala vieja). Se
+    /// guarda fuera de AjustesLocal para no tocar el modelo:
+    /// title ID -> «endpoint|caduca (epoch)».
+    static let caducidadUnion: TimeInterval = 120
+    private static let claveUnionArmada = "peanuts.local.unionArmada.v1"
+
+    private static func leerUnionesArmadas() -> [String: String] {
+        UserDefaults.standard.dictionary(
+            forKey: claveUnionArmada) as? [String: String] ?? [:]
+    }
+
+    static func armarUnion(titleID: String, endpoint: Endpoint,
+                           ahora: Date = Date()) {
+        var armadas = leerUnionesArmadas()
+        armadas[titleID.uppercased()] = endpoint.texto + "|"
+            + String(ahora.addingTimeInterval(caducidadUnion)
+                .timeIntervalSince1970)
+        UserDefaults.standard.set(armadas, forKey: claveUnionArmada)
+    }
+
+    /// La unión armada vigente para este título, o nil si no hay,
+    /// es de otro título o caducó (y entonces se limpia).
+    static func unionArmada(titleID: String,
+                            ahora: Date = Date()) -> Endpoint? {
+        var armadas = leerUnionesArmadas()
+        guard let guardada = armadas[titleID.uppercased()] else {
+            return nil
+        }
+        let partes = guardada.split(separator: "|").map(String.init)
+        guard partes.count == 2, let caduca = Double(partes[1]),
+              ahora.timeIntervalSince1970 < caduca,
+              let endpoint = endpointDeDireccion(partes[0]) else {
+            armadas[titleID.uppercased()] = nil
+            UserDefaults.standard.set(armadas, forKey: claveUnionArmada)
+            return nil
+        }
+        return endpoint
+    }
+
+    static func limpiarUnionArmada(titleID: String? = nil) {
+        guard let titleID else {
+            UserDefaults.standard.removeObject(
+                forKey: claveUnionArmada)
+            return
+        }
+        var armadas = leerUnionesArmadas()
+        armadas[titleID.uppercased()] = nil
+        UserDefaults.standard.set(armadas, forKey: claveUnionArmada)
+    }
+
+    /// Arranque normal: sin unión armada vigente no queda
+    /// endpoint ni rol de estación guardados para el siguiente.
+    private static func limpiarArranqueNormal() {
+        MainActor.assumeIsolated {
+            guard let tienda = Tienda.compartida else { return }
+            if !tienda.superficie.local.endpointUnion.isEmpty
+                || tienda.superficie.local.rol == "unirse" {
+                tienda.superficie.local.endpointUnion = ""
+                tienda.superficie.local.rol = "anfitrion"
+            }
         }
     }
 
     // MARK: Líneas de arranque (LocalStart)
 
     /// DM_COOP/DM_UID/DM_COOP_MODS/DM_COOP_DISCOVERY=0 del arranque
-    /// armado. Las líneas que el jugador escribió van después y
-    /// ganan, como el original.
+    /// armado, con el internet siempre apagado
+    /// (DM_COOP_INTERNET=0 y DM_COOP_ROOM= vacío: Local es solo
+    /// LAN y ninguna sala de internet se hereda de un env viejo).
+    /// Las líneas que el jugador escribió van después y ganan,
+    /// como el original.
     /// Las líneas DM_COOP* solo si el arranque está armado de
-    /// verdad: sala creada en esta sesión (anfitrión) o unión con
-    /// endpoint elegido. Sin armar no se escribe nada: el juego
-    /// arranca sin nodo coop, como el original sin sala. El
-    /// DM_UID sale del ajuste guardado; si no es válido no se
-    /// inventa uno aquí (lo asegura la pantalla Local al armar).
+    /// verdad: sala creada en esta sesión (anfitrión) o unión
+    /// armada vigente para este título (2 minutos, ver arriba).
+    /// Sin armar no se escribe nada y lo guardado se limpia: el
+    /// juego arranca sin nodo coop, como el original sin sala.
+    /// La unión vigente se consume al emitirla: el siguiente
+    /// arranque ya es normal. El DM_UID sale del ajuste guardado;
+    /// si no es válido no se inventa uno aquí (lo asegura la
+    /// pantalla Local al armar).
     static func lineasEntornoArmado(local: AjustesLocal,
                                     trucos: [TrucoJuego],
                                     juegoID: String) -> [String] {
-        let endpoint = local.rol == "unirse"
-            ? endpointDeDireccion(local.endpointUnion) : nil
-        let armado = local.rol == "unirse"
-            ? endpoint != nil : local.salaPreparada
-        guard armado, idJugadorValido(local.idJugador) else { return [] }
-        let huella = huellaMods(lineas: lineasTrucos(
-            trucos.filter { $0.juegoID == juegoID }))
-        return lineasEntorno(rol: local.rol, endpoint: endpoint,
+        // Huella completa (mods + trucos) de la Tienda viva:
+        // la misma que anuncia/compara la pantalla Local.
+        let tienda = Tienda.compartida
+        let huella = huellaActual(
+            juegoID: juegoID,
+            mods: tienda?.superficie.mods ?? [],
+            trucos: trucos,
+            trucosActivados: tienda?.ajustesDeJuego(id: juegoID)?
+                .wrappedValue.trucosActivados ?? true,
+            build: buildDelPack(juegoID: juegoID))
+        if local.rol == "unirse" {
+            guard let guardado = endpointDeDireccion(
+                      local.endpointUnion),
+                  let armada = unionArmada(titleID: juegoID),
+                  armada == guardado,
+                  idJugadorValido(local.idJugador) else {
+                limpiarUnionArmada(titleID: juegoID)
+                limpiarArranqueNormal()
+                return []
+            }
+            limpiarUnionArmada(titleID: juegoID)
+            limpiarArranqueNormal()
+            return lineasEntorno(rol: local.rol, endpoint: armada,
+                                 idJugador: local.idJugador,
+                                 huellaMods: huella)
+        }
+        guard local.salaPreparada,
+              idJugadorValido(local.idJugador) else {
+            limpiarArranqueNormal()
+            return []
+        }
+        limpiarUnionArmada(titleID: juegoID)
+        if !local.endpointUnion.isEmpty { limpiarArranqueNormal() }
+        return lineasEntorno(rol: local.rol, endpoint: nil,
                              idJugador: local.idJugador,
                              huellaMods: huella)
     }
@@ -429,6 +642,8 @@ enum LocalRed {
             "DM_UID=\(idJugador)",
             "DM_COOP_MODS=\(huellaMods)",
             "DM_COOP_DISCOVERY=0",
+            "DM_COOP_INTERNET=0",
+            "DM_COOP_ROOM=",
         ]
     }
 
@@ -520,7 +735,11 @@ enum LocalRed {
                                     como: FnAnfitriones.self)
         else { return -1 }
         let texto = salas.filter { !$0.direccion.isEmpty }.map {
-            "\($0.nombre)\t\($0.direccion)\t\($0.puerto)"
+            let nombre = $0.nombre.unicodeScalars.map {
+                CharacterSet.controlCharacters.contains($0)
+                    ? " " : String($0)
+            }.joined()
+            return "\(nombre)\t\($0.direccion)\t\($0.puerto)"
         }.joined(separator: "\n")
         return texto.withCString { funcion($0) }
     }

@@ -56,7 +56,14 @@ final class ConstructorJuego: ObservableObject {
     @Published private(set) var porcentaje = 0
     @Published private(set) var detalle = ""
     @Published private(set) var nombreJuego = ""
+    /// Title ID del trabajo actual o del último (del JSON del puente
+    /// o del último encolado): para sincronizar la biblioteca.
+    @Published private(set) var titleIDActual = ""
     @Published private(set) var enCola = 0
+    /// Qué actualización/DLC entran en la construcción encolada, en
+    /// español y veraz (lo fija construir(juego:tienda:) según los
+    /// archivos encontrados): la tarjeta lo muestra tal cual.
+    @Published private(set) var detalleEntradas = ""
     @Published private(set) var etapas: [Etapa] = ConstructorJuego.etapasOriginales
     /// Capacidades reales del binario (bits del puente C): 1
     /// importador, 2 traductor C#, 4 Python embebido, 8 backend
@@ -78,9 +85,30 @@ final class ConstructorJuego: ObservableObject {
     var esperandoPermiso: Bool { estado == .esperandoPermisoKit }
 
     private var sondeo: Task<Void, Never>?
-    /// URLs con acceso de seguridad abierto mientras un build lee
-    /// el dump/claves/firmware del jugador; se cierran al terminar.
-    fileprivate var accesosAbiertos: [URL] = []
+    /// URLs con acceso de seguridad abierto por trabajo (title ID):
+    /// en «Construir todo» cada juego encolado conserva los suyos
+    /// hasta que SU build termina; antes un solo array se pisaba al
+    /// encolar el siguiente y se cerraba todo al terminar el primero,
+    /// dejando a los de la cola sin acceso a su dump/claves/firmware.
+    fileprivate var accesosPorTrabajo: [String: [URL]] = [:]
+    /// Title IDs encolados o en marcha en esta sesión: el mismo
+    /// juego no entra dos veces en la cola.
+    private var trabajosEnCola: Set<String> = []
+
+    /// Motivo si ese juego ya está en cola/en marcha; nil si puede
+    /// encolar (un trabajo anterior ya terminado se limpia aquí,
+    /// cerrando sus accesos antes de que se abran los nuevos).
+    func motivoSiYaEnCola(titleID: String, nombre: String) -> String? {
+        guard trabajosEnCola.contains(titleID) else { return nil }
+        refrescar()
+        if trabajosEnCola.contains(titleID)
+            && (enMarcha || esperandoPermiso || enCola > 0) {
+            return "«\(nombre)» ya está en la cola de construcción."
+        }
+        trabajosEnCola.remove(titleID)
+        cerrarAccesos(titleID: titleID)
+        return nil
+    }
 
     // MARK: - Acciones
 
@@ -97,6 +125,9 @@ final class ConstructorJuego: ObservableObject {
                    directorioTrabajo: String,
                    permisoKit: PermisoKit,
                    rutaKitLocal: String?) -> String? {
+        if let motivo = motivoSiYaEnCola(titleID: titleID, nombre: nombre) {
+            return motivo
+        }
         guard let encolar = Self.simbolo("pn_constructor_encolar") else {
             estado = .noEnlazado
             detalle = "El constructor aún no está enlazado en esta compilación, así que no se ha construido nada."
@@ -124,6 +155,8 @@ final class ConstructorJuego: ObservableObject {
             detalle = motivo.isEmpty ? "No se pudo encolar la construcción." : motivo
             return detalle
         }
+        trabajosEnCola.insert(titleID)
+        titleIDActual = titleID
         nombreJuego = nombre
         arrancarSondeo()
         return nil
@@ -171,6 +204,9 @@ final class ConstructorJuego: ObservableObject {
         if let nombre = diccionario["nombre"] as? String, !nombre.isEmpty {
             nombreJuego = nombre
         }
+        if let titleID = diccionario["title_id"] as? String, !titleID.isEmpty {
+            titleIDActual = titleID
+        }
         if let lista = diccionario["etapas"] as? [[String: Any]], !lista.isEmpty {
             etapas = lista.map {
                 Etapa(clave: $0["clave"] as? String ?? "",
@@ -178,10 +214,25 @@ final class ConstructorJuego: ObservableObject {
                       estado: $0["estado"] as? String ?? "pendiente")
             }
         }
+        // La biblioteca refleja el trabajo actual (construyendo /
+        // listo si el pack está / error) sin esperar a reescanear.
+        if !titleIDActual.isEmpty {
+            Tienda.compartida?.sincronizarEstadoConstructor(
+                titleID: titleIDActual, estado: estado)
+        }
         if !enMarcha && !esperandoPermiso {
-            sondeo?.cancel()
-            sondeo = nil
-            cerrarAccesos()
+            // Trabajo actual terminado: salen de la cola y se cierran
+            // SOLO sus accesos; los de los juegos que esperan en la
+            // cola siguen abiertos. Si queda cola, el sondeo sigue
+            // hasta ver el siguiente trabajo en marcha.
+            if !titleIDActual.isEmpty {
+                trabajosEnCola.remove(titleIDActual)
+                cerrarAccesos(titleID: titleIDActual)
+            }
+            if enCola == 0 {
+                sondeo?.cancel()
+                sondeo = nil
+            }
         }
     }
 
@@ -193,7 +244,8 @@ final class ConstructorJuego: ObservableObject {
                 try? await Task.sleep(for: .milliseconds(500))
                 guard let self else { return }
                 self.refrescar()
-                if !self.enMarcha && !self.esperandoPermiso { return }
+                if !self.enMarcha && !self.esperandoPermiso
+                    && self.enCola == 0 { return }
             }
         }
     }
@@ -305,6 +357,11 @@ struct VistaConstructorJuego: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
+            if !constructor.detalleEntradas.isEmpty {
+                Text(constructor.detalleEntradas)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
             if constructor.enCola > 0 {
                 Text("En cola: \(constructor.enCola)")
                     .font(.footnote)
@@ -355,8 +412,21 @@ extension ConstructorJuego {
     /// el kit, la tarjeta de permiso para el build antes de escribir
     /// nada, como el original.
     func construir(juego: JuegoBiblioteca, tienda: Tienda) -> String? {
-        guard let base = juego.archivoBase else {
-            return "Este juego no tiene archivo base encontrado en tu carpeta."
+        // Dedup antes de abrir accesos: si ya está en cola, no se
+        // tocan los accesos del trabajo que ya espera.
+        if let motivo = motivoSiYaEnCola(titleID: juego.catalogo.titleID,
+                                         nombre: juego.catalogo.nombre) {
+            return motivo
+        }
+        // Archivo principal: el base; si no hay, un .nup (trae
+        // dentro base/actualización/DLC) o la actualización sola
+        // (una actualización completa puede ser todo el juego,
+        // como el volcado solo-actualización del original; si no
+        // trae el juego entero, el importador lo dirá).
+        guard let principal = juego.archivoBase
+            ?? juego.archivos.first(where: { $0.tipo == .construido })
+            ?? juego.archivoActualizacion else {
+            return "Este juego no tiene archivo base, .nup ni actualización encontrados en tu carpeta."
         }
         guard let carpeta = resolver(tienda.configuracion.bookmarkCarpetaJuegos),
               let claves = resolver(tienda.configuracion.bookmarkClaves),
@@ -382,21 +452,174 @@ extension ConstructorJuego {
             try? FileManager.default.createDirectory(
                 at: carpetaDestino, withIntermediateDirectories: true)
         }
-        accesosAbiertos = [carpeta, claves, firmware].filter {
-            $0.startAccessingSecurityScopedResource()
+        // Espacio como el original (MIN_PACK_FREE 512 MiB): sin él
+        // no se empieza, en vez de morir a mitad dejando el pack y
+        // el trabajo a medias para el siguiente de la cola.
+        if let libre = try? pack.resourceValues(
+                forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+                .volumeAvailableCapacityForImportantUsage,
+           libre < 512 * 1024 * 1024 {
+            let mb = libre / (1024 * 1024)
+            return "No hay espacio libre suficiente para construir: "
+                + "quedan \(mb) MB y hacen falta más de 512 MB. "
+                + "Libera espacio y vuelve a intentarlo."
         }
+        // Accesos de ESTE trabajo, sin pisar los de otros encolados.
+        cerrarAccesos(titleID: juego.catalogo.titleID)
+        // Los tres accesos o ninguno: antes el que fallaba se
+        // filtraba en silencio y el build moría luego sin motivo.
+        var abiertos: [URL] = []
+        for url in [carpeta, claves, firmware] {
+            if url.startAccessingSecurityScopedResource() {
+                abiertos.append(url)
+            } else {
+                for abierta in abiertos {
+                    abierta.stopAccessingSecurityScopedResource()
+                }
+                return "iOS no dio acceso a tu carpeta de juegos, tus "
+                    + "claves o tu firmware. Vuelve a elegirlos en Importar."
+            }
+        }
+        accesosPorTrabajo[juego.catalogo.titleID] = abiertos
+        // Actualización y DLC, como el original (BuildService
+        // importa base + actualización + DLC en una pasada): el
+        // backend C solo recibe el archivo principal, así que las
+        // entradas encontradas quedan en trabajo/entradas.tsv y
+        // pack_ios.py reimporta con todas antes de construir. Una
+        // carpeta de volcado o un .nup ya los traen dentro y no
+        // necesitan entradas sueltas.
+        let formatosVolcado: Set<String> = ["NSP", "XCI", "NSZ", "XCZ"]
+        let principalEsVolcado = formatosVolcado.contains(principal.formato)
+        var entradas: [(tipo: String, archivo: ArchivoJuego)] = [
+            (principal.tipo == .actualizacion ? "actualizacion" : "base",
+             principal)
+        ]
+        if principalEsVolcado {
+            for archivo in juego.archivos
+            where archivo.rutaRelativa != principal.rutaRelativa
+                && formatosVolcado.contains(archivo.formato)
+                && (archivo.tipo == .actualizacion || archivo.tipo == .dlc) {
+                entradas.append((
+                    archivo.tipo == .actualizacion
+                        ? "actualizacion" : "dlc", archivo))
+            }
+        }
+        let textoEntradas = entradas.map {
+            "\($0.tipo)\t\(carpeta.appendingPathComponent($0.archivo.rutaRelativa).path)"
+        }.joined(separator: "\n") + "\n"
+        do {
+            try Data(textoEntradas.utf8).write(
+                to: trabajo.appendingPathComponent("entradas.tsv"),
+                options: .atomic)
+        } catch {
+            // Sin entradas.tsv el packer construiría solo el base
+            // fingiendo que la actualización/DLC entraron.
+            cerrarAccesos(titleID: juego.catalogo.titleID)
+            return "No se pudo guardar la lista de archivos a construir "
+                + "(actualización/DLC). Revisa el espacio libre y reintenta."
+        }
+        let nActualizaciones = entradas.filter {
+            $0.tipo == "actualizacion" && $0.archivo.rutaRelativa != principal.rutaRelativa
+        }.count
+        let nDLC = entradas.filter { $0.tipo == "dlc" }.count
+        if principal.tipo == .carpeta {
+            detalleEntradas = "La actualización y los DLC que traiga "
+                + "la carpeta de volcado entran en la construcción."
+        } else if principal.tipo == .construido {
+            detalleEntradas = "La actualización y los DLC que traiga "
+                + "el .nup entran en la construcción."
+        } else if juego.archivoBase == nil {
+            detalleEntradas = "Sin juego base encontrado: se "
+                + "construirá solo con la actualización"
+                + (nDLC > 0 ? " y \(nDLC) DLC" : "")
+                + "; si no trae el juego completo, la construcción lo dirá."
+        } else if nActualizaciones == 0 && nDLC == 0 {
+            detalleEntradas = "No se encontró actualización ni DLC "
+                + "junto al juego: se construye solo el juego base."
+        } else {
+            var partes: [String] = []
+            if nActualizaciones > 0 {
+                partes.append(nActualizaciones == 1
+                    ? "la actualización encontrada"
+                    : "\(nActualizaciones) actualizaciones encontradas "
+                        + "(se usa la más nueva)")
+            }
+            if nDLC > 0 {
+                partes.append(nDLC == 1 ? "1 DLC encontrado"
+                                        : "\(nDLC) DLC encontrados")
+            }
+            detalleEntradas = "Entrarán también "
+                + partes.joined(separator: " y ") + "."
+        }
+        // Kit local ya registrado para este juego (importado a mano
+        // o bajado del feed): se encola con él y no hace falta pedir
+        // permiso de descarga. Sin kit local, sin permiso al
+        // encolar: la tarjeta para el build antes de escribir nada.
+        let kitLocal = Self.kitLocalRegistrado(
+            titleID: juego.catalogo.titleID, tienda: tienda)
         let motivo = construir(
             titleID: juego.catalogo.titleID,
             nombre: juego.catalogo.nombre,
-            rutaJuego: carpeta.appendingPathComponent(base.rutaRelativa).path,
+            rutaJuego: carpeta.appendingPathComponent(principal.rutaRelativa).path,
             rutaClaves: claves.path,
             rutaFirmware: firmware.path,
             directorioPack: pack.path,
             directorioTrabajo: trabajo.path,
-            permisoKit: .sinPermiso,
-            rutaKitLocal: nil)
-        if motivo != nil { cerrarAccesos() }
+            permisoKit: kitLocal == nil ? .sinPermiso : .kitLocal,
+            rutaKitLocal: kitLocal)
+        if motivo != nil {
+            cerrarAccesos(titleID: juego.catalogo.titleID)
+            detalleEntradas = ""
+        }
         return motivo
+    }
+
+    /// Kit `.pnk` local registrado en ajustes para este title ID:
+    /// primero por nombre de archivo (el feed los guarda como
+    /// `<titleID>-<huella>.pnk`), y si no, preguntando al
+    /// verificador de kits qué title_id declara cada uno. Solo
+    /// rutas que existen hoy; un registro viejo con solo el nombre
+    /// se resuelve contra Application Support/kits.
+    private static func kitLocalRegistrado(titleID: String,
+                                           tienda: Tienda) -> String? {
+        let fm = FileManager.default
+        var candidatos: [String] = []
+        for registrada in tienda.ajustes.kitsImportados {
+            if fm.fileExists(atPath: registrada) {
+                candidatos.append(registrada)
+            } else if !registrada.contains("/"),
+                      let soporte = fm.urls(
+                        for: .applicationSupportDirectory,
+                        in: .userDomainMask).first {
+                let enKits = soporte.appendingPathComponent(
+                    "kits/\(registrada)").path
+                if fm.fileExists(atPath: enKits) { candidatos.append(enKits) }
+            }
+        }
+        candidatos = candidatos.filter {
+            $0.lowercased().hasSuffix(".pnk")
+        }
+        let buscado = titleID.uppercased()
+        // Manda el contenido verificado, no el nombre: un archivo
+        // renombrado con el title ID de otro juego ya no se encola
+        // como kit de este (antes ganaba por nombre y el build
+        // moría en la etapa del kit). Por nombre solo si el
+        // verificador no está enlazado y no puede decir qué es.
+        var porNombre: String?
+        for ruta in candidatos {
+            if URL(fileURLWithPath: ruta).lastPathComponent
+                .uppercased().contains(buscado), porNombre == nil {
+                porNombre = ruta
+            }
+            let ficha = KitsPnk.verificarDetallado(ruta: ruta)
+            if ficha.correcto, ficha.titleID.uppercased() == buscado {
+                return ruta
+            }
+            if KitsPnk.verificar(ruta: ruta).noEnlazado {
+                return porNombre
+            }
+        }
+        return nil
     }
 
     private func resolver(_ marca: Data?) -> URL? {
@@ -408,10 +631,10 @@ extension ConstructorJuego {
                         bookmarkDataIsStale: &caducado)
     }
 
-    fileprivate func cerrarAccesos() {
-        for url in accesosAbiertos {
+    fileprivate func cerrarAccesos(titleID: String) {
+        for url in accesosPorTrabajo[titleID] ?? [] {
             url.stopAccessingSecurityScopedResource()
         }
-        accesosAbiertos = []
+        accesosPorTrabajo[titleID] = nil
     }
 }

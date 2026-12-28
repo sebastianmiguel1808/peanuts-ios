@@ -69,19 +69,35 @@ struct ConfiguracionInicialView: View {
                       allowedContentTypes: selector?.tipos ?? [.item],
                       allowsMultipleSelection: false) { resultado in
             defer { selector = nil }
-            guard case .success(let urls) = resultado, let url = urls.first else { return }
-            switch destino {
-            case .claves: tienda.registrarClaves(url)
-            case .firmware: tienda.registrarFirmware(url)
-            case .carpetaJuegos: tienda.registrarCarpetaJuegos(url)
-            case nil: break
+            // Ningún fallo del selector queda silencioso: cancelar
+            // no avisa, todo lo demás dice qué pasó y qué hacer. El
+            // aviso lo presenta la raíz de la app (tienda.aviso).
+            switch resultado {
+            case .success(let urls):
+                guard let url = urls.first else {
+                    tienda.aviso = "El selector no devolvió ningún "
+                        + "archivo. Inténtalo de nuevo."
+                    return
+                }
+                switch destino {
+                case .claves: tienda.registrarClaves(url)
+                case .firmware: tienda.registrarFirmware(url)
+                case .carpetaJuegos: tienda.registrarCarpetaJuegos(url)
+                case nil:
+                    tienda.aviso = "No se supo qué ibas a elegir. "
+                        + "Pulsa de nuevo el botón de este paso."
+                }
+            case .failure(let error):
+                let que: String
+                switch destino {
+                case .claves: que = "tu prod.keys"
+                case .firmware: que = "tu firmware"
+                case .carpetaJuegos: que = "la carpeta de juegos"
+                case nil: que = "el archivo"
+                }
+                tienda.aviso = mensajeErrorSelector(error, que: que)
             }
         }
-        .alert("Configuración inicial", isPresented: Binding(
-                    get: { tienda.aviso != nil },
-                    set: { if !$0 { tienda.aviso = nil } })) {
-            Button("Vale", role: .cancel) {}
-        } message: { Text(tienda.aviso ?? "") }
     }
 
     // MARK: Cabecera
@@ -130,6 +146,11 @@ struct ConfiguracionInicialView: View {
                         }
                     }
                     .frame(width: 26, height: 26)
+                    .accessibilityLabel(
+                        "Paso \(numero)"
+                        + (tienda.configuracion.pasoHecho(numero)
+                           ? ", hecho" : numero == paso
+                               ? ", actual" : ""))
                     if numero < 5 {
                         Rectangle()
                             .fill(tema.bordeTarjeta)
@@ -169,6 +190,15 @@ struct ConfiguracionInicialView: View {
             Text(textoPaso)
                 .foregroundStyle(tema.texto2)
                 .fixedSize(horizontal: false, vertical: true)
+            if paso == 5 && !tienda.configuracion.carpetaElegida {
+                // Sin carpeta no se puede terminar: se dice aquí,
+                // no se salta al paso 4 sin explicación al tocar
+                // Continuar.
+                Text("Falta tu carpeta de juegos: sin ella no se puede "
+                     + "terminar. Vuelve al paso 4 y elígela.")
+                    .font(.subheadline.bold())
+                    .foregroundStyle(tema.peligro)
+            }
             if paso == 5 {
                 Toggle(isOn: $buscarKits) {
                     VStack(alignment: .leading, spacing: 2) {

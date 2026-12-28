@@ -4,17 +4,31 @@ import UniformTypeIdentifiers
 
 // MARK: - Biblioteca
 
-/// Biblioteca del original 0.2.3, traducida: cabecera Buscar / Ordenar /
-/// Vista / Construir todo / Ayuda / Ajustes, filtros Todos / Listos / Falta
-/// construir con contadores reales del escaneo, las 5 vistas (Cuadrícula,
-/// Fila, Compacta, Carrusel, Carátulas), secciones Continuar y Nuevos y
-/// salto por letra. Toque = jugar o construir; mantener pulsado = página
-/// del juego, como el original. Sin carpeta, estado vacío fiel.
+/// Biblioteca del original 0.2.3-1, traducida: cabecera Buscar / Ordenar /
+/// Vista / Construir todo / Ayuda / Ajustes, filtros disjuntos Todos /
+/// Construyendo / Listos / Falta construir / Sin perfil con los chips de
+/// `HomeFilters`, orden persistente (`library_sort`, agrupado por defecto
+/// como `library_sort_grouped`), las 5 vistas (Cuadrícula, Fila, Compacta,
+/// Carrusel, Carátulas), Continuar con el último listo, marca Nuevo de
+/// menos de 14 días (`HomeOrder.isNew`) y rail de letras desde 24 juegos
+/// en orden A-Z sin búsqueda. Toque = jugar o construir; mantener
+/// pulsado = página del juego, como el original. Sin carpeta, estado
+/// vacío fiel. Los huérfanos (no detectados en el último escaneo) se
+/// ocultan tras su interruptor, como los «hidden» del original.
 struct BibliotecaView: View {
     @EnvironmentObject var tienda: Tienda
     @State private var busqueda = ""
     @State private var buscando = false
-    @State private var orden: Orden = .nombre
+    /// Orden guardado, como `PeanutsPrefs.librarySort` («last» por
+    /// defecto); agrupado guardado y encendido por defecto, como
+    /// `librarySortGrouped`: en Todos, Listos / Falta construir / Sin
+    /// perfil van apartados y el orden manda dentro de cada grupo.
+    @AppStorage("peanuts.biblioteca.orden") private var ordenGuardado = "last"
+    @AppStorage("peanuts.biblioteca.agrupado") private var agrupado = true
+    /// Huérfanos ocultos hasta que el jugador los muestra (el
+    /// «N hidden · Show» del original); la elección se recuerda.
+    @AppStorage("peanuts.biblioteca.mostrarHuerfanos")
+    private var mostrarHuerfanos = false
     @State private var vista: Vista = .cuadricula
     @State private var filtro: Filtro = .todos
     @State private var mostrandoAyuda = false
@@ -25,13 +39,26 @@ struct BibliotecaView: View {
     @State private var eligiendoCarpeta = false
     @State private var seleccionadoID: String?
     @State private var jugando = false
+    @State private var confirmarQuitar: JuegoBiblioteca?
 
+    /// `LibrarySort.MODES`/`LABELS`, en su orden y traducidos.
     enum Orden: String, CaseIterable {
-        case jugado = "Último jugado"
-        case nombre = "Nombre"
-        case anadidos = "Añadidos recientemente"
-        case tiempo = "Tiempo jugado"
+        case jugado = "last"
+        case nombre = "az"
+        case anadidos = "added"
+        case tiempo = "time"
+
+        var etiqueta: String {
+            switch self {
+            case .jugado: return "Último jugado"
+            case .nombre: return "Nombre A-Z"
+            case .anadidos: return "Añadidos recientemente"
+            case .tiempo: return "Tiempo jugado"
+            }
+        }
     }
+
+    private var orden: Orden { Orden(rawValue: ordenGuardado) ?? .jugado }
 
     enum Vista: String, CaseIterable {
         case cuadricula = "Cuadrícula"
@@ -43,66 +70,124 @@ struct BibliotecaView: View {
 
     enum Filtro: String, CaseIterable {
         case todos = "Todos"
+        case construyendo = "Construyendo"
         case listos = "Listos"
         case faltaConstruir = "Falta construir"
+        case sinPerfil = "Sin perfil"
     }
 
     private var tema: TemaPeanuts { TemaPeanuts.efectivo(tienda.ajustes) }
 
-    private func cuenta(_ filtro: Filtro) -> Int {
+    /// Juegos que se ven: los huérfanos solo con su interruptor
+    /// encendido, como el original (sus contadores tampoco los cuentan).
+    private var visibles: [JuegoBiblioteca] {
+        mostrarHuerfanos
+            ? tienda.biblioteca
+            : tienda.biblioteca.filter { !tienda.idsHuerfanos.contains($0.id) }
+    }
+
+    private var huerfanosOcultos: Int {
+        tienda.biblioteca.filter { tienda.idsHuerfanos.contains($0.id) }.count
+    }
+
+    /// Estados disjuntos, como el reparto de `Library.render`: quien
+    /// construye no sale en ningún otro filtro, y Sin perfil no cuenta
+    /// como Falta construir.
+    private func enFiltro(_ juego: JuegoBiblioteca, _ filtro: Filtro) -> Bool {
         switch filtro {
-        case .todos: return tienda.biblioteca.count
-        case .listos: return tienda.biblioteca.filter(\.estaListo).count
-        case .faltaConstruir: return tienda.biblioteca.filter(\.faltaConstruir).count
+        case .todos: return true
+        case .construyendo: return juego.estado == .construyendo
+        case .listos: return juego.estado == .listo
+        case .faltaConstruir:
+            return juego.tienePerfil && juego.estado != .listo
+                && juego.estado != .construyendo
+        case .sinPerfil:
+            return !juego.tienePerfil && juego.estado != .construyendo
         }
+    }
+
+    private func cuenta(_ filtro: Filtro) -> Int {
+        visibles.filter { enFiltro($0, filtro) }.count
+    }
+
+    /// Chips de `HomeFilters.chips`: sin fila cuando un solo estado
+    /// tiene todos los juegos y nada construye; si no, Todos y un chip
+    /// por estado con juegos. Construyendo sale mientras algo construye.
+    private var chipsVisibles: [Filtro] {
+        let estados = [Filtro.listos, .faltaConstruir, .sinPerfil]
+            .filter { cuenta($0) > 0 }.count
+        if cuenta(.construyendo) == 0 && estados < 2 { return [] }
+        return Filtro.allCases.filter { $0 == .todos || cuenta($0) > 0 }
+    }
+
+    /// `HomeFilters.shown`: un filtro cuyo chip desapareció vuelve a Todos.
+    private var filtroMostrado: Filtro {
+        chipsVisibles.contains(filtro) ? filtro : .todos
+    }
+
+    /// Comparador de `LibrarySort.order`: el valor mayor primero y los
+    /// empates A-Z por nombre sin importar mayúsculas.
+    private func antes(_ a: JuegoBiblioteca, _ b: JuegoBiblioteca) -> Bool {
+        switch orden {
+        case .nombre:
+            break
+        case .jugado:
+            let x = a.ultimoJugado ?? .distantPast
+            let y = b.ultimoJugado ?? .distantPast
+            if x != y { return x > y }
+        case .anadidos:
+            if a.fechaAnadido != b.fechaAnadido {
+                return a.fechaAnadido > b.fechaAnadido
+            }
+        case .tiempo:
+            if a.tiempoJugadoSegundos != b.tiempoJugadoSegundos {
+                return a.tiempoJugadoSegundos > b.tiempoJugadoSegundos
+            }
+        }
+        return a.catalogo.nombre.localizedCaseInsensitiveCompare(
+            b.catalogo.nombre) == .orderedAscending
     }
 
     var juegos: [JuegoBiblioteca] {
-        var resultado = tienda.biblioteca
-        switch filtro {
-        case .todos: break
-        case .listos: resultado = resultado.filter(\.estaListo)
-        case .faltaConstruir: resultado = resultado.filter(\.faltaConstruir)
+        // Buscar es solo por nombre, como el Find del original.
+        let texto = busqueda.trimmingCharacters(in: .whitespaces)
+        let base = visibles.filter {
+            texto.isEmpty
+                || $0.catalogo.nombre.localizedCaseInsensitiveContains(texto)
         }
-        if !busqueda.isEmpty {
-            resultado = resultado.filter {
-                $0.catalogo.nombre.localizedCaseInsensitiveContains(busqueda)
-                    || $0.catalogo.titleID.localizedCaseInsensitiveContains(busqueda)
-            }
+        if filtroMostrado != .todos {
+            return base.filter { enFiltro($0, filtroMostrado) }
+                .sorted(by: antes)
         }
-        switch orden {
-        case .nombre:
-            resultado.sort {
-                $0.catalogo.nombre.localizedCaseInsensitiveCompare($1.catalogo.nombre)
-                    == .orderedAscending
-            }
-        case .jugado:
-            resultado.sort { ($0.ultimoJugado ?? .distantPast) > ($1.ultimoJugado ?? .distantPast) }
-        case .anadidos:
-            resultado.sort { $0.fechaAnadido > $1.fechaAnadido }
-        case .tiempo:
-            resultado.sort { $0.tiempoJugadoSegundos > $1.tiempoJugadoSegundos }
-        }
-        return resultado
+        // Todos (`LibrarySort.all`): construyendo primero, tal cual
+        // vienen; después Listos, Falta construir y Sin perfil, cada
+        // grupo ordenado si agrupado, o una sola lista ordenada si no.
+        let construyendo = base.filter { enFiltro($0, .construyendo) }
+        let listos = base.filter { enFiltro($0, .listos) }.sorted(by: antes)
+        let falta = base.filter { enFiltro($0, .faltaConstruir) }
+            .sorted(by: antes)
+        let sinPerfil = base.filter { enFiltro($0, .sinPerfil) }
+            .sorted(by: antes)
+        let resto = agrupado
+            ? listos + falta + sinPerfil
+            : (listos + falta + sinPerfil).sorted(by: antes)
+        return construyendo + resto
     }
 
-    private var continuar: [JuegoBiblioteca] {
-        tienda.biblioteca
-            .filter { $0.ultimoJugado != nil }
-            .sorted { ($0.ultimoJugado ?? .distantPast) > ($1.ultimoJugado ?? .distantPast) }
-            .prefix(10).map { $0 }
+    /// Continuar (`Library.lastPlayed`): el listo jugado más
+    /// recientemente, solo en Todos y sin búsqueda.
+    private var continuar: JuegoBiblioteca? {
+        guard filtroMostrado == .todos,
+              busqueda.trimmingCharacters(in: .whitespaces).isEmpty
+        else { return nil }
+        return visibles
+            .filter { $0.estado == .listo && $0.ultimoJugado != nil }
+            .max { ($0.ultimoJugado ?? .distantPast)
+                < ($1.ultimoJugado ?? .distantPast) }
     }
 
-    private var nuevos: [JuegoBiblioteca] {
-        let limite = Calendar.current.date(byAdding: .day, value: -14, to: Date()) ?? Date()
-        return tienda.biblioteca
-            .filter { $0.fechaAnadido >= limite && $0.ultimoJugado == nil }
-            .sorted { $0.fechaAnadido > $1.fechaAnadido }
-            .prefix(10).map { $0 }
-    }
-
-    private var mostrarSecciones: Bool {
-        filtro == .todos && busqueda.isEmpty && vista == .cuadricula
+    private var mostrarContinuar: Bool {
+        continuar != nil && vista != .fila && vista != .carrusel
     }
 
     var body: some View {
@@ -124,6 +209,11 @@ struct BibliotecaView: View {
                                 .font(.subheadline)
                                 .foregroundStyle(tema.peligro)
                         }
+                        if let avisoEscaneo = tienda.avisoEscaneo {
+                            Text(avisoEscaneo)
+                                .font(.subheadline)
+                                .foregroundStyle(tema.texto2)
+                        }
                         if tienda.configuracion.carpetaElegida {
                             filtros
                         }
@@ -132,8 +222,15 @@ struct BibliotecaView: View {
                     .padding(16)
                 }
                 .overlay(alignment: .trailing) {
-                    if orden == .nombre, juegos.count > 12,
-                       vista == .cuadricula || vista == .compacta {
+                    // Rail del original: orden A-Z, 24 juegos o más,
+                    // sin búsqueda, en vistas que desplazan (no las
+                    // de tira) y no en Todos agrupado, que son tres
+                    // tandas A-Z seguidas y el rail no se leería.
+                    if orden == .nombre, juegos.count >= 24,
+                       busqueda.trimmingCharacters(in: .whitespaces).isEmpty,
+                       vista == .cuadricula || vista == .compacta
+                            || vista == .caratulas,
+                       filtroMostrado != .todos || !agrupado {
                         railLetras(lector: lector)
                     }
                 }
@@ -152,6 +249,28 @@ struct BibliotecaView: View {
                 tienda.ajustes.vistaInicio = nueva.rawValue
             }
             .fullScreenCover(isPresented: $jugando) { VentanaJuegoView() }
+            .onChange(of: jugando) { _, ahora in
+                // Al cerrar la ventana, la sesión se guarda entera
+                // (TiempoJugado), igual que desde la página del juego.
+                if !ahora { TiempoJugado.compartido.detener() }
+            }
+            .alert("Quitar de la biblioteca",
+                   isPresented: Binding(
+                        get: { confirmarQuitar != nil },
+                        set: { if !$0 { confirmarQuitar = nil } })) {
+                Button("Cancelar", role: .cancel) {}
+                Button("Quitar", role: .destructive) {
+                    if let juego = confirmarQuitar {
+                        tienda.quitarDeBiblioteca(id: juego.id)
+                    }
+                    confirmarQuitar = nil
+                }
+            } message: {
+                Text("«\(confirmarQuitar?.catalogo.nombre ?? "")» ya no se "
+                     + "encontró en tu carpeta. Se quita de la biblioteca "
+                     + "con sus ajustes; no se borra ningún archivo tuyo "
+                     + "ni su partida guardada.")
+            }
             .sheet(isPresented: $mostrandoAyuda) { AyudaBibliotecaView() }
             .sheet(isPresented: $mostrandoAjustes) { AjustesView(esHoja: true) }
             .alert("Peanuts Native", isPresented: Binding(
@@ -171,9 +290,17 @@ struct BibliotecaView: View {
             .fileImporter(isPresented: $eligiendoCarpeta,
                           allowedContentTypes: [.folder],
                           allowsMultipleSelection: false) { resultado in
-                guard case .success(let urls) = resultado, let url = urls.first
-                else { return }
-                tienda.registrarCarpetaJuegos(url)
+                switch resultado {
+                case .success(let urls):
+                    if let url = urls.first {
+                        tienda.registrarCarpetaJuegos(url)
+                    } else {
+                        aviso = "El selector no devolvió ninguna carpeta. "
+                            + "Inténtalo de nuevo."
+                    }
+                case .failure(let error):
+                    aviso = mensajeErrorSelector(error, que: "la carpeta de juegos")
+                }
             }
             .refreshable { tienda.escanear() }
         }
@@ -181,9 +308,12 @@ struct BibliotecaView: View {
 
     private var mensajeVersionNoProbada: String {
         guard let juego = confirmarConstruirIgualmente else { return "" }
+        let probada = juego.catalogo.versiones.isEmpty
+            ? "no hay una versión probada registrada"
+            : "la probada es "
+                + juego.catalogo.versiones.joined(separator: ", ")
         return "Tu copia de «\(juego.catalogo.nombre)» es la versión "
-            + "\(juego.versionDetectada ?? "desconocida") y la probada es "
-            + "\(juego.catalogo.versiones.joined(separator: ", ")). "
+            + "\(juego.versionDetectada ?? "desconocida") y \(probada). "
             + "Puede que no arranque o que dibuje mal."
     }
 
@@ -222,12 +352,16 @@ struct BibliotecaView: View {
                     botonCabecera("Buscar", icono: "magnifyingglass") { buscando = true }
                     Menu {
                         ForEach(Orden.allCases, id: \.self) { opcion in
-                            Button { orden = opcion } label: {
+                            Button { ordenGuardado = opcion.rawValue } label: {
                                 if opcion == orden {
-                                    Label(opcion.rawValue, systemImage: "checkmark")
-                                } else { Text(opcion.rawValue) }
+                                    Label(opcion.etiqueta, systemImage: "checkmark")
+                                } else { Text(opcion.etiqueta) }
                             }
                         }
+                        Divider()
+                        // El interruptor del diálogo Sort del original.
+                        Toggle("Mantener Listos, Falta construir y Sin perfil aparte",
+                               isOn: $agrupado)
                     } label: { etiquetaCabecera("Ordenar", icono: "arrow.up.arrow.down") }
                     Menu {
                         ForEach(Vista.allCases, id: \.self) { opcion in
@@ -253,9 +387,19 @@ struct BibliotecaView: View {
     private var buscador: some View {
         HStack(spacing: 8) {
             Image(systemName: "magnifyingglass").foregroundStyle(tema.texto2)
-            TextField("Buscar por nombre o title ID", text: $busqueda)
+            // Find del original: «A game's name», solo el nombre.
+            TextField("El nombre de un juego", text: $busqueda)
                 .autocorrectionDisabled()
                 .textInputAutocapitalization(.never)
+            if !busqueda.isEmpty {
+                Button {
+                    busqueda = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(tema.texto2)
+                }
+                .accessibilityLabel("Limpiar búsqueda")
+            }
             Button("Cancelar") {
                 busqueda = ""
                 buscando = false
@@ -287,7 +431,12 @@ struct BibliotecaView: View {
     /// Sin claves/firmware avisa primero; los sin perfil y los de
     /// versión no probada no entran solos y se cuentan en el aviso.
     private func construirTodo() {
-        let pendientes = tienda.biblioteca.filter(\.faltaConstruir)
+        // Disjuntos: Falta construir más Sin perfil (se cuentan como
+        // saltados); quien ya construye no se reencola, y los
+        // huérfanos ocultos no entran.
+        let pendientes = visibles.filter {
+            enFiltro($0, .faltaConstruir) || enFiltro($0, .sinPerfil)
+        }
         if !tienda.configuracion.carpetaElegida {
             aviso = "Elige primero tu carpeta de juegos."
             return
@@ -298,7 +447,7 @@ struct BibliotecaView: View {
             return
         }
         if pendientes.isEmpty {
-            aviso = tienda.biblioteca.isEmpty
+            aviso = visibles.isEmpty
                 ? "No se encontró ningún juego en tu carpeta."
                 : "No falta construir ningún juego."
             return
@@ -341,7 +490,8 @@ struct BibliotecaView: View {
                 global: tienda.ajustes.interruptoresGlobales,
                 juego: juego.ajustes.interruptores),
             amiibo: juego.ajustes.amiiboEfectivo(
-                global: tienda.ajustes.amiiboGlobal))
+                global: tienda.ajustes.amiiboGlobal),
+            titleID: juego.catalogo.titleID)
         _ = PuenteMotor.aplicarEnv(titleID: juego.catalogo.titleID,
                                    envTxt: env)
         return ConstructorJuego.compartido.construir(
@@ -369,17 +519,30 @@ struct BibliotecaView: View {
                     global: tienda.ajustes.interruptoresGlobales,
                     juego: juego.ajustes.interruptores),
                 amiibo: juego.ajustes.amiiboEfectivo(
-                    global: tienda.ajustes.amiiboGlobal))
+                    global: tienda.ajustes.amiiboGlobal),
+                titleID: juego.catalogo.titleID)
+            // Hora concreta, CRT y DRS por rango antes de las líneas
+            // del jugador, que ganan (settingsEnv), igual que en la
+            // página del juego.
+            let envParidad: String = (
+                LineasArranqueParidad.lineas(
+                    juego: juego.ajustes, global: tienda.ajustes)
+                + [env]).filter { !$0.isEmpty }
+                .joined(separator: "\n")
             let resultado = ArranqueJuego.preparar(
                 juego: juego,
                 carpetaJuegos: tienda.urlCarpetaJuegosParaJugar(),
-                envTxt: env,
+                envTxt: envParidad,
                 ajustesGlobales: tienda.ajustes,
                 lineasLocal: LocalRed.lineasEntornoArmado(
                     local: tienda.superficie.local,
                     trucos: tienda.superficie.trucos,
                     juegoID: juego.id))
             if resultado.correcto {
+                // El tiempo jugado empieza a contar con el juego en
+                // pantalla (TiempoJugado, PlayTime); al cerrar la
+                // ventana lo para el onChange de `jugando`.
+                TiempoJugado.compartido.empezar(juegoID: juego.id)
                 jugando = true
             } else {
                 aviso = resultado.mensaje
@@ -396,42 +559,82 @@ struct BibliotecaView: View {
         }
     }
 
-    // MARK: Filtros (All / Ready / Build needed)
+    // MARK: Filtros (All / Building / Ready / Build needed / Sin perfil)
 
+    @ViewBuilder
     private var filtros: some View {
-        // Como el original: un chip solo aparece si hay juegos en ese estado
-        // (Todos siempre; el activo no desaparece aunque quede a cero).
-        let visibles = Filtro.allCases.filter {
-            $0 == .todos || cuenta($0) > 0 || $0 == filtro
-        }
-        return HStack(spacing: 8) {
-            ForEach(visibles, id: \.self) { opcion in
-                Button { filtro = opcion } label: {
-                    Text("\(opcion.rawValue) \(cuenta(opcion))")
-                        .font(.subheadline.bold())
-                        .foregroundStyle(filtro == opcion ? tema.sobrePrimario : tema.texto)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
-                        .background(filtro == opcion ? tema.primario : tema.tarjeta,
-                                    in: Capsule())
-                        .overlay(Capsule().stroke(tema.bordeTarjeta))
+        // Chips de HomeFilters y, si hay huérfanos, su interruptor
+        // «N ocultos · Mostrar/Ocultar» en la misma fila, como el
+        // original; sin chips ni huérfanos no hay fila.
+        if !chipsVisibles.isEmpty || huerfanosOcultos > 0 {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(chipsVisibles, id: \.self) { opcion in
+                        Button { filtro = opcion } label: {
+                            Text("\(opcion.rawValue) \(cuenta(opcion))")
+                                .font(.subheadline.bold())
+                                .foregroundStyle(filtroMostrado == opcion
+                                                 ? tema.sobrePrimario : tema.texto)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 8)
+                                .background(filtroMostrado == opcion
+                                            ? tema.primario : tema.tarjeta,
+                                            in: Capsule())
+                                .overlay(Capsule().stroke(tema.bordeTarjeta))
+                        }
+                    }
+                    if huerfanosOcultos > 0 {
+                        Button { mostrarHuerfanos.toggle() } label: {
+                            Text("\(huerfanosOcultos) ocultos · "
+                                 + (mostrarHuerfanos ? "Ocultar" : "Mostrar"))
+                                .font(.subheadline.bold())
+                                .foregroundStyle(tema.acento)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 8)
+                                .background(tema.tarjeta, in: Capsule())
+                                .overlay(Capsule().stroke(tema.bordeTarjeta))
+                        }
+                    }
                 }
             }
-            Spacer()
         }
     }
 
     // MARK: Salto por letra
 
+    /// Letra bajo la que se archiva un nombre (`HomeOrder.letter`): la
+    /// primera letra o dígito; A-Z en mayúscula sin acento, y dígitos y
+    /// todo lo demás bajo «#».
+    private func letra(de nombre: String) -> String {
+        for caracter in nombre {
+            if caracter.isNumber { return "#" }
+            if caracter.isLetter {
+                let sinAcento = String(caracter).folding(
+                    options: [.diacriticInsensitive], locale: nil)
+                let mayuscula = sinAcento.uppercased()
+                if mayuscula.count == 1,
+                   let escalar = mayuscula.unicodeScalars.first,
+                   escalar.value >= 65, escalar.value <= 90 {
+                    return mayuscula
+                }
+                return "#"
+            }
+        }
+        return "#"
+    }
+
     private func railLetras(lector: ScrollViewProxy) -> some View {
-        let letras = Array(Set(juegos.compactMap {
-            $0.catalogo.nombre.uppercased().first.map(String.init)
-        })).sorted()
+        // Las letras que hay, en el orden de la lista (HomeOrder.letters).
+        var letras: [String] = []
+        for juego in juegos {
+            let letra = letra(de: juego.catalogo.nombre)
+            if !letras.contains(letra) { letras.append(letra) }
+        }
         return VStack(spacing: 2) {
             ForEach(letras, id: \.self) { letra in
                 Button(letra) {
                     if let destino = juegos.first(where: {
-                        $0.catalogo.nombre.uppercased().hasPrefix(letra)
+                        self.letra(de: $0.catalogo.nombre) == letra
                     }) {
                         withAnimation {
                             lector.scrollTo("juego-\(destino.id)", anchor: .top)
@@ -458,27 +661,47 @@ struct BibliotecaView: View {
                 texto: "La carpeta donde guardas tus juegos, con una subcarpeta "
                     + "por juego o los archivos NSP, XCI, NSZ o XCZ dentro. "
                     + "La app los leerá de ahí para tu biblioteca.",
-                boton: "Usar esta carpeta") { eligiendoCarpeta = true }
+                boton: "Elegir carpeta") { eligiendoCarpeta = true }
         } else if tienda.biblioteca.isEmpty && !tienda.escaneando {
             estadoVacio(
                 titulo: "No se encontró ningún juego",
                 texto: "En «\(tienda.configuracion.nombreCarpetaJuegos ?? "tu carpeta")» "
-                    + "no hay archivos NSP, XCI, NSZ ni XCZ, ni subcarpetas por "
-                    + "title ID. Revisa la carpeta o elige otra.",
+                    + "no hay archivos NSP, XCI, NSZ, XCZ ni .nup, ni "
+                    + "subcarpetas por ID del juego. Revisa la carpeta "
+                    + "o elige otra.",
                 boton: "Elegir otra carpeta") { eligiendoCarpeta = true }
+        } else if visibles.isEmpty && huerfanosOcultos > 0 {
+            // Todo lo que hay son huérfanos ocultos: se dice y se
+            // ofrece mostrarlos, no una biblioteca vacía a secas.
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Ningún juego de tu carpeta está a la vista. "
+                     + "Hay \(huerfanosOcultos) que ya no se encontraron "
+                     + "en el último escaneo y están ocultos.")
+                    .foregroundStyle(tema.texto2)
+                Button("Mostrar los ocultos") { mostrarHuerfanos = true }
+                    .foregroundStyle(tema.acento)
+            }
+            .padding(.top, 24)
         } else if juegos.isEmpty {
-            Text(filtro == .listos
-                 ? "Todavía no hay juegos listos. Construye uno y aparecerá aquí con su marca verde."
-                 : "Ningún juego coincide con la búsqueda.")
-                .foregroundStyle(tema.texto2)
-                .padding(.top, 24)
+            // Sin resultados: una frase y Limpiar, como el noHit del
+            // original, no una página vacía.
+            VStack(alignment: .leading, spacing: 10) {
+                Text(busqueda.trimmingCharacters(in: .whitespaces).isEmpty
+                     ? (filtroMostrado == .listos
+                        ? "Todavía no hay juegos listos. Construye uno y aparecerá aquí con su marca verde."
+                        : "Ningún juego está en este filtro.")
+                     : "Ningún juego se llama así.")
+                    .foregroundStyle(tema.texto2)
+                if !busqueda.isEmpty {
+                    Button("Limpiar búsqueda") { busqueda = "" }
+                        .foregroundStyle(tema.acento)
+                }
+            }
+            .padding(.top, 24)
         } else {
             VStack(alignment: .leading, spacing: 18) {
-                if mostrarSecciones && !continuar.isEmpty {
-                    estante(titulo: "Continuar", juegos: continuar)
-                }
-                if mostrarSecciones && !nuevos.isEmpty {
-                    estante(titulo: "Nuevos", juegos: nuevos)
+                if mostrarContinuar, let ultimo = continuar {
+                    estante(titulo: "Continuar", juegos: [ultimo])
                 }
                 vistaActual
             }
@@ -564,8 +787,14 @@ struct BibliotecaView: View {
                         .onLongPressGesture { paginaJuegoID = juego.id }
                     .contextMenu {
                         Button("Página del juego") { paginaJuegoID = juego.id }
+                        if tienda.idsHuerfanos.contains(juego.id) {
+                            Button("Quitar de la biblioteca", role: .destructive) {
+                                confirmarQuitar = juego
+                            }
+                        }
                     }
                     .accessibilityLabel(juego.catalogo.nombre)
+                    .id("juego-\(juego.id)")
                 }
             }
             .simultaneousGesture(pellizcoColumnas)
@@ -599,7 +828,9 @@ struct BibliotecaView: View {
                         Text(elegido.textoVersion)
                             .font(.subheadline).foregroundStyle(tema.texto2)
                         HStack(spacing: 10) {
-                            Button(elegido.estaListo ? "Jugar" : "Construir") {
+                            Button(elegido.estaListo ? "Jugar"
+                                   : elegido.tienePerfil
+                                       ? "Construir" : "Abrir") {
                                 accionPrincipal(elegido)
                             }
                             .font(.headline)
@@ -608,6 +839,12 @@ struct BibliotecaView: View {
                             .background(tema.primario, in: Capsule())
                             Button("Página del juego") { paginaJuegoID = elegido.id }
                                 .foregroundStyle(tema.acento)
+                            if tienda.idsHuerfanos.contains(elegido.id) {
+                                Button("Quitar de la biblioteca",
+                                       role: .destructive) {
+                                    confirmarQuitar = elegido
+                                }
+                            }
                         }
                     }
                     Spacer()
@@ -654,6 +891,11 @@ struct BibliotecaView: View {
                     .onLongPressGesture { paginaJuegoID = juego.id }
                     .contextMenu {
                         Button("Página del juego") { paginaJuegoID = juego.id }
+                        if tienda.idsHuerfanos.contains(juego.id) {
+                            Button("Quitar de la biblioteca", role: .destructive) {
+                                confirmarQuitar = juego
+                            }
+                        }
                     }
                 }
             }
@@ -671,8 +913,14 @@ struct BibliotecaView: View {
             .onLongPressGesture { paginaJuegoID = juego.id }
         .contextMenu {
             Button("Página del juego") { paginaJuegoID = juego.id }
-            Button(juego.estaListo ? "Jugar" : "Construir") {
+            Button(juego.estaListo ? "Jugar"
+                   : juego.tienePerfil ? "Construir" : "Abrir") {
                 accionPrincipal(juego)
+            }
+            if tienda.idsHuerfanos.contains(juego.id) {
+                Button("Quitar de la biblioteca", role: .destructive) {
+                    confirmarQuitar = juego
+                }
             }
         }
     }
@@ -684,6 +932,11 @@ struct BibliotecaView: View {
             .onLongPressGesture { paginaJuegoID = juego.id }
         .contextMenu {
             Button("Página del juego") { paginaJuegoID = juego.id }
+            if tienda.idsHuerfanos.contains(juego.id) {
+                Button("Quitar de la biblioteca", role: .destructive) {
+                    confirmarQuitar = juego
+                }
+            }
         }
     }
 }
@@ -695,6 +948,16 @@ struct CaratulaJuego: View {
     let juego: JuegoBiblioteca
 
     private var tema: TemaPeanuts { TemaPeanuts.efectivo(tienda.ajustes) }
+
+    /// Nuevo (`HomeOrder.isNew` + `Library.isNew`): visto hace menos
+    /// de 14 días, nunca arrancado, con perfil y sin construir; la
+    /// marca va hasta su primer arranque.
+    private var esNuevo: Bool {
+        guard juego.tienePerfil, juego.estado != .construyendo,
+              juego.ultimoJugado == nil else { return false }
+        let edad = Date().timeIntervalSince(juego.fechaAnadido)
+        return edad >= 0 && edad < 14 * 24 * 60 * 60
+    }
 
     var body: some View {
         ZStack(alignment: .topTrailing) {
@@ -732,6 +995,17 @@ struct CaratulaJuego: View {
                 Image(systemName: "exclamationmark.circle.fill")
                     .foregroundStyle(tema.peligro)
                     .background(Circle().fill(tema.tarjeta))
+                    .padding(6)
+            }
+        }
+        .overlay(alignment: .topLeading) {
+            if esNuevo {
+                Text("Nuevo")
+                    .font(.caption2.bold())
+                    .foregroundStyle(tema.sobrePrimario)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(tema.primario, in: Capsule())
                     .padding(6)
             }
         }
@@ -853,7 +1127,7 @@ struct AyudaBibliotecaView: View {
                     LabeledContent("Carpeta de juegos",
                                    value: tienda.configuracion.nombreCarpetaJuegos ?? "Sin elegir")
                     LabeledContent("Juegos encontrados", value: "\(tienda.biblioteca.count)")
-                    Text("Para jugar hará falta el JIT de LiveContainer (SideInstaller) y la memoria ampliada activada, como en tus otros ports.")
+                    Text("Para jugar hará falta el JIT de LiveContainer y la memoria ampliada activada.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }.temaFormulario()
@@ -902,7 +1176,7 @@ struct ImportarView: View {
                         .disabled(!tienda.configuracion.carpetaElegida || tienda.escaneando)
                     LabeledContent("Juegos encontrados",
                                    value: "\(tienda.biblioteca.count)")
-                    Text("Se detectan NSP, XCI, NSZ y XCZ, subcarpetas por title ID y carpetas volcadas (romfs/exefs). Al construir, la app reescribe el código del juego y traduce sus shaders a Metal en el propio iPhone.")
+                    Text("Se detectan NSP, XCI, NSZ, XCZ y .nup, subcarpetas por ID del juego y carpetas volcadas (romfs/exefs). Al construir, la app reescribe el código del juego y traduce sus shaders a Metal en el propio iPhone.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Section("Kits de construcción (.pnk)") {
@@ -927,15 +1201,26 @@ struct ImportarView: View {
                           allowsMultipleSelection: false) { resultado in
                 let destino = eligiendo
                 eligiendo = nil
-                guard case .success(let urls) = resultado, let url = urls.first
-                else { return }
-                switch destino {
-                case .carpeta:
-                    tienda.registrarCarpetaJuegos(url)
-                case .kit:
-                    importarKit(url)
-                case nil:
-                    break
+                switch resultado {
+                case .success(let urls):
+                    guard let url = urls.first else {
+                        aviso = "El selector no devolvió ningún archivo. "
+                            + "Inténtalo de nuevo."
+                        return
+                    }
+                    switch destino {
+                    case .carpeta:
+                        tienda.registrarCarpetaJuegos(url)
+                    case .kit:
+                        importarKit(url)
+                    case nil:
+                        aviso = "No se supo qué ibas a importar. "
+                            + "Elige de nuevo la carpeta o el kit."
+                    }
+                case .failure(let error):
+                    aviso = mensajeErrorSelector(
+                        error,
+                        que: destino == .kit ? "el kit" : "la carpeta de juegos")
                 }
             }
             .alert("Importar", isPresented: Binding(
@@ -982,8 +1267,11 @@ struct ImportarView: View {
                 at: carpeta, withIntermediateDirectories: true)
             try FileManager.default.copyItem(at: url, to: destino)
         } catch {
-            aviso = "No se pudo copiar el kit a la app: "
-                + error.localizedDescription
+            aviso = mensajeErrorArchivo(
+                error,
+                accion: "copiar el kit «\(url.lastPathComponent)» a la app",
+                consejo: "Revisa que el archivo sigue donde estaba y que "
+                    + "queda espacio libre, y vuelve a importarlo.")
             return
         }
         let verificacion = KitsPnk.verificar(ruta: destino.path)
@@ -1025,10 +1313,10 @@ struct ImportarView: View {
         } else {
             faltan = []
         }
-        return "Tier: \(tier). "
+        return "Nivel: \(tier). "
             + (faltan.isEmpty
-               ? "No falta nada (missing: nada)."
-               : "Falta (missing): \(faltan.joined(separator: ", ")).")
+               ? "No falta nada."
+               : "Falta: \(faltan.joined(separator: ", ")).")
     }
 }
 
@@ -1055,11 +1343,13 @@ struct CatalogoView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(juego.nombre)
                     Text("\(juego.titleID) · versión con perfil "
-                         + juego.versiones.joined(separator: ", "))
+                         + (juego.versiones.isEmpty
+                            ? "sin registrar"
+                            : juego.versiones.joined(separator: ", ")))
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }.temaFormulario()
-            .searchable(text: $busqueda, prompt: "Buscar por nombre o title ID")
+            .searchable(text: $busqueda, prompt: "Buscar por nombre o ID del juego")
             .navigationTitle("Juegos (\(tienda.catalogoCompleto.count))")
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
@@ -1071,3 +1361,49 @@ struct CatalogoView: View {
 }
 
 // Menú en el juego, companion en panel y overlay: ver EnJuego.swift.
+
+// MARK: - Errores en español accionable
+
+/// Un fallo del selector de documentos, en español y con qué hacer;
+/// nunca el `localizedDescription` crudo del sistema. Cancelar el
+/// selector no es un fallo: devuelve nil y no se avisa de nada.
+func mensajeErrorSelector(_ error: Error, que: String) -> String? {
+    let ns = error as NSError
+    if ns.domain == NSCocoaErrorDomain,
+       ns.code == NSUserCancelledError {
+        return nil
+    }
+    if ns.domain == NSCocoaErrorDomain,
+       ns.code == NSFileReadNoPermissionError {
+        return "iOS no dio permiso para leer \(que). "
+            + "Elígelo de nuevo en el selector; si está en iCloud, "
+            + "descárgalo antes en Archivos."
+    }
+    return "No se pudo abrir el selector para elegir \(que). "
+        + "Inténtalo de nuevo; si se repite, cierra y vuelve a abrir la app."
+}
+
+/// Un fallo de archivo, en español y con qué hacer; nunca el
+/// `localizedDescription` crudo del sistema.
+func mensajeErrorArchivo(_ error: Error, accion: String,
+                         consejo: String) -> String {
+    let ns = error as NSError
+    let motivo: String
+    if ns.domain == NSCocoaErrorDomain {
+        switch ns.code {
+        case NSFileWriteOutOfSpaceError:
+            motivo = "no queda espacio libre en el iPhone"
+        case NSFileReadNoSuchFileError, NSFileNoSuchFileError:
+            motivo = "el archivo ya no está donde estaba"
+        case NSFileReadNoPermissionError, NSFileWriteNoPermissionError:
+            motivo = "iOS no dio permiso para leerlo o escribirlo"
+        case NSFileWriteFileExistsError:
+            motivo = "ya existe un archivo con ese nombre"
+        default:
+            motivo = "iOS lo rechazó"
+        }
+    } else {
+        motivo = "iOS lo rechazó"
+    }
+    return "No se pudo \(accion): \(motivo). \(consejo)"
+}

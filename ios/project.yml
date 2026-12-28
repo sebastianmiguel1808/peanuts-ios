@@ -894,7 +894,7 @@ targets:
     platform: iOS
     sources:
       - path: PeanutsIOS
-        excludes: [Info.plist, PeanutsIOS.entitlements, LICENSE, NOTICE, LICENSE-MIT-nxnative, root_keys.toml, amiibo_db.tsv]
+        excludes: [Info.plist, PeanutsIOS.entitlements, LICENSE, NOTICE, LICENSE-MIT-nxnative, root_keys.toml, amiibo_db.tsv, standard.ttf, OFL.txt]
       - path: PeanutsIOS/LICENSE
         buildPhase: resources
       - path: PeanutsIOS/NOTICE
@@ -904,6 +904,10 @@ targets:
       - path: PeanutsIOS/root_keys.toml
         buildPhase: resources
       - path: PeanutsIOS/amiibo_db.tsv
+        buildPhase: resources
+      - path: PeanutsIOS/standard.ttf
+        buildPhase: resources
+      - path: PeanutsIOS/OFL.txt
         buildPhase: resources
       - path: PeanutsIOS/pack/tools.zip
         buildPhase: resources
@@ -950,6 +954,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.peanuts.ios
         PRODUCT_NAME: PeanutsIOS
+        MARKETING_VERSION: "0.2.3"
+        CURRENT_PROJECT_VERSION: "1"
         INFOPLIST_FILE: PeanutsIOS/Info.plist
         CODE_SIGNING_ALLOWED: NO
         TARGETED_DEVICE_FAMILY: "1,2"
@@ -961,11 +967,12 @@ targets:
         SUPPORTED_PLATFORMS: iphoneos
         IPHONEOS_DEPLOYMENT_TARGET: "26.0"
         LD_GENERATE_MAP_FILE: YES
+        LD_RUNPATH_SEARCH_PATHS: "@executable_path/Frameworks"
         DEPLOYMENT_POSTPROCESSING: NO
         STRIP_INSTALLED_PRODUCT: NO
         SWIFT_OBJC_BRIDGING_HEADER: PeanutsIOS/PeanutsIOS-Bridging-Header.h
         HEADER_SEARCH_PATHS: $(SRCROOT)/../engine/puente $(SRCROOT)/../engine/kits/include
-        OTHER_LDFLAGS: -lc++ -force_load $(BUILT_PRODUCTS_DIR)/libPeanutsMotor.a -force_load $(SRCROOT)/../engine/kits/target/aarch64-apple-ios/release/libpeanuts_kits.a -force_load $(SRCROOT)/../engine/packer-stage/dmsh/dmsh_xlate.a $(SRCROOT)/../engine/packer-stage/dmsh/bootstrapper.o -force_load $(SRCROOT)/../engine/packer-stage/dmsh/libdmsh_runtime_support.a -force_load $(SRCROOT)/../engine/packer-stage/libpn_helpers.a -Wl,-exported_symbol,_dmsh_xlate_main -Wl,-exported_symbol,_zbic_decompress -Wl,-exported_symbol,_zbic_error_name -Wl,-exported_symbol,_cra_unscramble -Wl,-exported_symbol,_rws_source -Wl,-exported_symbol,_rws_new -Wl,-exported_symbol,_rws_free -Wl,-exported_symbol,_rws_heads -Wl,-exported_symbol,_rws_asked -Wl,-exported_symbol,_rws_word -Wl,-u,_pnk_version -Wl,-u,_pnk_caracteristicas -Wl,-u,_pnk_verificar -Wl,-u,_pnk_instalar -Wl,-u,_pnk_compilar_perfil -Wl,-u,_pnk_diferencia -Wl,-u,_pnk_desde_carpeta -Wl,-u,_pnk_fijar_confianza -Wl,-u,_pnk_verificar_feed -Wl,-u,_pnk_gpu_metal -Wl,-u,_pnk_liberar -Wl,-u,_pn_constructor_encolar -Wl,-u,_pn_constructor_estado_json -Wl,-u,_pn_constructor_responder_permiso_kit -Wl,-u,_pn_constructor_cancelar -Wl,-u,_pn_constructor_registrar_backend -Wl,-u,_pn_constructor_capacidades -Wl,-u,_pn_constructor_vaciar_cola -Wl,-u,_pn_constructor_etapa_texto -Wl,-u,_pn_constructor_progreso -Wl,-u,_pn_constructor_cancelado -Wl,-u,_pn_packer_registrar -Wl,-u,_pn_motor_version_original -Wl,-u,_pn_motor_version_puente -Wl,-u,_pn_motor_estado -Wl,-u,_pn_motor_estado_texto -Wl,-u,_pn_motor_construir -Wl,-u,_pn_motor_lanzar -Wl,-u,_pn_motor_parar -Wl,-u,_pn_motor_aplicar_env -Wl,-u,_pn_motor_registro -Wl,-u,_pn_motor_sonda -Wl,-u,_pn_arranque_preparar -Wl,-u,_pn_arranque_estado -Wl,-u,_pn_arranque_estado_texto -Wl,-u,_pn_arranque_mensaje -Wl,-u,_pn_arranque_codigo_salida -Wl,-u,_pn_arranque_vista_raiz -Wl,-u,_pn_arranque_evento_foco -Wl,-u,_pn_arranque_nota -Wl,-u,_pn_arranque_hz_pantalla -Wl,-u,_pn_arranque_parar -Wl,-u,_nxhost_peanuts_snapshot -Wl,-u,_nxhost_peanuts_frame_size -Wl,-u,_nxhost_peanuts_frame -Wl,-u,_nxhost_peanuts_frame_again -Wl,-u,_nxhost_peanuts_touch -Wl,-u,_nxhost_peanuts_panel -Wl,-u,_nxhost_peanuts_present -Wl,-u,_nxhost_peanuts_rt_state -Wl,-u,_nxhost_peanuts_haptic -Wl,-u,_nxhost_peanuts_local_room -Wl,-u,_nxhost_peanuts_local_kick -Wl,-u,_nxhost_peanuts_local_hosts -Wl,-u,_nxhost_peanuts_amiibo_place -Wl,-u,_nxhost_peanuts_amiibo_remove -Wl,-u,_nxhost_peanuts_amiibo_status -Wl,-u,_nxhost_peanuts_amiibo_wait_lib -Wl,-u,_nxhost_drs_set -Wl,-u,_nxhost_exec_program_callback -Wl,-u,_nxhost_graphics_mode_set -Wl,-U,_dmsh_xlate_main -Wl,-U,_Py_InitializeFromConfig -Wl,-U,_nxhost_fps -Wl,-U,_nxhost_overlay_set -Wl,-U,_nxhost_overlay_state -Wl,-U,_vka_pso_watch -Wl,-U,_vka_pso_watch_learn
+        OTHER_LDFLAGS: -lc++ -force_load $(BUILT_PRODUCTS_DIR)/libPeanutsMotor.a -force_load $(SRCROOT)/../engine/kits/target/aarch64-apple-ios/release/libpeanuts_kits.a -force_load $(SRCROOT)/../engine/packer-stage/dmsh/dmsh_xlate.a $(SRCROOT)/../engine/packer-stage/dmsh/bootstrapper.o -force_load $(SRCROOT)/../engine/packer-stage/dmsh/libdmsh_runtime_support.a -force_load $(SRCROOT)/../engine/packer-stage/libpn_helpers.a -Wl,-exported_symbol,_dmsh_xlate_main -Wl,-exported_symbol,_zbic_decompress -Wl,-exported_symbol,_zbic_error_name -Wl,-exported_symbol,_cra_unscramble -Wl,-exported_symbol,_rws_source -Wl,-exported_symbol,_rws_new -Wl,-exported_symbol,_rws_free -Wl,-exported_symbol,_rws_heads -Wl,-exported_symbol,_rws_asked -Wl,-exported_symbol,_rws_word -Wl,-u,_pnk_version -Wl,-u,_pnk_caracteristicas -Wl,-u,_pnk_verificar -Wl,-u,_pnk_instalar -Wl,-u,_pnk_compilar_perfil -Wl,-u,_pnk_diferencia -Wl,-u,_pnk_desde_carpeta -Wl,-u,_pnk_fijar_confianza -Wl,-u,_pnk_verificar_feed -Wl,-u,_pnk_gpu_metal -Wl,-u,_pnk_liberar -Wl,-u,_pn_constructor_encolar -Wl,-u,_pn_constructor_estado_json -Wl,-u,_pn_constructor_responder_permiso_kit -Wl,-u,_pn_constructor_cancelar -Wl,-u,_pn_constructor_registrar_backend -Wl,-u,_pn_constructor_capacidades -Wl,-u,_pn_constructor_vaciar_cola -Wl,-u,_pn_constructor_etapa_texto -Wl,-u,_pn_constructor_progreso -Wl,-u,_pn_constructor_cancelado -Wl,-u,_pn_packer_registrar -Wl,-u,_pn_motor_version_original -Wl,-u,_pn_motor_version_puente -Wl,-u,_pn_motor_estado -Wl,-u,_pn_motor_estado_texto -Wl,-u,_pn_motor_construir -Wl,-u,_pn_motor_lanzar -Wl,-u,_pn_motor_parar -Wl,-u,_pn_motor_aplicar_env -Wl,-u,_pn_motor_registro -Wl,-u,_pn_motor_sonda -Wl,-u,_pn_arranque_preparar -Wl,-u,_pn_arranque_estado -Wl,-u,_pn_arranque_estado_texto -Wl,-u,_pn_arranque_mensaje -Wl,-u,_pn_arranque_codigo_salida -Wl,-u,_pn_arranque_vista_raiz -Wl,-u,_pn_arranque_evento_foco -Wl,-u,_pn_arranque_nota -Wl,-u,_pn_arranque_hz_pantalla -Wl,-u,_pn_arranque_parar -Wl,-u,_nxhost_peanuts_snapshot -Wl,-u,_nxhost_peanuts_frame_size -Wl,-u,_nxhost_peanuts_frame -Wl,-u,_nxhost_peanuts_frame_again -Wl,-u,_nxhost_peanuts_touch -Wl,-u,_nxhost_peanuts_panel -Wl,-u,_nxhost_peanuts_present -Wl,-u,_nxhost_peanuts_rt_state -Wl,-u,_nxhost_peanuts_haptic -Wl,-u,_nxhost_peanuts_local_room -Wl,-u,_nxhost_peanuts_local_kick -Wl,-u,_nxhost_peanuts_local_hosts -Wl,-u,_nxhost_peanuts_amiibo_place -Wl,-u,_nxhost_peanuts_amiibo_remove -Wl,-u,_nxhost_peanuts_amiibo_status -Wl,-u,_nxhost_peanuts_amiibo_wait_lib -Wl,-u,_nxhost_drs_set -Wl,-u,_nxhost_exec_program_callback -Wl,-u,_nxhost_graphics_mode_set -Wl,-u,_nxhost_cheat_set -Wl,-U,_dmsh_xlate_main -Wl,-U,_Py_InitializeFromConfig -Wl,-U,_nxhost_fps -Wl,-U,_nxhost_overlay_set -Wl,-U,_nxhost_overlay_state -Wl,-U,_vka_pso_watch -Wl,-U,_vka_pso_watch_learn -Wl,-U,_vka_rb_available -Wl,-U,_vka_rb_submit
     entitlements:
       path: PeanutsIOS/PeanutsIOS.entitlements
       properties:

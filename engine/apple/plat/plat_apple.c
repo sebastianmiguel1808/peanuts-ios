@@ -227,30 +227,51 @@ void plat_ptrmap_remove(plat_ptrmap_t *m, const void *k) {
     pthread_mutex_unlock(&m->mu);
 }
 
-/* ---- Slots de hilo guest ---- */
-static pthread_key_t g_slot_key;
+/* ---- Slots de hilo guest ----
+ * Cada slot es una clave pthread propia y la entrada de la key page es
+ * clave*8: el código reescrito (--target apple) lee/escribe directamente
+ * tpidrro_el0 + entrada, como en nxnative (loader.c create_keys,
+ * tsd_check). Antes había un bloque heap tras una sola clave y entradas
+ * 0/8/16/24: el guest pisaba TSD[0..3] (slots internos de pthread) y el
+ * host leía el bloque; nunca se veían. Sin destructor: los valores son
+ * del guest/host (TLS y TLR los libera thread.c por su propia clave). */
+static pthread_key_t g_slot_keys[PLAT_SLOT_N];
 static pthread_once_t g_slot_once = PTHREAD_ONCE_INIT;
-static void slot_key_make(void) { pthread_key_create(&g_slot_key, free); }
-void plat_slots_init(void) { pthread_once(&g_slot_once, slot_key_make); }
+static void slot_keys_make(void) {
+    for (unsigned i = 0; i < PLAT_SLOT_N; i++)
+        if (pthread_key_create(&g_slot_keys[i], NULL)) abort();
+}
+void plat_slots_init(void) { pthread_once(&g_slot_once, slot_keys_make); }
 uint64_t plat_slot_key_entry(unsigned slot) {
-    /* En Apple el bloque vive tras una clave pthread; la entrada que el
-     * loader escribe es el desplazamiento del slot dentro del bloque. El
-     * código reescrito con --target apple llega al bloque por la clave
-     * (ver plat.h); el valor exacto lo fija patch_nso al construir. */
-    return (uint64_t)slot * sizeof(void *);
-}
-plat_slots_t *plat_slots_peek(void) {
     plat_slots_init();
-    return pthread_getspecific(g_slot_key);
+    return slot < PLAT_SLOT_N ? (uint64_t)g_slot_keys[slot] * sizeof(void *) : 0;
 }
-plat_slots_t *plat_slots_own(void) {
-    plat_slots_t *s = plat_slots_peek();
-    if (!s) { s = calloc(1, sizeof *s); if (s) pthread_setspecific(g_slot_key, s); }
-    return s;
+void *plat_slot_value(unsigned slot) {
+    if (slot >= PLAT_SLOT_N) return NULL;
+    plat_slots_init();
+    /* Lectura directa del array TSD, la misma que hace el código
+     * reescrito: sin asignar y segura en manejador de señal. El bit bajo
+     * de tpidrro_el0 es de la biblioteca (tsd_check de nxnative). */
+    uint64_t base;
+    __asm__ volatile("mrs %0, tpidrro_el0" : "=r"(base));
+    return ((void **)(uintptr_t)(base & ~7ull))[g_slot_keys[slot]];
+}
+int plat_slot_store(unsigned slot, void *v) {
+    if (slot >= PLAT_SLOT_N) return -1;
+    plat_slots_init();
+    return pthread_setspecific(g_slot_keys[slot], v);
 }
 void plat_slot_check(uint64_t k18_entry) {
-    plat_slots_t *s = plat_slots();
-    if (!s || k18_entry != plat_slot_key_entry(PLAT_SLOT_K18)) abort();
+    /* Como tsd_check de nxnative: escribir por la clave y leer por la
+     * entrada de la key page, que es lo que hará el código reescrito.
+     * La comprobación anterior solo comparaba el número consigo mismo. */
+    plat_slots_init();
+    if (!k18_entry || k18_entry != plat_slot_key_entry(PLAT_SLOT_K18)) abort();
+    pthread_setspecific(g_slot_keys[PLAT_SLOT_K18], (void *)0x1234);
+    uint64_t base;
+    __asm__ volatile("mrs %0, tpidrro_el0" : "=r"(base));
+    if (((uint64_t *)(uintptr_t)(base & ~7ull))[k18_entry / 8] != 0x1234) abort();
+    pthread_setspecific(g_slot_keys[PLAT_SLOT_K18], NULL);
 }
 
 /* ---- Hilos ---- */

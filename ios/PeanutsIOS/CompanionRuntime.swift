@@ -72,6 +72,12 @@ enum CompanionRuntime {
         var manifiesto: String?
         var huellas: [String: String] = [:]
         for entrada in entradas where !entrada.nombre.hasSuffix("/") {
+            // Duplicada: la huella comprobada sería la de una
+            // y la instalada la otra (la última al extraer).
+            guard huellas[entrada.nombre] == nil else {
+                throw Rechazo.danado(
+                    "trae \(entrada.nombre) dos veces")
+            }
             huellas[entrada.nombre] = ModKits.sha256Hex(entrada.datos)
             if entrada.nombre == "package.json"
                 || entrada.nombre == "dualscreen/manifest.json" {
@@ -280,12 +286,21 @@ enum CompanionRuntime {
             "packs/peanuts", isDirectory: true)
     }
 
+    /// Carpeta del paquete, como CompanionFile.packageName:
+    /// la que este juego ya tiene activa (una por juego), si
+    /// no la del nombre de archivo del catálogo, si no
+    /// DualScreen-<title ID>. Antes salía del nombre visible
+    /// y dos companions con el mismo nombre para juegos
+    /// distintos se pisaban la carpeta, y una actualización
+    /// con otro nombre dejaba dos activos para un juego.
     private static func nombrePaquete(_ info: Info) -> String {
+        if let activo = instaladoEnDisco(titleID: info.titleID) {
+            return activo.carpeta.lastPathComponent
+        }
         if let paquete = info.paqueteArchivo, !paquete.isEmpty {
             return paquete
         }
-        let limpio = info.nombre.filter { $0.isLetter || $0.isNumber }
-        return limpio.isEmpty ? "DualScreen-\(info.titleID)" : limpio
+        return "DualScreen-\(info.titleID)"
     }
 
     private static func versionInstalada(en carpeta: URL) -> String? {
@@ -315,6 +330,19 @@ enum CompanionRuntime {
                          origen: String = "archivo") throws -> Info {
         let info = try leer(datos, nombreArchivo: nombreArchivo)
         try decidir(info, para: titleID)
+        // Más vieja que la instalada no entra en silencio
+        // (CompanionFile.decide: OLDER se pregunta; aquí no
+        // hay pregunta, así que se rechaza con el motivo y
+        // queda la nueva). La misma versión sí reinstala.
+        if let instalada = instaladoEnDisco(titleID: info.titleID),
+           let versionInstalada = instalada.version,
+           ModKits.compararVersiones(info.version,
+                                     versionInstalada) < 0 {
+            throw Rechazo.danado(
+                "es la versión \(info.version) y ya tienes la "
+                + "\(versionInstalada) instalada: no se baja de "
+                + "versión sin decirlo")
+        }
         guard let entradas = try? ZipPnc.leer(datos) else {
             throw Rechazo.noEsCompanion
         }
@@ -415,14 +443,71 @@ enum CompanionRuntime {
         return info
     }
 
-    /// Quita el companion activo de este juego (solo carpetas cuyo
-    /// manifiesto nombra este title ID; las archivadas se quedan).
-    static func quitar(titleID: String) {
+    struct InstaladoEnDisco: Equatable {
+        let nombre: String
+        let version: String?
+        let carpeta: URL
+        var texto: String {
+            version.map { "\(nombre) \($0)" } ?? nombre
+        }
+    }
+
+    /// El companion activo de este juego según el disco, no según
+    /// el registro guardado: carpetas de packs/peanuts cuyo
+    /// manifiesto nombra este title ID. Si se borró a mano o se
+    /// instaló fuera de esta pantalla, esto lo dice tal cual.
+    static func instaladoEnDisco(titleID: String)
+        -> InstaladoEnDisco? {
         guard let raiz = raizInstalacion,
               let hijos = try? FileManager.default.contentsOfDirectory(
                   at: raiz, includingPropertiesForKeys: nil)
-        else { return }
-        for hijo in hijos where !hijo.lastPathComponent.hasPrefix(".") {
+        else { return nil }
+        for hijo in hijos.sorted(by: {
+            $0.lastPathComponent < $1.lastPathComponent
+        }) where !hijo.lastPathComponent.hasPrefix(".")
+            && !hijo.lastPathComponent.hasSuffix(".new")
+            && !hijo.lastPathComponent.hasSuffix(".old") {
+            let manifiesto = hijo.appendingPathComponent(
+                "dualscreen/manifest.json")
+            guard let texto = try? String(contentsOf: manifiesto,
+                                          encoding: .utf8),
+                  campo(String(texto.prefix(4095)), "title_id")?
+                      .uppercased() == titleID.uppercased()
+            else { continue }
+            var nombre = hijo.lastPathComponent
+            if let paquete = try? String(
+                contentsOf: hijo.appendingPathComponent("package.json"),
+                encoding: .utf8),
+               let delPaquete = campo(paquete, "name") {
+                nombre = delPaquete
+            }
+            return InstaladoEnDisco(
+                nombre: nombre,
+                version: versionInstalada(en: hijo),
+                carpeta: hijo)
+        }
+        return nil
+    }
+
+    /// Quita el companion activo de este juego (solo carpetas cuyo
+    /// manifiesto nombra este title ID; las archivadas se quedan).
+    /// Devuelve cuántas carpetas se quitaron de verdad
+    /// (comprobado en disco); -1 si alguna sigue ahí.
+    @discardableResult
+    static func quitar(titleID: String) -> Int {
+        guard let raiz = raizInstalacion,
+              let hijos = try? FileManager.default.contentsOfDirectory(
+                  at: raiz, includingPropertiesForKeys: nil)
+        else { return 0 }
+        var quitadas = 0
+        var fallo = false
+        // También .new/.old de este juego: un .old que queda
+        // resucita en la reparación de la próxima instalación
+        // (Installer.remove los borra). Las archivadas en
+        // .peanuts-versions se quedan, como se declara.
+        for hijo in hijos where !hijo.lastPathComponent.hasPrefix(".")
+            || hijo.lastPathComponent.hasSuffix(".new")
+            || hijo.lastPathComponent.hasSuffix(".old") {
             let manifiesto = hijo.appendingPathComponent(
                 "dualscreen/manifest.json")
             guard let texto = try? String(contentsOf: manifiesto,
@@ -431,7 +516,60 @@ enum CompanionRuntime {
                       .uppercased() == titleID.uppercased()
             else { continue }
             try? FileManager.default.removeItem(at: hijo)
+            if FileManager.default.fileExists(atPath: hijo.path) {
+                fallo = true
+            } else {
+                quitadas += 1
+            }
         }
+        return fallo ? -1 : quitadas
+    }
+
+    /// «Mostrar el companion» apagado emite PN_COMPANION=off en
+    /// el entorno extra (peanuts.c: sin paquete que buscar, ni
+    /// página ni error de carga); encendido retira esa línea.
+    /// Un PN_COMPANION manual con otro valor no se pisa: manda
+    /// él y se dice. Devuelve el estado para la pantalla.
+    static func sincronizarLineaArranque(tienda: Tienda,
+                                         juegoID: String) -> String {
+        guard let ajustes = tienda.ajustesDeJuego(id: juegoID) else {
+            return "Este juego no está en la biblioteca: no hay "
+                + "entorno extra donde emitir PN_COMPANION."
+        }
+        let mostrar = ajustes.wrappedValue.panelCompanion
+        var lineas = ajustes.wrappedValue.entornoExtra
+            .split(separator: "\n", omittingEmptySubsequences: false)
+            .map(String.init)
+        var manual: String?
+        lineas = lineas.filter { linea in
+            let limpia = linea.trimmingCharacters(in: .whitespaces)
+            guard limpia.hasPrefix("PN_COMPANION=") else { return true }
+            let valor = String(limpia.dropFirst("PN_COMPANION=".count))
+            if valor == "off" { return false }
+            manual = valor
+            return true
+        }
+        var estado: String
+        if let manual {
+            estado = "Tu PN_COMPANION=\(manual) manual del entorno "
+                + "extra no se ha pisado y es el que manda al "
+                + "arrancar."
+        } else if mostrar {
+            estado = "Companion permitido al arrancar: el panel lo "
+                + "muestra si hay paquete instalado para este juego."
+        } else {
+            lineas.append("PN_COMPANION=off")
+            estado = "PN_COMPANION=off emitido: al arrancar no se "
+                + "busca ni se carga ningún companion, aunque haya "
+                + "uno instalado."
+        }
+        let nuevo = lineas.filter {
+            !$0.trimmingCharacters(in: .whitespaces).isEmpty
+        }.joined(separator: "\n")
+        if nuevo != ajustes.wrappedValue.entornoExtra {
+            ajustes.wrappedValue.entornoExtra = nuevo
+        }
+        return estado
     }
 
     /// Descarga un companion del catálogo a petición del jugador,
@@ -450,11 +588,19 @@ enum CompanionRuntime {
               datos.count <= 256 << 20 else {
             throw Rechazo.danado("la descarga no llegó entera")
         }
-        if let sha = entrada.sha256 {
-            guard ModKits.sha256Hex(datos) == sha else {
-                throw Rechazo.danado(
-                    "no coincide con la huella publicada; se ha descartado")
-            }
+        // Sin huella publicada no se instala, como
+        // Installer.verify: un paquete nativo sin verificar
+        // no entra por el catálogo.
+        guard let sha = entrada.sha256,
+              sha.count == 64,
+              sha.allSatisfy({ $0.isHexDigit }) else {
+            throw Rechazo.danado(
+                "el catálogo no publica su huella SHA-256: "
+                + "no se instala sin verificar")
+        }
+        guard ModKits.sha256Hex(datos) == sha.lowercased() else {
+            throw Rechazo.danado(
+                "no coincide con la huella publicada; se ha descartado")
         }
         let nombre = "\(entrada.titleID)-\(entrada.paquete)"
             + "-\(entrada.version).dsmod.zip"
@@ -471,7 +617,7 @@ enum CompanionRuntime {
                         options: .atomic)
         return try instalar(datos: datos, nombreArchivo: nombre,
                             para: entrada.titleID,
-                            verificado: entrada.sha256 != nil,
+                            verificado: true,
                             origen: entrada.url)
     }
 

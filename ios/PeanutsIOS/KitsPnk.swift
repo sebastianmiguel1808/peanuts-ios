@@ -31,6 +31,43 @@ enum KitsPnk {
         }
 
         var noEnlazado: Bool { json.contains("\"no_enlazado\"") }
+
+        /// El `error` del JSON, si lo trae, para decirlo tal cual.
+        var errorTexto: String? {
+            guard let datos = json.data(using: .utf8),
+                  let objeto = try? JSONSerialization.jsonObject(with: datos),
+                  let diccionario = objeto as? [String: Any],
+                  let error = diccionario["error"] as? String,
+                  !error.isEmpty else { return nil }
+            return error
+        }
+    }
+
+    /// La ficha de un kit ya leída por el verificador (`pnk_verificar`),
+    /// con los campos que la instalación necesita decidir: de qué juego
+    /// es, su nivel de confianza y lo que pide y esta app no tiene.
+    struct Verificacion {
+        let correcto: Bool
+        let titleID: String
+        let nombre: String
+        let version: String
+        /// 0 oficial, 1 creador de confianza, 2 local o sin firmar.
+        /// Ante la duda, 2: el nivel que pide el sí del jugador.
+        let nivelConfianza: Int
+        let faltan: [String]
+        let error: String?
+    }
+
+    /// Nivel de confianza de un texto/número del verificador o del
+    /// feed (`tier`/`tier_level` del original): `official` 0,
+    /// `trusted_creator`/`trusted` 1, cualquier otra cosa 2.
+    static func nivelConfianza(texto: String?, nivel: Int?) -> Int {
+        if let nivel, (0...2).contains(nivel) { return nivel }
+        switch texto?.trimmingCharacters(in: .whitespaces).lowercased() {
+        case "official", "tier0": return 0
+        case "trusted_creator", "trusted", "tier1": return 1
+        default: return 2
+        }
     }
 
     private typealias FnVersion = @convention(c) () -> UnsafePointer<CChar>?
@@ -85,6 +122,42 @@ enum KitsPnk {
         guard let funcion = simbolo("pnk_verificar", como: FnJson1.self)
         else { return noEnlazado }
         return ruta.withCString { recoger(funcion($0)) }
+    }
+
+    /// La ficha del kit ya interpretada: `verificar` + parseo de
+    /// `title_id`/`version`/`tier`/`missing`. Si el verificador no
+    /// está enlazado o responde mal, `correcto` es false y `error`
+    /// dice por qué; nunca se finge un nivel firmado.
+    static func verificarDetallado(ruta: String) -> Verificacion {
+        let resultado = verificar(ruta: ruta)
+        guard let datos = resultado.json.data(using: .utf8),
+              let objeto = try? JSONSerialization.jsonObject(with: datos),
+              let diccionario = objeto as? [String: Any] else {
+            return Verificacion(
+                correcto: false, titleID: "", nombre: "", version: "",
+                nivelConfianza: 2, faltan: [],
+                error: "El verificador de kits no devolvió un resultado legible.")
+        }
+        let faltan: [String]
+        if let lista = diccionario["missing"] as? [Any] {
+            faltan = lista.map { String(describing: $0) }
+        } else if let texto = diccionario["missing"] as? String,
+                  !texto.isEmpty {
+            faltan = [texto]
+        } else {
+            faltan = []
+        }
+        return Verificacion(
+            correcto: diccionario["ok"] as? Bool == true,
+            titleID: diccionario["title_id"] as? String ?? "",
+            nombre: diccionario["name"] as? String ?? "",
+            version: diccionario["version"] as? String
+                ?? diccionario["kit_version"] as? String ?? "",
+            nivelConfianza: nivelConfianza(
+                texto: diccionario["tier"] as? String,
+                nivel: (diccionario["tier_level"] as? NSNumber)?.intValue),
+            faltan: faltan,
+            error: resultado.errorTexto)
     }
 
     /// Comprueba y desempaqueta el kit en `destino`.

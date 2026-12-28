@@ -45,15 +45,44 @@ static uint64_t g_touch_btn, g_shake_btn, g_kbd_btn;
 static int g_kbd_w, g_kbd_a, g_kbd_s, g_kbd_d;
 static int g_kbd_rl, g_kbd_ru, g_kbd_rr, g_kbd_rd;   // arrow keys pressed with Shift held: right stick (released as right stick regardless of Shift state)
 static int32_t g_touch_lx, g_touch_ly, g_touch_rx, g_touch_ry;
-static int32_t axis_pick(int32_t a, int32_t b) { return abs(b) > abs(a) ? b : a; }
-static void publish(void) {   // touch gamepad, physical keyboard and shake; the host ORs them with player 1's controller and takes whichever stick is deflected more (hle_hid.c)
+// The saved touch layout drawn by the Swift app over this view
+// (ControlesTactiles.swift MandoTactilEnJuegoView, the editor's
+// disposition): its own source in publish(), because dm_input_set
+// is one slot and a second writer would overwrite the keyboard /
+// shake state (and be overwritten by it). While it is active
+// (dm_touch_ext_active) this view's fixed virtual pad and gear
+// hide and unclaimed touches go to the game's touch screen, as
+// with a physical controller; keyboard, shake, physical pads and
+// the game touch screen keep working exactly as before.
+static uint64_t g_ext_btn;
+static int32_t g_ext_lx, g_ext_ly, g_ext_rx, g_ext_ry;
+static int32_t axis_clamp(int32_t v) { return v > DM_STICK_MAX ? DM_STICK_MAX : v < -DM_STICK_MAX ? -DM_STICK_MAX : v; }
+static int32_t axis_pick(int32_t a, int32_t b) { return llabs((long long)b) > llabs((long long)a) ? b : a; }   // llabs: abs(INT32_MIN) es UB
+static void publish(void) {   // touch gamepad, saved-layout overlay, physical keyboard and shake; the host ORs them with player 1's controller and takes whichever stick is deflected more (hle_hid.c)
     pthread_mutex_lock(&g_mu);
     int32_t klx = (g_kbd_d - g_kbd_a) * DM_STICK_MAX, kly = (g_kbd_w - g_kbd_s) * DM_STICK_MAX;
     int32_t krx = (g_kbd_rr - g_kbd_rl) * DM_STICK_MAX, kry = (g_kbd_ru - g_kbd_rd) * DM_STICK_MAX;
-    dm_input_set(g_touch_btn | g_shake_btn | g_kbd_btn,
-                 axis_pick(g_touch_lx, klx), axis_pick(g_touch_ly, kly),
-                 axis_pick(g_touch_rx, krx), axis_pick(g_touch_ry, kry));
+    dm_input_set(g_touch_btn | g_ext_btn | g_shake_btn | g_kbd_btn,
+                 axis_pick(axis_pick(g_touch_lx, klx), g_ext_lx),
+                 axis_pick(axis_pick(g_touch_ly, kly), g_ext_ly),
+                 axis_pick(axis_pick(g_touch_rx, krx), g_ext_rx),
+                 axis_pick(axis_pick(g_touch_ry, kry), g_ext_ry));
     pthread_mutex_unlock(&g_mu);
+}
+void dm_touch_ext_set(uint64_t buttons, int32_t lx, int32_t ly, int32_t rx, int32_t ry) {
+    pthread_mutex_lock(&g_mu);
+    g_ext_btn = buttons;
+    g_ext_lx = axis_clamp(lx); g_ext_ly = axis_clamp(ly);
+    g_ext_rx = axis_clamp(rx); g_ext_ry = axis_clamp(ry);
+    pthread_mutex_unlock(&g_mu);
+    publish();
+}
+static void ext_clear(void) {   // nothing the saved-layout overlay held stays pressed
+    pthread_mutex_lock(&g_mu);
+    BOOL had = g_ext_btn || g_ext_lx || g_ext_ly || g_ext_rx || g_ext_ry;
+    g_ext_btn = 0; g_ext_lx = g_ext_ly = g_ext_rx = g_ext_ry = 0;
+    pthread_mutex_unlock(&g_mu);
+    if (had) publish();
 }
 
 // ---- Physical keyboard (GCKeyboard, Mac key map from front_mac.m) ----
@@ -269,6 +298,7 @@ static int cp_handle_key(GCKeyCode code, BOOL pressed);   // Controller applet p
     CALayer *_controls;                            // holds every control layer: hidden while a physical controller is connected or after a mapped keyboard key press until a direct screen touch (the view itself stays, for game touches)
     BOOL _padOff;                                  // virtual controls are hidden (physical controller connected, or hidden by keyboard use): touches go to the game unless a direct touch restores keyboard-hidden controls
     BOOL _padConnected;                            // a physical controller is connected (GameController or Switch 2 Bluetooth)
+    BOOL _extActive;                               // the Swift saved-layout overlay governs the touch controls: this view's fixed pad and gear hide, its touches go to the game
     BOOL _kbHidden;                                // a mapped physical keyboard key hid the virtual controls until the next direct screen touch or keyboard disconnect
     GCKeyboard *_keyboard;                         // coalesced physical keyboard (GameController)
     NSHashTable<id> *_textEditing;                 // active UITextField / UITextView editors; weak so a deallocated field never sticks editing on
@@ -403,7 +433,18 @@ static BOOL parseMenuPosition(NSString *value, CGPoint *out) {
 - (BOOL)dpadOn { return !_hidden[P_DPAD]; }
 - (BOOL)rightStickOn { return !_hidden[P_RSTICK]; }
 - (BOOL)stickClicksOn { return !_hidden[P_L3R3]; }
-- (BOOL)customOffered { return !_padOff && !_tap; }
+- (BOOL)customOffered { return !_padOff && !_tap && !_extActive; }
+- (void)setExtActive:(BOOL)on {
+    if (_extActive == on) return;
+    [self reset];   // no native or overlay key stays held across the change
+    _extActive = on;
+    _menu.hidden = on || _menuMode == DmMenuModeOff;
+    if (on) [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(fadeMenu) object:nil];
+    else [self showMenu];
+    [self updateControlsVisibility];
+    [self setNeedsLayout];
+}
+- (BOOL)padConnected { return _padConnected; }
 - (BOOL)swapFace { return _swapFace; }
 - (int)padScale { return _padScale; }
 - (int)padOpacity { return _padOpacity; }
@@ -708,7 +749,7 @@ static CGFloat rectDist(CGPoint p, CGRect r) {
     return best;
 }
 - (BOOL)menuTakes:(CGPoint)p {   // the menu button takes a touch in its hit circle unless a locked key's target is nearer (the drawn keys are hidden in Tap and with a controller)
-    if (_menu.hidden || _menuDragging) return NO;
+    if (_menu.hidden || _menuDragging || _extActive) return NO;
     CGFloat distance = dist(p, _menu.center), radius = self.menuHitRadius;
     if (distance > radius) return NO;
     if (_tap || _padOff || (_layout.separated && !CGRectContainsPoint(_layout.controls, p))) return YES;
@@ -867,7 +908,7 @@ static BOOL isDirectScreenTouch(UITouch *t) {
 }
 - (void)touchesEnded:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e { [self endTouches:ts tapped:YES]; }
 - (void)touchesCancelled:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e { [self endTouches:ts tapped:NO]; }
-- (void)reset { [_owner removeAllObjects]; [_faceOf removeAllObjects]; _stick[0] = _stick[1] = nil; for (int i = 0; i < 16; i++) _game[i] = nil; [self pushGame]; [self recompute]; }
+- (void)reset { [_owner removeAllObjects]; [_faceOf removeAllObjects]; _stick[0] = _stick[1] = nil; for (int i = 0; i < 16; i++) _game[i] = nil; ext_clear(); [self pushGame]; [self recompute]; }
 
 // ---- Shapes ----
 static CGPathRef circlePath(CGPoint c, CGFloat r) { return CGPathCreateWithEllipseInRect(CGRectMake(c.x - r, c.y - r, 2 * r, 2 * r), NULL); }
@@ -954,7 +995,7 @@ static void placeLabel(CATextLayer *t, CGPoint c, CGFloat fs) {
 }
 
 - (void)updateControlsVisibility {
-    BOOL hidden = _padConnected || _kbHidden;
+    BOOL hidden = _padConnected || _kbHidden || _extActive;
     if (_padOff == hidden) return;
     _padOff = hidden;
     _controls.hidden = hidden;
@@ -1427,6 +1468,11 @@ UIView *dm_gamepad_view(CGRect frame) { DmGamepad *v = [[DmGamepad alloc] initWi
 void dm_gamepad_arrange(UIView *view, DmLayout layout) { [(DmGamepad *)view arrange:layout]; }
 void dm_gamepad_opmode_changed(void) { [g_view opmodeChanged]; }
 void dm_gamepad_touch_feedback(bool on) { [g_view setTouchFeedback:on]; }
+void dm_touch_ext_active(bool on) {   // the Swift saved-layout overlay governs (on) or this view's fixed pad does (off); main thread, like the other dm_pad_* setters
+    if (!NSThread.isMainThread) { dispatch_async(dispatch_get_main_queue(), ^{ dm_touch_ext_active(on); }); return; }
+    [g_view setExtActive:on];
+}
+bool dm_touch_ext_pad_connected(void) { return g_view && [g_view padConnected]; }   // a physical controller is connected: the overlay hides, as this pad does
 bool dm_pad_tap(void) { return g_view && [g_view tapMode]; }
 bool dm_pad_tap_offered(void) { return dm_opmode() == 0; }
 void dm_pad_tap_set(bool on) { [g_view setTapMode:on]; }
@@ -1450,9 +1496,11 @@ void dm_gamepad_active(void) {   // On become active: motion_apple.h, Switch 2 t
 }
 void dm_gamepad_inactive(void) {   // On resign active: pause Switch 2 input until become active, and release everything held
     dispatch_async(dispatch_get_main_queue(), ^{ g_s2_off = 1; g_s2_cap_held = 0; dm_switch2_active(0); [g_view reset]; pads_release(); });
+    ext_clear();
     pthread_mutex_lock(&g_mu); kbd_clear_locked(); g_shake_btn = 0; pthread_mutex_unlock(&g_mu); publish();
 }
 void dm_gamepad_reset(void) {   // Release everything held (e.g. an in-app alert such as front_user_select, which does not resign active)
     dispatch_async(dispatch_get_main_queue(), ^{ [g_view reset]; pads_release(); });
+    ext_clear();
     pthread_mutex_lock(&g_mu); kbd_clear_locked(); g_shake_btn = 0; pthread_mutex_unlock(&g_mu); publish();
 }

@@ -7,6 +7,7 @@ Solo lee metadatos del perfil (nombre, title ID, versiones); ningún archivo de 
 """
 import json
 import pathlib
+import re
 import sys
 
 raiz = pathlib.Path(__file__).resolve().parent.parent
@@ -34,10 +35,24 @@ for carpeta in sorted(games.iterdir()):
             title_id = valor
         elif clave == "build" and len(campos) > 2:
             versiones.append(campos[2].strip())
-    if nombre:
-        catalogo.append({"titleID": title_id, "nombre": nombre, "versiones": versiones})
+    if not nombre:
+        continue
+    title_id = title_id.upper()
+    if not re.fullmatch(r"[0-9A-F]{16}", title_id):
+        sys.exit(f"{tsv}: title_id no válido: {title_id!r}")
+    if title_id != carpeta.name.upper():
+        sys.exit(f"{tsv}: title_id {title_id} != carpeta {carpeta.name}")
+    # Versiones sin repetir, en el orden del perfil.
+    versiones = list(dict.fromkeys(v for v in versiones if v))
+    catalogo.append({"titleID": title_id, "nombre": nombre,
+                     "versiones": versiones})
 
-catalogo.sort(key=lambda j: j["nombre"].lower())
+ids = [j["titleID"] for j in catalogo]
+if len(ids) != len(set(ids)):
+    sys.exit("catálogo con title ID repetidos: no se escribe")
+if len(catalogo) < 100:
+    sys.exit(f"solo {len(catalogo)} juegos: ¿upstream incompleto?")
+catalogo.sort(key=lambda j: (j["nombre"].lower(), j["titleID"]))
 salida = raiz / "ios" / "PeanutsIOS" / "catalogo.json"
 salida.write_text(json.dumps(catalogo, ensure_ascii=False, indent=1) + "\n")
 print(f"{len(catalogo)} juegos -> {salida}")

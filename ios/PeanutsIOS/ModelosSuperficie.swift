@@ -119,6 +119,22 @@ struct DisposicionTactil: Codable, Equatable {
         botonesCombinados = try c.decodeIfPresent([String].self, forKey: .botonesCombinados) ?? []
     }
 
+    /// Nombre visible de un elemento, en español: los id
+    /// internos `home`/`capture` no se enseñan tal cual
+    /// (Inicio/Captura, como los botones de la consola).
+    static func nombreVisible(id: String) -> String {
+        switch id {
+        case "home": return "Inicio"
+        case "capture": return "Captura"
+        case "menos": return "−"
+        case "mas": return "+"
+        case "stickL": return "Stick izquierdo"
+        case "stickR": return "Stick derecho"
+        case "cruceta": return "Cruceta"
+        default: return id
+        }
+    }
+
     /// Cuántos botones se muestran de cuántos hay («15 de 17» del original).
     var textoMostrados: String {
         "\(elementos.filter { $0.visible }.count) de \(elementos.count) botones mostrados"
@@ -130,12 +146,12 @@ struct DisposicionTactil: Codable, Equatable {
 struct Usuario: Codable, Equatable, Identifiable {
     var id: String = UUID().uuidString
     var nombre: String
-    var color: String = "Amarillo"
+    var color: String = "Ámbar"
     var miiID: String? = nil
     var tieneFoto: Bool = false
 
     init(id: String = UUID().uuidString, nombre: String,
-         color: String = "Amarillo", miiID: String? = nil,
+         color: String = "Ámbar", miiID: String? = nil,
          tieneFoto: Bool = false) {
         self.id = id; self.nombre = nombre; self.color = color
         self.miiID = miiID; self.tieneFoto = tieneFoto
@@ -145,9 +161,67 @@ struct Usuario: Codable, Equatable, Identifiable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
         nombre = try c.decodeIfPresent(String.self, forKey: .nombre) ?? "Jugador 1"
-        color = try c.decodeIfPresent(String.self, forKey: .color) ?? "Amarillo"
+        color = try c.decodeIfPresent(String.self, forKey: .color) ?? "Ámbar"
         miiID = try c.decodeIfPresent(String.self, forKey: .miiID)
         tieneFoto = try c.decodeIfPresent(Bool.self, forKey: .tieneFoto) ?? false
+    }
+}
+
+extension Usuario {
+    /// Los 8 fondos de foto del original
+    /// (`UserPictures.BACKGROUND_NAMES`, en su orden), en
+    /// español y con su tono exacto (RGB del original).
+    static let colores: [(nombre: String, rojo: Double,
+                          verde: Double, azul: Double)] = [
+        ("Azul", 0x2E / 255, 0x4A / 255, 0x6B / 255),
+        ("Verde", 0x2F / 255, 0x42 / 255, 0x28 / 255),
+        ("Rosa", 0x5A / 255, 0x2A / 255, 0x37 / 255),
+        ("Ámbar", 0x5A / 255, 0x40 / 255, 0x16 / 255),
+        ("Violeta", 0x3B / 255, 0x35 / 255, 0x50 / 255),
+        ("Marrón", 0x3A / 255, 0x2D / 255, 0x17 / 255),
+        ("Turquesa", 0x1F / 255, 0x4A / 255, 0x4A / 255),
+        ("Óxido", 0x4A / 255, 0x2F / 255, 0x20 / 255),
+    ]
+
+    /// Nombre de color guardado, ya en la lista de 8: los
+    /// nombres de la versión anterior se traducen al fondo
+    /// más cercano (Amarillo→Ámbar, Naranja→Óxido).
+    static func colorValido(_ guardado: String) -> String {
+        if colores.contains(where: { $0.nombre == guardado }) {
+            return guardado
+        }
+        switch guardado {
+        case "Amarillo": return "Ámbar"
+        case "Naranja": return "Óxido"
+        default: return "Ámbar"
+        }
+    }
+
+    /// Nombre como lo guarda la consola (`Users.clean` del
+    /// original): sin saltos ni tabuladores, recortado y de
+    /// 32 bytes UTF-8 como mucho, cortado por carácter.
+    /// Vacío queda vacío: quien crea o renombra lo rechaza.
+    static func nombreLimpio(_ texto: String) -> String {
+        var limpio = texto
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\t", with: " ")
+            .trimmingCharacters(in: .whitespaces)
+        while limpio.utf8.count > 32, !limpio.isEmpty {
+            limpio.removeLast()
+        }
+        return limpio.trimmingCharacters(in: .whitespaces)
+    }
+
+    /// Contador del original (`NameHint`): «5 de 10». Los
+    /// juegos enseñan hasta 10 caracteres; un nombre más
+    /// largo se guarda igual (hasta 32 bytes) y el juego
+    /// puede cortarlo.
+    static func contadorNombre(_ texto: String) -> String {
+        "\(nombreLimpio(texto).count) de 10"
+    }
+
+    static func nombreLargoParaJuegos(_ texto: String) -> Bool {
+        nombreLimpio(texto).count > 10
     }
 }
 
@@ -168,9 +242,9 @@ struct Mii: Codable, Equatable, Identifiable {
     var barba: String = "Sin barba"
     var altura: Double = 0.5
     var complexion: Double = 0.5
-    var colorFavorito: String = "Amarillo"
+    var colorFavorito: String = "Ámbar"
     var origen: String = "Creado aquí"   // Creado aquí / Importado
-    /// CharInfo real (MiiStore del original): create ID en hex y los
+    /// CharInfo real (MiiStore del original): ID de creación en hex y los
     /// campos por clave; vacío = aún solo las opciones de la vista previa.
     var createID: String = ""
     var campos: [String: Int] = [:]
@@ -181,7 +255,7 @@ struct Mii: Codable, Equatable, Identifiable {
          cejas: String = "Normales", nariz: String = "Normal",
          boca: String = "Sonrisa", gafas: String = "Sin gafas",
          barba: String = "Sin barba", altura: Double = 0.5,
-         complexion: Double = 0.5, colorFavorito: String = "Amarillo",
+         complexion: Double = 0.5, colorFavorito: String = "Ámbar",
          origen: String = "Creado aquí") {
         self.id = id; self.nombre = nombre; self.piel = piel
         self.peloEstilo = peloEstilo; self.peloColor = peloColor
@@ -206,7 +280,7 @@ struct Mii: Codable, Equatable, Identifiable {
         barba = try c.decodeIfPresent(String.self, forKey: .barba) ?? "Sin barba"
         altura = try c.decodeIfPresent(Double.self, forKey: .altura) ?? 0.5
         complexion = try c.decodeIfPresent(Double.self, forKey: .complexion) ?? 0.5
-        colorFavorito = try c.decodeIfPresent(String.self, forKey: .colorFavorito) ?? "Amarillo"
+        colorFavorito = Usuario.colorValido(try c.decodeIfPresent(String.self, forKey: .colorFavorito) ?? "Ámbar")
         origen = try c.decodeIfPresent(String.self, forKey: .origen) ?? "Creado aquí"
         createID = try c.decodeIfPresent(String.self, forKey: .createID) ?? ""
         campos = try c.decodeIfPresent([String: Int].self, forKey: .campos) ?? [:]
@@ -429,6 +503,10 @@ struct EstadoSuperficie: Codable, Equatable {
     var miis: [Mii] = []
     var amiibos: [AmiiboVirtual] = []
     var amiiboPorJuego: [String: String] = [:]
+    /// Cuando un juego busca un amiibo (`amiibo_when` del
+    /// original): 0 sugerir uno mío, 1 solo encender la
+    /// pestaña, 2 colocar el último al momento.
+    var amiiboCuando: Int = 0
     var copiasPartida: [CopiaPartida] = []
     var mods: [ModJuego] = []
     var trucos: [TrucoJuego] = []
@@ -448,6 +526,8 @@ struct EstadoSuperficie: Codable, Equatable {
         miis = try c.decodeIfPresent([Mii].self, forKey: .miis) ?? []
         amiibos = try c.decodeIfPresent([AmiiboVirtual].self, forKey: .amiibos) ?? []
         amiiboPorJuego = try c.decodeIfPresent([String: String].self, forKey: .amiiboPorJuego) ?? [:]
+        amiiboCuando = min(2, max(0,
+            try c.decodeIfPresent(Int.self, forKey: .amiiboCuando) ?? 0))
         copiasPartida = try c.decodeIfPresent([CopiaPartida].self, forKey: .copiasPartida) ?? []
         mods = try c.decodeIfPresent([ModJuego].self, forKey: .mods) ?? []
         trucos = try c.decodeIfPresent([TrucoJuego].self, forKey: .trucos) ?? []
@@ -462,8 +542,74 @@ struct EstadoSuperficie: Codable, Equatable {
         return usuarios.first
     }
 
+    /// ¿Otro usuario ya se llama así? (sin distinguir
+    /// mayúsculas ni espacios de los extremos). Dos usuarios
+    /// con el mismo nombre no se distinguen en «¿Quién
+    /// juega?» ni en las partidas por usuario.
+    func nombreUsuarioEnUso(_ nombre: String,
+                            excepto id: String? = nil) -> Bool {
+        let buscado = Usuario.nombreLimpio(nombre).lowercased()
+        guard !buscado.isEmpty else { return false }
+        return usuarios.contains {
+            $0.id != id
+                && Usuario.nombreLimpio($0.nombre).lowercased() == buscado
+        }
+    }
+
     func disposicion(paraJuego juegoID: String?) -> DisposicionTactil {
         if let juegoID, let propia = disposicionesPorJuego[juegoID] { return propia }
         return disposicionGlobal
+    }
+}
+
+// MARK: - Overlay, imagen y panel (valores canónicos)
+
+/// Presets del overlay del original (`HudSettings.LEVELS`):
+/// Apagado conserva el preset; Personalizado son las líneas
+/// propias del jugador. La píldora de cada preset lleva las
+/// líneas de `PILL_*` del original, ni una más: el frametime
+/// va en la tabla, no en la píldora, y el consumo no tiene
+/// fuente en iOS y no se finge.
+enum OverlaySuperficie {
+    static let presets = ["Apagado", "Mínimo", "Normal",
+                          "Completo", "Personalizado"]
+
+    /// Líneas de la píldora por preset, en español.
+    static func lineasPildora(_ preset: String) -> [String] {
+        switch preset {
+        case "Mínimo": return ["fps"]
+        case "Normal": return ["fps", "temperatura"]
+        case "Completo", "Personalizado":
+            return ["fps", "gráfico", "1% low", "temperatura",
+                    "batería", "RAM"]
+        default: return []
+        }
+    }
+}
+
+/// Tamaño de la imagen del original (`PictureFit`): del
+/// 50 % al 100 % en pasos del 5 %, por juego en Android y
+/// global aquí. La forma Rellenar solo existe en los juegos
+/// con plan de aspecto en su perfil (`canFill`); sin ese
+/// plan el original solo ofrece Ajustar y Estirar.
+enum TamanoImagen {
+    static let minimo = 0.5
+    static let maximo = 1.0
+    static let paso = 0.05
+
+    /// Un tamaño guardado, ya en un paso del original.
+    static func normalizado(_ valor: Double) -> Double {
+        let pasos = ((valor - minimo) / paso).rounded()
+        return min(maximo, max(minimo, minimo + pasos * paso))
+    }
+}
+
+/// Panel companion sobre el juego: fracción de alto que
+/// ocupa (0,25–0,7; 0,38 por defecto). La vista previa la
+/// aplica; el panel sobre el juego real aún no la lee y la
+/// fila de Pantallas lo declara.
+enum PanelCompanionSuperficie {
+    static func fraccionValida(_ valor: Double) -> Double {
+        min(0.7, max(0.25, valor))
     }
 }

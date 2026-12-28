@@ -245,17 +245,32 @@ enum { PLAT_SLOT_K18, PLAT_SLOT_KTLS, PLAT_SLOT_KTLR, PLAT_SLOT_KGATE, PLAT_SLOT
 PLAT_FN void plat_slots_init(void);                          // once, before the first module is mapped
 PLAT_FN uint64_t plat_slot_key_entry(unsigned slot);         // what the loader writes into a module's key page for this slot
 PLAT_FN void plat_slot_check(uint64_t k18_entry);            // the main thread reaches the K18 slot through that entry, as the rewritten code will (dies otherwise)
-typedef struct { void *slot18, *slottls, *slottlr, *slotgate; } plat_slots_t;   // = PLAT_SLOT_* order (the key page entries are offsets into it)
-plat_slots_t *plat_slots_own(void);   // this thread's block, made on first use and freed when the thread exits
+typedef struct { void *slot18, *slottls, *slottlr, *slotgate; } plat_slots_t;   // Android only: = PLAT_SLOT_* order (the key page entries are offsets into it)
 #if PLAT_APPLE
-plat_slots_t *plat_slots_peek(void);   // pthread-key block (plat_apple.c); NULL before the first set, never allocates
+// Apple has NO slot block: each slot IS a pthread key in the TSD array the
+// rewritten code indexes directly (tpidrro_el0 + key*8, patch_nso --target
+// apple; nxnative loader.c create_keys/tsd_check). A heap block behind one
+// key (the old plat_apple.c) made guest x18/TLS/TLR/gate read and write
+// TSD[0..3] -- pthread's own slots -- while the host read the block: the
+// two sides never saw each other. Reads go straight to the TSD array (no
+// allocation, no pthread_getspecific: signal handlers read the slots);
+// writes use pthread_setspecific so the key's bookkeeping stays the
+// library's. plat_slot_value/store take a PLAT_SLOT_* index.
+#define PLAT_SLOT_Ktls PLAT_SLOT_KTLS   // dm_slot_get(tls) pastes K##tls
+#define PLAT_SLOT_Ktlr PLAT_SLOT_KTLR
+#define PLAT_SLOT_Kgate PLAT_SLOT_KGATE
+PLAT_FN void *plat_slot_value(unsigned slot);
+PLAT_FN int plat_slot_store(unsigned slot, void *v);
+#define dm_slot_get(s) plat_slot_value(PLAT_SLOT_K##s)
+#define dm_slot_set(s, v) plat_slot_store(PLAT_SLOT_K##s, (void *)(v))
 #else
+plat_slots_t *plat_slots_own(void);   // this thread's block, made on first use and freed when the thread exits
 static inline plat_slots_t *plat_slots_peek(void) { void **tp; __asm__ volatile("mrs %0, tpidr_el0" : "=r"(tp)); return (plat_slots_t *)tp[2]; }
-#endif
 static inline plat_slots_t *plat_slots(void) { plat_slots_t *s = plat_slots_peek(); return s ? s : plat_slots_own(); }
-// A read never allocates (signal handlers read the slots) and gives NULL on a thread that never set one, as an unset pthread key does on Apple
+// A read never allocates (signal handlers read the slots) and gives NULL on a thread that never set one
 #define dm_slot_get(s) (plat_slots_peek() ? plat_slots_peek()->slot##s : NULL)
 #define dm_slot_set(s, v) (plat_slots()->slot##s = (void *)(v), 0)
+#endif
 
 // ---- Threads ----
 // Another thread of this process, by its kernel identity (Apple: mach port; Android: kernel thread ID)

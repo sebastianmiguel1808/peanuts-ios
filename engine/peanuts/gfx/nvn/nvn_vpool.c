@@ -456,7 +456,20 @@ static uint8_t *vshadow_phys_alias(const uint8_t *src, uint64_t size, uint8_t **
     uintptr_t lo = (uintptr_t)src & ~(uintptr_t)(pg - 1), hi = ((uintptr_t)src + size + pg - 1) & ~(uintptr_t)(pg - 1);
     uint8_t *to = vp_alias_anywhere((const uint8_t *)lo, hi - lo);
     if (!to) { *base_out = NULL; *len_out = 0; return (uint8_t *)src; }
-    mprotect(to, hi - lo, PROT_READ | PROT_WRITE);
+    if (mprotect(to, hi - lo, PROT_READ | PROT_WRITE)) {
+        // The alias kept the source's protection (e.g. a pool whose max
+        // protection has no write): writing back through it would fault
+        // unclaimed. Fall back to the source itself, as when the remap
+        // failed, and drop the alias.
+        static _Atomic int nred;
+        if (atomic_fetch_add(&nred, 1) < 8) LOG("[RED] shadow alias of %#lx+%#zx is not writable (errno %d): writeback goes to the source", (unsigned long)lo, (size_t)(hi - lo), errno);
+#if defined(__APPLE__)
+        vm_deallocate(mach_task_self(), (vm_address_t)to, (vm_size_t)(hi - lo));
+#else
+        munmap(to, hi - lo);
+#endif
+        *base_out = NULL; *len_out = 0; return (uint8_t *)src;
+    }
     *base_out = to; *len_out = hi - lo;
     return to + ((uintptr_t)src - lo);
 }
@@ -949,7 +962,13 @@ static int vpool_map(struct vpool *v, const map_req *r) {   // caller holds g_vp
     }
     uintptr_t from = (uintptr_t)ph->mem + (uintptr_t)r->poff;
     if (!vp_alias_fixed(to, (const uint8_t *)from, r->size)) { LOG("[RED] virtual pool remap %#lx -> %p (%#llx bytes) failed (vm_remap/alias backend)", (unsigned long)from, (void *)to, (unsigned long long)r->size); return 0; }
-    mprotect(to, r->size, PROT_READ | PROT_WRITE);   // the source may be write-protected by the dirty tracker at this moment; the alias itself is plain memory
+    if (mprotect(to, r->size, PROT_READ | PROT_WRITE)) {   // the source may be write-protected by the dirty tracker at this moment; the alias itself is plain memory
+        // A read-only alias would fault guest writes through the virtual
+        // address with no dirty range claiming them: refuse the mapping
+        // truthfully instead of registering a run that cannot be written.
+        LOG("[RED] virtual pool alias %p+%#llx is not writable (errno %d): mapping refused", (void *)to, (unsigned long long)r->size, errno);
+        return 0;
+    }
     vrun_set(v, (uint64_t)r->voff, (uint64_t)r->voff + r->size, 1);
     uint64_t end = (uint64_t)r->voff + r->size;
     if (end >> 27 > v->top >> 27) LOG("[nvn] virtual pool %p: mapped up to %#llx (%d runs)", (const void *)v->pool, (unsigned long long)end, v->nrun);

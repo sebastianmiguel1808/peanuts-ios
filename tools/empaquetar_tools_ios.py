@@ -51,6 +51,12 @@ INCLUIR = [
     "packer/vk_android_spv_native/spvn.c",
     "packer/rwspin_native/rwspin.c",
     "kits/signing-key.pub",
+    # Licencias de lo que viaja compilado o en el zip (Ryujinx
+    # del traductor, zbic): el IPA no debe llevar el código sin
+    # su aviso.
+    "third_party/ryujinx/LICENSE.txt",
+    "third_party/ryujinx/COPYING.GPL-3.0",
+    "third_party/zstd-zbic/LICENSE",
 ]
 # Perfiles completos (bundled), menos lo que build.gradle excluye.
 EXCLUIR_JUEGO = ("README.md", "vk_prewarm.bin", "vk_programs.bin",
@@ -68,6 +74,8 @@ def reunir(upstream):
     archivos = {}   # ruta en el zip -> ruta en disco
     for patron in INCLUIR:
         for f in sorted(upstream.glob(patron)):
+            if f.is_symlink():
+                raise SystemExit(f"symlink no admitido en tools.zip: {f}")
             if f.is_file() and "__pycache__" not in f.parts:
                 archivos[f.relative_to(upstream).as_posix()] = f
     juegos = upstream / "games"
@@ -79,6 +87,8 @@ def reunir(upstream):
             continue
         perfiles += 1
         for f in sorted(juego.rglob("*")):
+            if f.is_symlink():
+                raise SystemExit(f"symlink no admitido en tools.zip: {f}")
             if not f.is_file() or f.name in EXCLUIR_JUEGO:
                 continue
             rel = f.relative_to(upstream)

@@ -387,6 +387,16 @@ int pn_constructor_encolar(const pn_constructor_peticion_t *peticion,
     t->directorio_pack = duplicar(peticion->directorio_pack);
     t->directorio_trabajo = duplicar(peticion->directorio_trabajo);
     t->ruta_kit_local = duplicar(peticion->ruta_kit_local);
+    if (!t->title_id || !t->ruta_juego || !t->directorio_pack ||
+        !t->directorio_trabajo ||
+        (peticion->nombre && !t->nombre) ||
+        (peticion->ruta_claves && !t->ruta_claves) ||
+        (peticion->ruta_firmware && !t->ruta_firmware) ||
+        (peticion->ruta_kit_local && !t->ruta_kit_local)) {
+        liberar_trabajo(t);
+        poner_error(error, capacidad_error, "Sin memoria para encolar.");
+        return PN_CONSTRUCTOR_ARGUMENTO_INVALIDO;
+    }
     t->permiso_kit = peticion->permiso_kit;
     t->estado = PN_CONSTRUCTOR_EN_COLA;
     t->etapa_porcentaje = -1;
@@ -409,6 +419,15 @@ int pn_constructor_encolar(const pn_constructor_peticion_t *peticion,
         if (pthread_create(&hilo, NULL, hilo_constructor, NULL) == 0) {
             pthread_detach(hilo);
             g_hilo_vivo = 1;
+        } else {
+            // Sin hilo no hay build: fuera de la cola y error veraz,
+            // no un trabajo encolado para siempre.
+            g_en_cola--;
+            pthread_mutex_unlock(&g_mutex);
+            liberar_trabajo(t);
+            poner_error(error, capacidad_error,
+                        "No se pudo arrancar el hilo de construcción.");
+            return PN_CONSTRUCTOR_ARGUMENTO_INVALIDO;
         }
     }
     int id = t->id;

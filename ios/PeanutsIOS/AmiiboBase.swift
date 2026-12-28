@@ -159,11 +159,28 @@ enum AmiiboBase {
     }
 
     /// El apodo que lee el juego: el personaje sin la variante, ≤10.
+    /// Acepta el nombre crudo («Link - Archer») y el ya
+    /// mostrado («Link (Archer)», que es lo que guarda la
+    /// colección): sin esto el apodo salía «Link (Arch».
+    /// Sin saltos ni controles: viaja en una línea clave=valor
+    /// de la descripción y un salto inyectaría otra clave.
     static func apodo(_ nombre: String) -> String {
-        let base = nombre.range(of: " - ").map {
+        var base = nombre.range(of: " - ").map {
             String(nombre[..<$0.lowerBound])
         } ?? nombre
-        return String(base.prefix(10))
+        if let parentesis = base.range(of: " (") {
+            base = String(base[..<parentesis.lowerBound])
+        }
+        let limpio = base.unicodeScalars.map {
+            CharacterSet.controlCharacters.contains($0)
+                ? " " : String($0)
+        }.joined().trimmingCharacters(in: .whitespaces)
+        return String(limpio.prefix(10))
+    }
+
+    static func esHex(_ texto: String, _ largo: Int) -> Bool {
+        texto.count == largo
+            && texto.allSatisfy { $0.isHexDigit }
     }
 
     static func buscar(_ texto: String, en lista: [Entrada]) -> [Entrada] {
@@ -230,7 +247,10 @@ enum AmiiboBase {
     /// `Application Support/amiibo/own/<ID>-<UID>/`, como el original
     /// (`files/amiibo/own/`): ahí escribe el motor las áreas.
     static func carpetaPropia(id: String, uid: String) -> URL? {
-        guard let base = FileManager.default.urls(
+        // ID/UID vienen de datos guardados: sin comprobarlos,
+        // un «../» saldría de amiibo/own/.
+        guard esHex(id, 16), esHex(uid, 14),
+              let base = FileManager.default.urls(
             for: .applicationSupportDirectory, in: .userDomainMask).first
         else { return nil }
         let carpeta = base.appendingPathComponent(
@@ -245,8 +265,8 @@ enum AmiiboBase {
     /// `miiHex` es el CharInfo del dueño (0x58 bytes en hex).
     static func descripcion(amiibo: AmiiboVirtual, titleID: String?,
                             miiHex: String) -> String? {
-        guard let id = amiibo.amiiboID, id.count == 16,
-              let uid = amiibo.uid, uid.count == 14,
+        guard let id = amiibo.amiiboID, esHex(id, 16),
+              let uid = amiibo.uid, esHex(uid, 14),
               let carpeta = carpetaPropia(id: id, uid: uid)
         else { return nil }
         var lineas = [
@@ -272,14 +292,15 @@ enum AmiiboBase {
         for archivo in archivos.sorted()
         where archivo.hasPrefix("area-") && archivo.hasSuffix(".bin") {
             let access = String(archivo.dropFirst(5).dropLast(4))
-            guard access.count == 8,
+            guard esHex(access, 8),
                   let datos = try? Data(contentsOf:
                       carpeta.appendingPathComponent(archivo)),
-                  datos.count <= 0xD8 else { continue }
+                  datos.count == 0xD8 else { continue }
             lineas.append("area=\(access):\(hex([UInt8](datos)))")
             vistas.insert(access.lowercased())
         }
         if let access = amiibo.areaAccess, let area = amiibo.areaHex,
+           esHex(access, 8), esHex(area, 0xD8 * 2),
            !vistas.contains(access.lowercased()) {
             lineas.append("area=\(access):\(area)")
         }
@@ -381,7 +402,7 @@ enum AmiiboBase {
     /// encendido en algún sitio. Sin respuesta de red se pausa todo
     /// 5 minutos; una foto que AmiiboAPI no tiene se anota un día.
     static func foto(id: String, amiiboEncendido: Bool) async -> Data? {
-        guard fotosPermitidas, amiiboEncendido, id.count == 16,
+        guard fotosPermitidas, amiiboEncendido, esHex(id, 16),
               let carpeta = carpetaFotos() else { return nil }
         let archivo = carpeta.appendingPathComponent("\(id).png")
         if let datos = try? Data(contentsOf: archivo) { return datos }

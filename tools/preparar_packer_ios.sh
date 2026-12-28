@@ -26,14 +26,15 @@ comprueba_macho() { # archivo simbolo
     [ "$(lipo -archs "$1")" = "arm64" ] || falla "$1 no es arm64: $(lipo -archs "$1")"
     MINOS=$(xcrun vtool -show-build "$1" | awk '$1 == "minos" {print $2}')
     echo "$1: arm64, minos $MINOS"
-    case "$MINOS" in 2[0-6].*|1[0-9].*) ;; *) falla "$1 minos $MINOS > 26.0";; esac
+    # 26.0 exacto o anterior: 26.1 ya no arrancaría en iOS 26.0.
+    case "$MINOS" in 26.0|2[0-5].*|1[0-9].*) ;; *) falla "$1 minos $MINOS > 26.0";; esac
     if [ -n "${2:-}" ]; then
         nm -gU "$1" | grep -q " _$2\$" || falla "$1 no exporta $2"
     fi
 }
 descarga() { # url sha256|-
     f=$DL/$(basename "$1")
-    [ -f "$f" ] || curl -fSL -o "$f.part" "$1" && mv "$f.part" "$f"
+    [ -f "$f" ] || curl -fSL --proto '=https' --tlsv1.2 -o "$f.part" "$1" && mv "$f.part" "$f"
     if [ "$2" != "-" ]; then
         echo "$2  $f" | shasum -a 256 -c - || falla "SHA-256 de $f no coincide"
     else
@@ -83,6 +84,10 @@ comprueba_macho "$STAGE/libcapstone.dylib" cs_version
 # la copia real va también a Frameworks/ en el paso de empaquetado).
 rm -rf "$STAGE/app_packages/capstone"
 cp -R "$STAGE/src/capstone-5.0.7/capstone" "$STAGE/app_packages/capstone"
+# Licencia BSD de capstone junto al paquete que viaja en el IPA.
+for lic in "$STAGE/src/capstone-5.0.7"/LICENSE* "$STAGE/src/capstone-5.0.7"/COPYING*; do
+    [ -f "$lic" ] && cp "$lic" "$STAGE/app_packages/capstone/"
+done
 mkdir -p "$STAGE/app_packages/capstone/lib"
 cp "$STAGE/libcapstone.dylib" "$STAGE/app_packages/capstone/lib/libcapstone.dylib"
 
@@ -94,6 +99,10 @@ mkdir -p "$STAGE/app_packages/lz4/block" "$STAGE/app_packages/lz4/frame"
 cp "$L/lz4/__init__.py" "$L/lz4/version.py" "$STAGE/app_packages/lz4/"
 cp "$L/lz4/block/__init__.py" "$STAGE/app_packages/lz4/block/"
 cp "$L/lz4/frame/"*.py "$STAGE/app_packages/lz4/frame/"
+# Licencia BSD de python-lz4 junto al paquete que viaja en el IPA.
+for lic in "$L"/LICENSE* "$L"/COPYING*; do
+    [ -f "$lic" ] && cp "$lic" "$STAGE/app_packages/lz4/"
+done
 SFX=cpython-314-arm64-ios.so
 EXT="-shared -fPIC -O2 -I$INC -I$L/lz4libs -undefined dynamic_lookup"
 # shellcheck disable=SC2086
@@ -106,6 +115,7 @@ $CC $EXT -o "$STAGE/app_packages/lz4/block/_block.$SFX" \
 $CC $EXT -o "$STAGE/app_packages/lz4/frame/_frame.$SFX" \
     "$L/lz4/frame/_frame.c" "$L/lz4libs/lz4.c" "$L/lz4libs/lz4hc.c" \
     "$L/lz4libs/lz4frame.c" "$L/lz4libs/xxhash.c"
+comprueba_macho "$STAGE/app_packages/lz4/_version.$SFX" PyInit__version
 comprueba_macho "$STAGE/app_packages/lz4/block/_block.$SFX" PyInit__block
 comprueba_macho "$STAGE/app_packages/lz4/frame/_frame.$SFX" PyInit__frame
 

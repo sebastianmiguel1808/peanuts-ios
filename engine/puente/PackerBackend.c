@@ -18,7 +18,9 @@
 
 #include "PackerBackend.h"
 
+#include <dirent.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -208,12 +210,13 @@ static int desempaquetar_zip(const char *zip, const char *destino) {
                  n_comentario = u16(cd + 32);
         uint32_t local = u32(cd + 42);
         char nombre[1024];
-        if (n_nombre >= sizeof nombre) { resultado = -1; break; }
+        if (n_nombre == 0 || n_nombre >= sizeof nombre) { resultado = -1; break; }
         memcpy(nombre, cd + 46, n_nombre);
         nombre[n_nombre] = '\0';
         offset += 46 + n_nombre + n_extra + n_comentario;
-        if (nombre[0] == '/' || strstr(nombre, "../") ||
-            !strcmp(nombre, ".."))
+        if (nombre[0] == '/' || strchr(nombre, '\\') ||
+            strstr(nombre, "../") || !strcmp(nombre, "..") ||
+            (n_nombre >= 3 && !strcmp(nombre + n_nombre - 3, "/..")))
             continue;
         char salida[2048];
         snprintf(salida, sizeof salida, "%s/%s", destino, nombre);
@@ -249,8 +252,10 @@ fin:
 #if PN_CON_PYTHON
 // Runner espejo de dm_pack.c (ver cabecera del archivo).
 static const char RUNNER[] =
-"import os, runpy, signal, sys, traceback\n"
-"_signal, _execs = signal.signal, {k: getattr(os, k) for k in ('fork', 'execv', 'execve') if hasattr(os, k)}\n"
+"import os, runpy, signal, subprocess, sys, traceback\n"
+"# Sin fork/exec/subprocesos en dispositivo (LiveContainer: el proceso es la app, con CPython y NativeAOT dentro; un fork con hilos de los dos runtimes es corrupción). El runner del original solo tapaba fork/execv/execve; subprocess/posix_spawn/system/popen quedaban abiertos y pa.commit() (git) los usaba.\n"
+"_signal, _execs = signal.signal, {k: getattr(os, k) for k in ('fork', 'forkpty', 'execv', 'execve', 'execl', 'execle', 'execlp', 'execvp', 'execvpe', 'posix_spawn', 'posix_spawnp', 'system', 'popen') if hasattr(os, k)}\n"
+"_popen = subprocess.Popen\n"
 "def _no_signal(s, h):\n"
 "    return signal.getsignal(s)\n"
 "def _no_exec(*a, **k):\n"
@@ -260,6 +265,7 @@ static const char RUNNER[] =
 "    f = open(log, 'a', buffering=1, encoding='utf-8', errors='backslashreplace') if log else None\n"
 "    signal.signal = _no_signal\n"
 "    for k in _execs: setattr(os, k, _no_exec)\n"
+"    subprocess.Popen = _no_exec\n"
 "    if f: sys.stdout = sys.stderr = f\n"
 "    code = 0\n"
 "    try:\n"
@@ -288,6 +294,7 @@ static const char RUNNER[] =
 "        argv, path, environ, mods, out, err, cwd = saved\n"
 "        sys.argv, sys.path[:], sys.stdout, sys.stderr = argv, path, out, err\n"
 "        signal.signal = _signal\n"
+"        subprocess.Popen = _popen\n"
 "        for k, v in _execs.items(): setattr(os, k, v)\n"
 "        for k in set(os.environ) - set(environ): del os.environ[k]\n"
 "        for k, v in environ.items():\n"
@@ -301,14 +308,14 @@ static const char RUNNER[] =
 "    return code\n";
 
 static pthread_mutex_t g_py_lock = PTHREAD_MUTEX_INITIALIZER;
-static int g_py_arrancado;
+static atomic_int g_py_arrancado;
 static PyObject *g_runner;
-static unsigned long g_py_hilo;
-static int g_py_interrumpido;
+static atomic_ulong g_py_hilo;
+static atomic_int g_py_interrumpido;
 
 static int python_arrancar(const char *home, char *error, size_t capacidad) {
     pthread_mutex_lock(&g_py_lock);
-    if (g_py_arrancado) { pthread_mutex_unlock(&g_py_lock); return 0; }
+    if (atomic_load(&g_py_arrancado)) { pthread_mutex_unlock(&g_py_lock); return 0; }
     if (!&Py_InitializeFromConfig) {
         poner_error(error, capacidad,
                     "El Python embebido no está enlazado en esta compilación, "
@@ -350,21 +357,27 @@ static int python_arrancar(const char *home, char *error, size_t capacidad) {
         return -1;
     }
     PyEval_SaveThread();
-    g_py_arrancado = 1;
+    atomic_store(&g_py_arrancado, 1);
     pthread_mutex_unlock(&g_py_lock);
     return 0;
 }
 
 static void python_interrumpir(void) {
-    pthread_mutex_lock(&g_py_lock);
-    int arrancado = g_py_arrancado;
-    pthread_mutex_unlock(&g_py_lock);
-    if (!arrancado) return;
+    // Sin g_py_lock: python_correr lo tiene durante toda la corrida
+    // y el vigilante se quedaba esperando el cerrojo hasta que la
+    // etapa terminaba sola — cancelar no cancelaba nada y tampoco
+    // llegaba el nximport_cancel de después. La señal va por
+    // excepción asíncrona al hilo del packer (install_signal_handlers
+    // =0: las señales del proceso son de la app/NativeAOT, no de
+    // Python); si ese hilo está en una llamada nativa (traductor,
+    // importador, capstone) llega al volver a bytecode, por eso el
+    // vigilante también llama nximport_cancel.
+    if (!atomic_load(&g_py_arrancado)) return;
+    unsigned long hilo = atomic_load(&g_py_hilo);
+    if (!hilo) return;
     PyGILState_STATE gil = PyGILState_Ensure();
-    if (g_py_hilo) {
-        PyThreadState_SetAsyncExc(g_py_hilo, PyExc_KeyboardInterrupt);
-        g_py_interrumpido = 1;
-    }
+    PyThreadState_SetAsyncExc(hilo, PyExc_KeyboardInterrupt);
+    atomic_store(&g_py_interrumpido, 1);
     PyGILState_Release(gil);
 }
 
@@ -372,10 +385,10 @@ static void python_interrumpir(void) {
 static int python_correr(const char *herramienta, int argc, char **argv,
                          const char *const *env, const char *log) {
     pthread_mutex_lock(&g_py_lock);
-    if (!g_py_arrancado) { pthread_mutex_unlock(&g_py_lock); return -1; }
+    if (!atomic_load(&g_py_arrancado)) { pthread_mutex_unlock(&g_py_lock); return -1; }
     PyGILState_STATE gil = PyGILState_Ensure();
-    g_py_hilo = PyThread_get_thread_ident();
-    g_py_interrumpido = 0;
+    atomic_store(&g_py_hilo, PyThread_get_thread_ident());
+    atomic_store(&g_py_interrumpido, 0);
     PyObject *args = PyList_New(0), *envl = PyList_New(0);
     for (int i = 0; i < argc; i++) {
         PyObject *s = PyUnicode_DecodeFSDefault(argv[i]);
@@ -392,11 +405,11 @@ static int python_correr(const char *herramienta, int argc, char **argv,
     int codigo = 1;
     if (r) { codigo = (int)PyLong_AsLong(r); Py_DECREF(r); }
     else PyErr_Print();
-    if (g_py_interrumpido) {
-        PyThreadState_SetAsyncExc(g_py_hilo, NULL);
+    if (atomic_load(&g_py_interrumpido)) {
+        PyThreadState_SetAsyncExc(atomic_load(&g_py_hilo), NULL);
         if (codigo != 0) codigo = 130;
     }
-    g_py_hilo = 0;
+    atomic_store(&g_py_hilo, 0);
     if (PyErr_Occurred()) PyErr_Clear();
     Py_DECREF(args);
     Py_DECREF(envl);
@@ -634,6 +647,26 @@ static int termina_en(const char *ruta, const char *sufijo) {
     return 1;
 }
 
+
+// Borra un directorio y su contenido (solo rutas nuestras de
+// trabajo/importado). -1 si algo queda.
+static int borrar_directorio(const char *ruta) {
+    DIR *d = opendir(ruta);
+    if (!d) return remove(ruta);
+    struct dirent *e;
+    int rc = 0;
+    while ((e = readdir(d)) != NULL) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        char hijo[4096];
+        snprintf(hijo, sizeof hijo, "%s/%s", ruta, e->d_name);
+        if (es_directorio(hijo)) { if (borrar_directorio(hijo) != 0) rc = -1; }
+        else if (remove(hijo) != 0) rc = -1;
+    }
+    closedir(d);
+    if (rmdir(ruta) != 0) rc = -1;
+    return rc;
+}
+
 static pn_constructor_resultado_t etapa_importar(
         void *usuario, const pn_constructor_peticion_t *peticion,
         pn_constructor_contexto_t *ctx, char *error, size_t capacidad) {
@@ -645,6 +678,10 @@ static pn_constructor_resultado_t etapa_importar(
     }
     crear_directorios(peticion->directorio_trabajo);
     crear_directorios(peticion->directorio_pack);
+    // Limpiar el stop de un cancelar anterior (nximport.h: el
+    // llamante limpia al empezar); sin esto, tras cancelar una vez
+    // toda importación posterior moría al instante.
+    if (&nximport_cancel) nximport_cancel(0);
     if (peticion->ruta_claves) {
         pn_constructor_progreso(ctx, 0, 0, "comprobando tus claves (prod.keys)");
         if (nximport_keys(peticion->ruta_claves) != 0) {
@@ -694,17 +731,29 @@ static pn_constructor_resultado_t etapa_importar(
             &nximport_extract_exefs) {
             // Modo directo: solo ExeFS, el RomFS se lee donde está
             // (cero gigabytes copiados; el defecto en iOS).
-            char salida[4096];
+            char salida[4096], parcial[4096], manifiesto[4096];
             snprintf(salida, sizeof salida, "%s/importado/%s",
                      peticion->directorio_trabajo, peticion->title_id);
-            crear_directorios(salida);
+            snprintf(parcial, sizeof parcial, "%s.parcial", salida);
+            // A un parcial limpio y con manifiesto comprobado: antes
+            // se extraía sobre el directo anterior (restos de otra
+            // actualización/DLC) y un éxito sin nsp-direct.tsv se
+            // daba por bueno hasta que el scan fallaba sin motivo.
+            borrar_directorio(parcial);
+            crear_directorios(parcial);
             pn_constructor_progreso(ctx, 0, 0,
                                     "importando en modo directo (sin copiar el RomFS)");
-            if (nximport_extract_exefs(salida, entradas, 1, peticion->title_id,
-                                       progreso_import, &progreso) == 0) {
-                snprintf(efectiva, sizeof efectiva, "%s", salida);
-                directo = 1;
+            snprintf(manifiesto, sizeof manifiesto, "%s/nsp-direct.tsv", parcial);
+            if (nximport_extract_exefs(parcial, entradas, 1, peticion->title_id,
+                                       progreso_import, &progreso) == 0 &&
+                existe(manifiesto)) {
+                borrar_directorio(salida);
+                if (rename(parcial, salida) == 0) {
+                    snprintf(efectiva, sizeof efectiva, "%s", salida);
+                    directo = 1;
+                }
             }
+            if (!directo) borrar_directorio(parcial);
         }
         if (!directo) {
             char salida[4096];

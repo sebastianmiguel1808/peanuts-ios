@@ -8,8 +8,8 @@ engine/apple/README-nxnative.md	nxnative	README.md	5c02864af20f958a7cca5fba0d62d
 engine/apple/front/CloudSaves.h	nxnative	dm/ios/Sources/CloudSaves.h	bc463e5db8850142d03050cb472099b2d245d4e84e9a6870d9436436f54b6213
 engine/apple/front/CloudSaves.m	nxnative	dm/ios/Sources/CloudSaves.m	fd424fe193fc40199bd436f1e3d54dfb05d66fb23651792a1779d70192f83dca
 engine/apple/front/DmGameMenu.h	nxnative	dm/ios/Sources/DmGameMenu.h	db7af7ed1377b10272762c93bec8f753200e979c5826ce3a0b5225eb36b6eb58
-engine/apple/front/DmGamepad.m	propio	-	7822ccbfc6d55ba30b4e18e6f07c26ce53fde16198f7c64f53dca7753c829741
-engine/apple/front/DmLayout.h	nxnative	dm/ios/Sources/DmLayout.h	92cfaad34fb963fa278e55f26f451443495b44e806c822d4e7f998c660c69eeb
+engine/apple/front/DmGamepad.m	propio	-	b83d39f0b8918637c973c7f0e6604c8113c2a731ea3d55a57cb537babc453111
+engine/apple/front/DmLayout.h	propio	-	61d0ce950525b49c220a0ac4b5a9ac3fdd384ad6618e2ec329eacefdc544b6e4
 engine/apple/front/DmRotation.h	nxnative	dm/ios/Sources/DmRotation.h	977994c449cbc67359a1324a0234f20ca430ce20530b08193ef15bb7cf742746
 engine/apple/front/account_users.h	nxnative	dm/host/account_users.h	780c73b1e89e7ce91e58c85059f584f2022ba264d4dc59133c5c85a34600e107
 engine/apple/front/dm_input.h	propio	-	ed2d67109a866448625f6664a654d3fca928eca9c641eb70b3122e39fc1c6f77
@@ -157,7 +157,7 @@ engine/apple/host/ssl_backend.h	nxnative	dm/host/ssl_backend.h	c1ad1a4ced093168f
 engine/apple/host/stick_deadzone.h	nxnative	dm/host/stick_deadzone.h	3351f67e2a6f225d3347e26c19ec65456201488c72d94139bd206a5073dbe454
 engine/apple/host/switch2_proto.h	nxnative	dm/host/switch2_proto.h	edca7b2b18ac8577db1598f8a462ad8dc8a7cf9f2d96aedb70f91dc2072b1544
 engine/apple/host/web_apple.m	nxnative	dm/host/web_apple.m	ba6f032d56d32ad0a5d655bec83e80878ba7629b7e5dfbe723ac06633c203015
-engine/apple/plat/plat_apple.c	propio	-	69c1e8e818789e9c03f811a7dd5f9ece84f136906bb556d9a8f4dd95d131d630
+engine/apple/plat/plat_apple.c	propio	-	3132fdb9dff0f8f6ac65d4b67745d5a695b0c2eb7aed820213b2cff4ab64d26a
 engine/apple/third_party/spirv-cross/GLSL.std.450.h	nxnative	dm/third_party/spirv-cross/GLSL.std.450.h	6f56e094663fded4435ab1d3d8c24d72adb3bf82832fc002ecf0a0d4d96543e9
 engine/apple/third_party/spirv-cross/LICENSE	nxnative	dm/third_party/spirv-cross/LICENSE	cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30
 engine/apple/third_party/spirv-cross/LICENSES/Apache-2.0.txt	nxnative	dm/third_party/spirv-cross/LICENSES/Apache-2.0.txt	44b0a56e80b41a1b0a6bd1292515e806539fd97b30be54c2719e6c763190ab57
@@ -2449,7 +2449,7 @@ engine/peanuts/gfx/nvn/nvn_tex.h	peanuts-native	engine/gfx/nvn/nvn_tex.h	fc18873
 engine/peanuts/gfx/nvn/nvn_texture.c	propio	-	64234ab6af1d8fd301be8a5bee05171e712208285b7ddb93f83783e1c7d0a9d7
 engine/peanuts/gfx/nvn/nvn_thunks.S	peanuts-native	engine/gfx/nvn/nvn_thunks.S	09893a86a2d9817ac7da1e344b617d75238ea31560c1134e161d6e58ba66bce5
 engine/peanuts/gfx/nvn/nvn_timestamp.h	peanuts-native	engine/gfx/nvn/nvn_timestamp.h	d544f17ccb6e30dda63fe08a5668e79cac88abf44916f1740e3987fdf5fbc48b
-engine/peanuts/gfx/nvn/nvn_vpool.c	propio	-	b7548da953ebbc879c58320cb47210d7f69a794f0c389925379c685e0638e295
+engine/peanuts/gfx/nvn/nvn_vpool.c	propio	-	1b7f030ca8dc9dcda314dc7da316cf68419300b827076d2d7b53037e08719749
 engine/peanuts/gfx/nvn/nvn_vprange.h	peanuts-native	engine/gfx/nvn/nvn_vprange.h	0c50436ea9073c2624dfa9e7e59ba2ec1c2b190fddeadff5d6f2f144fe1e6fad
 engine/peanuts/gfx/tex/README.md	peanuts-native	engine/gfx/tex/README.md	2a4b7a64ac450ccdd389f503a6f049ef8efb6a11374dd2b224e64f1859f53ba0
 engine/peanuts/gfx/tex/nvn_deswizzle.c	peanuts-native	engine/gfx/tex/nvn_deswizzle.c	b39e0d8a7c3c008fc25042870c5a6fd82f8dbeba912abe1b59c9b1f4eb397281
@@ -2540,7 +2540,7 @@ engine/peanuts/host/option_patch.h	peanuts-native	engine/host/option_patch.h	81f
 engine/peanuts/host/pack_modules.h	peanuts-native	engine/host/pack_modules.h	c5591c188a0429618fe79674d432520a7e446d9b3f675a8d039811604c61b8f7
 engine/peanuts/host/pad_join.h	peanuts-native	engine/host/pad_join.h	92ffe4f54a9221982f84126c44ed7ecdebacc0e636103c9ef9a5a0f9d2a3c2d8
 engine/peanuts/host/pad_slots.h	peanuts-native	engine/host/pad_slots.h	d673508b348fbf35f2657f99dfaef4ca9ab0f4d1961d9238f24419ae2591133f
-engine/peanuts/host/plat/plat.h	propio	-	3e9a91e9ab366fdc614877260305e651c3161fbfea5135f446321edef70fd55a
+engine/peanuts/host/plat/plat.h	propio	-	73987df16094ee240a187966b2c91ca7f8d2469fddfc0d6d4ff2463642bc32c4
 engine/peanuts/host/plat/plat_guestmap.h	peanuts-native	engine/host/plat/plat_guestmap.h	0dab4870aefe32e1bdb68a8bbb37e1522bb522cef6bfc9caf3a57d547f7b3c4c
 engine/peanuts/host/plat/plat_thread_name.h	peanuts-native	engine/host/plat/plat_thread_name.h	05c230cacd0ba8e2714603082af21ad32ce4ad8cc7d7165dd830f85a8d6eafe4
 engine/peanuts/host/probe.c	propio	-	9763884c71c1915a0684113fe5cabedd8d3b96e29da87b56cfc0ff310a7d9208
@@ -2835,7 +2835,7 @@ engine/peanuts/peanuts/rt/shim/pn_bc_decode.h	peanuts-native	engine/peanuts/rt/s
 engine/peanuts/peanuts/rt/shim/pnrt_services.h	peanuts-native	engine/peanuts/rt/shim/pnrt_services.h	3062b6b651114eb4a26b9be4e8e4b06b1f914c497d48e298d6c6a9835c6475ac
 engine/peanuts/peanuts/rt/shim/shim.cpp	peanuts-native	engine/peanuts/rt/shim/shim.cpp	169be6a8ab3e157797c32ecc168f83fbefe4fe450d25021f5aa8da2612270be4
 engine/peanuts/peanuts/rt/shim/shim_r5.cpp	peanuts-native	engine/peanuts/rt/shim/shim_r5.cpp	78fa9807a4f63640ed70b395072779a097e12e956f797a131bf710880a02958f
-engine/peanuts/peanuts/rt/shim/shim_readback.cpp	peanuts-native	engine/peanuts/rt/shim/shim_readback.cpp	f9ab5bc7bee6717bfe170ff47e864a5423db4ac44d81f96f239bf2f54aa624b1
+engine/peanuts/peanuts/rt/shim/shim_readback.cpp	propio	-	f2b80c08d5b6025f098589c6e816390c1c87e04896d38298f66ea33f73a3f67f
 engine/peanuts/peanuts/rt/shim/shim_services.cpp	peanuts-native	engine/peanuts/rt/shim/shim_services.cpp	e3d49330264b1f5f68513d584eec851487fd82c1f9b2fd7009f23cdde4e18e94
 engine/peanuts/peanuts/rt/shim/stb_impl.cpp	peanuts-native	engine/peanuts/rt/shim/stb_impl.cpp	73aceda1a49605af2d8b2eb1691debbcbd67608b2ccfe8e5af3b321b8cb33221
 engine/peanuts/peanuts/rt/shim/video_core/dsmod/aux_routing.h	peanuts-native	engine/peanuts/rt/shim/video_core/dsmod/aux_routing.h	18d397e361afb1c8d0fbc0171e8aad28b0895668130651d93015e7b1d4dc6331
@@ -3563,13 +3563,13 @@ engine/peanuts/third_party/vulkan-headers/include/vulkan/vulkan_vi.h	peanuts-nat
 engine/peanuts/third_party/zstd/LICENSE	peanuts-native	third_party/zstd/LICENSE	7055266497633c9025b777c78eb7235af13922117480ed5c674677adc381c9d8
 engine/peanuts/third_party/zstd/README.md	peanuts-native	third_party/zstd/README.md	3531f69c145fcca9a70383a35b69d454d1e8126161be8dbcb4423193a2f70618
 engine/peanuts/third_party/zstd/zstddeclib.c	peanuts-native	third_party/zstd/zstddeclib.c	85864a70ce85b8c1697d7f5fe9b54dea031212a9b5cf8ea23c16abd28fb92007
-engine/puente/ArranqueHost.c	propio	-	691d1e0d5973445820ae7c32b34b96a4874e725302dabe8e362fee97f5c3911d
+engine/puente/ArranqueHost.c	propio	-	8b0761d800030fc72c7cd86d2dde69e090dfdd1acb4369e0252ac510df71f05b
 engine/puente/ArranqueHost.h	propio	-	1b844f796c9312e10db3eeb171dd013787acfd0bb547404abe14a0fe813c6ccc
-engine/puente/ConstructorJuego.c	propio	-	e946a5e77f8ac7ad9c110a9f1c661c0c8dfc5d93c47a7b8680fc508dc46ea98d
+engine/puente/ConstructorJuego.c	propio	-	ad475cfa7103d525a581416ba35ab30efba0c67be32d41b81744c15e07ff04d4
 engine/puente/ConstructorJuego.h	propio	-	8f80392baceb7ec5ab167d9ee6a69abac5d66ce462fc04e938404f01de917af9
-engine/puente/PackerBackend.c	propio	-	5b8efa746235990cae364913b3cd8cb0cdb2d8904b41ccefb154a3f52591601e
+engine/puente/PackerBackend.c	propio	-	a7b330e3b2f996dd169c85817491a1f85abbef9bd0ef078e25f9ec6b503989f5
 engine/puente/PackerBackend.h	propio	-	c85f74de5a805aa95897e54e675ec2617f704bc474f3a14f8063c3891a4c78a9
-engine/puente/PeanutsMotor.c	propio	-	48756fa19a3b7df14fe5167d1f86bcd68725bec3ca020bf04e774a93af7462e0
+engine/puente/PeanutsMotor.c	propio	-	92fc8b9e756519b3771faf65c4e0c19769f416a32793e6b20950fa100404cbb3
 engine/puente/PeanutsMotor.h	propio	-	22897b83687146cf54f75cc84b898fdaced02aaf2c31bf0d8a2ae2d90f866821
 engine/traductor/EntradaIos.cs	propio	-	89e64afca6df7ca9982d50c95aba07abbdde0b8baab60de4b0b927c880df2745
 engine/traductor/dmsh_xlate_ios.csproj	propio	-	84b69c5053790b79edf71e4b86e9e108f096320a59bccec569399ad863c4b646

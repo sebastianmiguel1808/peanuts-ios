@@ -131,6 +131,15 @@ enum FeedKits {
         let tamano: Int64
         let usable: Bool
         let versionMinimaApp: String?
+        /// Nivel que el feed firmado declara (`tier` del original):
+        /// 0 oficial, 1 creador de confianza, 2 sin firmar. Es lo que
+        /// el diálogo enseña antes de descargar; el que manda al
+        /// instalar es el del verificador sobre el archivo bajado.
+        let nivelConfianza: Int
+        /// `action` del verificador: install / update / up_to_date /
+        /// downgrade_blocked / requires_newer_app / incompatible_epoch.
+        let accion: String
+        let versionInstalada: String?
         var id: String { titleID }
     }
 
@@ -190,6 +199,12 @@ enum FeedKits {
             }
             if delegaciones != nil || revocaciones != nil {
                 aplicarConfianza(delegaciones: delegaciones,
+                                 revocaciones: revocaciones)
+                // Quedan guardadas: instalar un kit de la instantánea
+                // en otra sesión del app necesita las mismas
+                // delegaciones/revocaciones, no solo las claves raíz
+                // (si no, un kit firmado por delegado saldría tier 2).
+                guardarConfianza(delegaciones: delegaciones,
                                  revocaciones: revocaciones)
             }
 
@@ -337,9 +352,10 @@ enum FeedKits {
     // MARK: Descargar un kit (sin instalarlo)
 
     /// Baja el `.pnk` de una entrada a la carpeta de preparación y
-    /// comprueba su SHA-256. No lo instala: instalar sigue pidiendo
-    /// el sí del jugador en la ficha del kit, como el original.
-    /// Sin permiso del feed solo baja si el jugador lo pide ahora.
+    /// comprueba su SHA-256. No lo instala: eso es
+    /// `descargarYVerificarKit` + `instalarKitPreparado`, tras el sí
+    /// del jugador. Sin permiso del feed solo baja si el jugador lo
+    /// pide ahora.
     static func descargarKit(_ entrada: Entrada,
                              aPeticionDelJugador: Bool = false) async throws -> URL {
         guard permitido || aPeticionDelJugador else {
@@ -384,11 +400,208 @@ enum FeedKits {
         return "\(id)-\(entrada.sha256.lowercased().prefix(12)).pnk"
     }
 
+    // MARK: Descargar e instalar un kit del feed (botón, con permiso)
+
+    /// Un kit ya bajado y verificado, a la espera de instalarse (o del
+    /// sí del jugador si salió tier 2). Nada de esto corre solo: lo
+    /// pide el botón «Descargar e instalar» tras su diálogo de
+    /// permiso, como el Get/Update de la fila del original
+    /// (`KitRow.start` → `KitWork.bring`).
+    struct KitPreparado: Identifiable, Sendable {
+        let entrada: Entrada
+        /// El `.pnk` en la carpeta de preparación, huella ya casada.
+        let archivo: URL
+        /// Nivel que el verificador dio al archivo bajado (manda este,
+        /// no el que el feed declaraba).
+        let nivelConfianza: Int
+        let versionKit: String
+        var id: String { entrada.titleID }
+    }
+
+    /// Baja el kit de una entrada y lo verifica, sin instalarlo:
+    /// feed con firma Ed25519 verificada (la instantánea de la que
+    /// salió la entrada), HTTPS y SHA-256 en `descargarKit`, y el
+    /// verificador Rust sobre el archivo (es de este juego, qué
+    /// nivel tiene, qué le falta a esta app). Un kit que no pasa se
+    /// descarta de la preparación y se dice por qué.
+    /// `aPeticionDelJugador` es el sí del diálogo del botón: sin él y
+    /// sin permiso del feed no se toca la red.
+    static func descargarYVerificarKit(
+        _ entrada: Entrada,
+        firmaFeedVerificada: Bool,
+        aPeticionDelJugador: Bool = false
+    ) async throws -> KitPreparado {
+        guard firmaFeedVerificada else {
+            throw ErrorFeed.mensaje(
+                "La firma del feed no está verificada: no se descarga ningún kit de él.")
+        }
+        let archivo = try await descargarKit(
+            entrada, aPeticionDelJugador: aPeticionDelJugador)
+        aplicarConfianzaGuardada()
+        let ficha = KitsPnk.verificarDetallado(ruta: archivo.path)
+        func rechazar(_ motivo: String) -> ErrorFeed {
+            // Como el staged del original: lo que no pasa, fuera.
+            try? FileManager.default.removeItem(at: archivo)
+            return ErrorFeed.mensaje(motivo)
+        }
+        guard ficha.correcto else {
+            throw rechazar(ficha.error
+                ?? "El verificador de kits rechazó este kit.")
+        }
+        let esFixes = entrada.titleID.lowercased() == "fixes"
+        let esDeEsteJuego = esFixes
+            ? ficha.titleID.lowercased() == "fixes"
+            : ficha.titleID.uppercased() == entrada.titleID.uppercased()
+        guard esDeEsteJuego else {
+            throw rechazar("Este kit no es el de \(entrada.nombre): "
+                + "declara ser de \(ficha.titleID.isEmpty ? "otro juego" : ficha.titleID).")
+        }
+        guard ficha.faltan.isEmpty else {
+            throw rechazar("Este kit pide algo que esta app no tiene: "
+                + ficha.faltan.joined(separator: ", ")
+                + ". Espera a una app más nueva.")
+        }
+        return KitPreparado(entrada: entrada, archivo: archivo,
+                            nivelConfianza: ficha.nivelConfianza,
+                            versionKit: ficha.version.isEmpty
+                                ? entrada.version : ficha.version)
+    }
+
+    /// Instala un kit preparado: el verificador lo desempaqueta (con
+    /// su `profile.bin`) en `kits-instalados/<titleID>` —primero a un
+    /// temporal, el kit que hubiera queda hasta que el nuevo está
+    /// completo, como el original— y el `.pnk` queda en
+    /// Application Support/kits, donde el constructor lo encuentra
+    /// registrado. Devuelve la ruta del `.pnk` para registrarla.
+    /// Tier 2 solo con `permitirSinFirmar`, el sí explícito del
+    /// jugador en su diálogo; sin ese sí esto se niega aunque la
+    /// vista lo llamara. Ningún juego cambia hasta construirlo.
+    static func instalarKitPreparado(_ preparado: KitPreparado,
+                                     permitirSinFirmar: Bool) throws -> URL {
+        guard preparado.nivelConfianza < 2 || permitirSinFirmar else {
+            throw ErrorFeed.mensaje(
+                "Este kit no está firmado: hace falta tu sí para instalarlo.")
+        }
+        // La huella se recasa justo antes de instalar: entre la
+        // descarga y el sí del jugador el archivo no pudo cambiar.
+        guard let datos = try? Data(contentsOf: preparado.archivo),
+              sha256Hex(datos) == preparado.entrada.sha256.lowercased()
+        else {
+            throw ErrorFeed.mensaje(
+                "El kit descargado ya no coincide con su huella; se ha descartado.")
+        }
+        aplicarConfianzaGuardada()
+        let fm = FileManager.default
+        let id = preparado.entrada.titleID.lowercased() == "fixes"
+            ? "fixes" : preparado.entrada.titleID.uppercased()
+        let carpetaInstalados = carpetaKitsInstalados()
+        let destino = carpetaInstalados.appendingPathComponent(id, isDirectory: true)
+        let temporal = carpetaInstalados.appendingPathComponent(
+            ".tmp-\(id)-\(preparado.entrada.sha256.lowercased().prefix(12))",
+            isDirectory: true)
+        try? fm.removeItem(at: temporal)
+        try fm.createDirectory(at: temporal, withIntermediateDirectories: true)
+        let resultado = KitsPnk.instalar(
+            ruta: preparado.archivo.path, destino: temporal.path,
+            permitirSinFirmar: permitirSinFirmar)
+        guard resultado.esCorrecto else {
+            try? fm.removeItem(at: temporal)
+            throw ErrorFeed.mensaje(resultado.errorTexto
+                ?? "El verificador de kits no pudo instalar este kit.")
+        }
+        // Registro de qué se instaló y con qué nivel: pack_ios.py lo
+        // lee para colocar el kit con su tier real (sin esto todo
+        // kit del feed construía como sin firmar o ni construía).
+        let meta: [String: Any] = [
+            "title_id": id, "version": preparado.versionKit,
+            "tier_level": preparado.nivelConfianza,
+            "sha256": preparado.entrada.sha256.lowercased(),
+        ]
+        if let datosMeta = try? JSONSerialization.data(withJSONObject: meta) {
+            try? datosMeta.write(
+                to: temporal.appendingPathComponent(".installed.json"),
+                options: .atomic)
+        }
+        // Sustitución con respaldo: antes se borraba el anterior y
+        // si el movimiento fallaba no quedaba ningún kit instalado.
+        let respaldo = carpetaInstalados.appendingPathComponent(
+            ".bak-\(id)", isDirectory: true)
+        try? fm.removeItem(at: respaldo)
+        let habiaAnterior = fm.fileExists(atPath: destino.path)
+        if habiaAnterior {
+            do { try fm.moveItem(at: destino, to: respaldo) } catch {
+                try? fm.removeItem(at: temporal)
+                throw ErrorFeed.mensaje(
+                    "No se pudo dejar el kit en su sitio: \(error.localizedDescription)")
+            }
+        }
+        do {
+            try fm.moveItem(at: temporal, to: destino)
+        } catch {
+            if habiaAnterior { try? fm.moveItem(at: respaldo, to: destino) }
+            try? fm.removeItem(at: temporal)
+            throw ErrorFeed.mensaje(
+                "No se pudo dejar el kit en su sitio: \(error.localizedDescription)")
+        }
+        try? fm.removeItem(at: respaldo)
+        // El .pnk, junto a los importados a mano: es el que el
+        // constructor toma al construir este juego.
+        let carpeta = carpetaKits()
+        try fm.createDirectory(at: carpeta, withIntermediateDirectories: true)
+        let archivoFinal = carpeta.appendingPathComponent(
+            nombreArchivo(preparado.entrada))
+        let copiaTemporal = carpeta.appendingPathComponent(
+            ".tmp-\(nombreArchivo(preparado.entrada))")
+        try? fm.removeItem(at: copiaTemporal)
+        do {
+            try datos.write(to: copiaTemporal, options: .atomic)
+            if fm.fileExists(atPath: archivoFinal.path) {
+                _ = try fm.replaceItemAt(archivoFinal, withItemAt: copiaTemporal)
+            } else {
+                try fm.moveItem(at: copiaTemporal, to: archivoFinal)
+            }
+        } catch {
+            try? fm.removeItem(at: copiaTemporal)
+            throw ErrorFeed.mensaje(
+                "No se pudo guardar el kit en la app: \(error.localizedDescription)")
+        }
+        try? fm.removeItem(at: preparado.archivo)
+        return archivoFinal
+    }
+
+    /// El jugador dijo no (p. ej. al diálogo tier 2): la descarga se
+    /// descarta y no queda nada instalado a medias.
+    static func descartarKitPreparado(_ preparado: KitPreparado) {
+        try? FileManager.default.removeItem(at: preparado.archivo)
+    }
+
+    /// Donde viven los `.pnk` de la app (importados y del feed).
+    static func carpetaKits() -> URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory,
+                                            in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        return base.appendingPathComponent("kits", isDirectory: true)
+    }
+
+    private static func carpetaKitsInstalados() -> URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory,
+                                            in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        return base.appendingPathComponent("kits-instalados", isDirectory: true)
+    }
+
     // MARK: Internos
 
-    enum ErrorFeed: Error {
+    enum ErrorFeed: Error, LocalizedError {
         case mensaje(String)
         case http(Int)
+
+        var errorDescription: String? {
+            switch self {
+            case .mensaje(let mensaje): return mensaje
+            case .http(let codigo): return "El servidor respondió \(codigo)."
+            }
+        }
     }
 
     private static func texto(_ error: Error) -> String {
@@ -456,8 +669,7 @@ enum FeedKits {
         guard serial > 0 else {
             return "El serial del feed tiene que ser un entero positivo."
         }
-        let formato = ISO8601DateFormatter()
-        guard let fecha = formato.date(from: generadoEl) else {
+        guard let fecha = fechaFeed(generadoEl) else {
             return "La fecha del feed no es válida."
         }
         let ultimoSerial = Int64(preferencias.integer(forKey: Clave.ultimoSerial))
@@ -465,11 +677,20 @@ enum FeedKits {
             return "Feed anterior al ya aceptado (\(serial) < \(ultimoSerial)): rechazado."
         }
         let ultimaFecha = preferencias.string(forKey: Clave.ultimaFecha) ?? ""
-        if !ultimaFecha.isEmpty, let anterior = formato.date(from: ultimaFecha),
+        if !ultimaFecha.isEmpty, let anterior = fechaFeed(ultimaFecha),
            fecha < anterior {
             return "Feed con fecha anterior al ya aceptado: rechazado."
         }
         return nil
+    }
+
+    /// Fecha del feed como OffsetDateTime.parse del original:
+    /// con o sin fracción de segundo y con Z u offset.
+    private static func fechaFeed(_ texto: String) -> Date? {
+        let conFraccion = ISO8601DateFormatter()
+        conFraccion.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return conFraccion.date(from: texto)
+            ?? ISO8601DateFormatter().date(from: texto)
     }
 
     private static func analizar(feed: Data, evaluacion: Data,
@@ -497,7 +718,12 @@ enum FeedKits {
                 sha256: (elemento["sha256"] as? String ?? "").lowercased(),
                 tamano: (elemento["size"] as? NSNumber)?.int64Value ?? 0,
                 usable: elemento["usable"] as? Bool ?? false,
-                versionMinimaApp: elemento["min_app_version"] as? String))
+                versionMinimaApp: elemento["min_app_version"] as? String,
+                nivelConfianza: KitsPnk.nivelConfianza(
+                    texto: elemento["tier"] as? String ?? "unsigned",
+                    nivel: (elemento["tier_level"] as? NSNumber)?.intValue),
+                accion: elemento["action"] as? String ?? "",
+                versionInstalada: elemento["installed_version"] as? String))
         }
         return Instantanea(
             firmaVerificada: objeto["signature_verified"] as? Bool ?? false,
@@ -517,6 +743,33 @@ enum FeedKits {
         _ = KitsPnk.fijarConfianza(clavesRaiz: raiz,
                                    delegaciones: delegaciones,
                                    revocaciones: revocaciones)
+    }
+
+    /// Las delegaciones/revocaciones de la última sincronización,
+    /// guardadas junto al feed. Un 404 («no hay») no borra las de
+    /// antes, como el `applyRemote` del original.
+    private static func guardarConfianza(delegaciones: Data?,
+                                         revocaciones: Data?) {
+        try? FileManager.default.createDirectory(
+            at: carpetaCache(), withIntermediateDirectories: true)
+        if let delegaciones {
+            try? delegaciones.write(to: archivoCache("delegations.toml"),
+                                    options: .atomic)
+        }
+        if let revocaciones {
+            try? revocaciones.write(to: archivoCache("revocations.toml"),
+                                    options: .atomic)
+        }
+    }
+
+    /// Reaplica la confianza guardada antes de verificar/instalar un
+    /// kit bajado: claves raíz + delegaciones/revocaciones de la
+    /// última sincronización. Sin red; si nunca se sincronizó, solo
+    /// las claves raíz del bundle.
+    static func aplicarConfianzaGuardada() {
+        aplicarConfianza(
+            delegaciones: try? Data(contentsOf: archivoCache("delegations.toml")),
+            revocaciones: try? Data(contentsOf: archivoCache("revocations.toml")))
     }
 
     // MARK: Red (HTTPS, topes, redirecciones solo HTTPS)

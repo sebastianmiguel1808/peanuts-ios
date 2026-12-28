@@ -63,8 +63,12 @@ artefactos.
 
 SECRETOS = re.compile(
     r"BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY|ghp_[A-Za-z0-9]{20,}"
-    r"|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}")
-PROHIBIDOS = (".nsp", ".xci", ".nsz", ".xcz", ".ipa", ".nup", ".pnk")
+    r"|gh[ousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}"
+    r"|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}")
+# .keys: prod.keys y cualquier archivo de claves (root_keys.toml
+# es la lista pública de raíces de kits y no lleva esta extensión).
+PROHIBIDOS = (".nsp", ".xci", ".nsz", ".xcz", ".ipa", ".nup", ".pnk",
+              ".keys", ".p12", ".mobileprovision", ".keystore")
 
 
 def propios():
@@ -150,9 +154,15 @@ def main():
                      and not d.endswith(".xcodeproj")
                      and d not in ("build", "Payload")]
             for nombre in fn:
+                ruta = os.path.join(dp, nombre)
+                # Un symlink se copiaría siguiendo su destino,
+                # también fuera del repo: no entra nunca.
+                if os.path.islink(ruta):
+                    print(f"ERROR: symlink no admitido en la subida: "
+                          f"{os.path.relpath(ruta, RAIZ)}")
+                    return 1
                 if nombre != ".DS_Store":
-                    copiar.append(os.path.relpath(
-                        os.path.join(dp, nombre), RAIZ))
+                    copiar.append(os.path.relpath(ruta, RAIZ))
     copiar += lista_propios
     for rel in sorted(copiar):
         destino = os.path.join(DESTINO, rel)

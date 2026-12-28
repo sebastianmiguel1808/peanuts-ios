@@ -3,18 +3,22 @@ import SwiftUI
 /// Peanuts Local, traducción de `local/*` del original 0.2.3: juego
 /// local inalámbrico en la misma Wi-Fi, crear/unirse a sala, salas
 /// cercanas por Bonjour con el registro del original, código de
-/// sala, IDs de jugador, pestaña Jugadores con expulsar
-/// (anfitrión), paquetes grandes por el enlace de la sala y reloj
-/// del anfitrión. La red es real: el anuncio y la búsqueda van por
-/// DNS-SD y el transporte del juego por el módulo coop del motor;
+/// sala, IDs de jugador y pestaña Jugadores con expulsar
+/// (anfitrión). Sin interruptores inventados: el original no tiene
+/// reloj del anfitrión ni paquetes grandes que ajustar aquí. La
+/// compatibilidad se compara con el build real del pack
+/// (pack.tsv); sin pack construido se dice, no se finge. La red es
+/// real: el anuncio y la búsqueda van por DNS-SD y el transporte
+/// del juego por el módulo coop del motor;
 /// la sala del juego se abre desde su propio juego local, como en
-/// una consola. Peanuts Online: en Android funciona con Nextendo;
-/// en iOS aún no está portado.
+/// una consola. Peanuts Online está apagado también en
+/// Android: Nextendo cerró sus servidores.
 struct LocalView: View {
     @EnvironmentObject var tienda: Tienda
     var juegoID: String? = nil
     @StateObject private var red = RedLocalBonjour()
     @State private var aviso: String?
+    @State private var nombreBorrador = ""
     @State private var salaMotor: LocalRed.SalaMotor?
 
     private var juego: JuegoBiblioteca? {
@@ -27,11 +31,84 @@ struct LocalView: View {
             ?? "Jugador 1"
     }
 
-    private var huella: String {
-        let trucos = tienda.superficie.trucos.filter {
-            $0.juegoID == juegoID
+    /// Renombrar al usuario activo (el «Cambiar» de Tu nombre
+    /// del original): borrador confirmado al salir o con
+    /// Intro, limpio (32 bytes), ni vacío ni duplicado, como
+    /// en Usuarios. Antes escribía cada tecla tal cual en su
+    /// ficha: vacío, duplicado o larguísimo quedaba guardado.
+    private func confirmarNombreJugador() {
+        guard let activo = tienda.superficie
+            .usuarioActivo(paraJuego: juegoID),
+              let i = tienda.superficie.usuarios
+                .firstIndex(where: { $0.id == activo.id })
+        else { return }
+        let limpio = Usuario.nombreLimpio(nombreBorrador)
+        guard limpio != activo.nombre else {
+            nombreBorrador = activo.nombre
+            return
         }
-        return LocalRed.huellaMods(lineas: LocalRed.lineasTrucos(trucos))
+        guard !limpio.isEmpty else {
+            aviso = "El nombre no puede quedar vacío: se queda "
+                + "«\(activo.nombre)»."
+            nombreBorrador = activo.nombre
+            return
+        }
+        guard !tienda.superficie.nombreUsuarioEnUso(
+            limpio, excepto: activo.id) else {
+            aviso = "Ya hay un usuario llamado «\(limpio)»: se "
+                + "queda «\(activo.nombre)»."
+            nombreBorrador = activo.nombre
+            return
+        }
+        tienda.superficie.usuarios[i].nombre = limpio
+        nombreBorrador = limpio
+        if tienda.superficie.local.salaPreparada { anunciar() }
+    }
+
+    private func notaSala(_ texto: String) -> some View {
+        Text(texto).font(.caption).foregroundStyle(.secondary)
+    }
+
+    private var huella: String {
+        guard let juegoID else { return LocalRed.sinMods }
+        return LocalRed.huellaActual(
+            juegoID: juegoID,
+            mods: tienda.superficie.mods,
+            trucos: tienda.superficie.trucos,
+            trucosActivados: tienda.ajustesDeJuego(id: juegoID)?
+                .wrappedValue.trucosActivados ?? true,
+            build: buildReal)
+    }
+
+    /// Build principal real del pack construido (pack.tsv, fila
+    /// build main=<id>); nil si el juego aún no está construido.
+    private var buildReal: String? {
+        guard let juegoID,
+              let pack = RutasJuego.pack(titleID: juegoID),
+              let texto = try? String(
+                  contentsOf: pack.appendingPathComponent("pack.tsv"),
+                  encoding: .utf8) else { return nil }
+        for linea in texto.split(separator: "\n") {
+            let partes = linea.split(separator: "\t").map(String.init)
+            if partes.count >= 2, partes[0] == "build",
+               partes[1].hasPrefix("main=") {
+                let id = String(partes[1].dropFirst("main=".count))
+                if id.count >= 16, id.allSatisfy({ $0.isHexDigit }) {
+                    return String(id.prefix(16)).lowercased()
+                }
+            }
+        }
+        return nil
+    }
+
+    /// Construido de verdad: pack con su main.patched.bin y build.
+    private var construidoReal: Bool {
+        guard let juegoID, buildReal != nil,
+              let pack = RutasJuego.pack(titleID: juegoID) else {
+            return false
+        }
+        return FileManager.default.fileExists(
+            atPath: pack.appendingPathComponent("main.patched.bin").path)
     }
 
     private var codigoPropio: String? {
@@ -46,9 +123,34 @@ struct LocalView: View {
                 if let juego {
                     LabeledContent("Juego", value: juego.catalogo.nombre)
                 }
-                LabeledContent("Jugador", value: nombreJugador)
+                // Tu nombre es el de la sala («Sala de …»): es
+                // el nombre del usuario activo, como el apodo
+                // del original (LocalStart.nickname). Cambiarlo
+                // aquí renombra ese usuario.
+                HStack {
+                    Text("Tu nombre")
+                    Spacer()
+                    TextField("Tu nombre", text: $nombreBorrador)
+                        .multilineTextAlignment(.trailing)
+                        .frame(maxWidth: 180)
+                        .onSubmit { confirmarNombreJugador() }
+                }
+                LabeledContent("Sala", value: "Sala de \(nombreJugador)")
                 if let codigoPropio {
                     LabeledContent("Tu código de sala", value: codigoPropio)
+                }
+                if juegoID != nil {
+                    if let buildReal {
+                        LabeledContent("Build de tu copia",
+                                       value: buildReal)
+                    } else {
+                        Text("Este juego aún no está construido: la sala "
+                             + "se anuncia sin build y la compatibilidad "
+                             + "con las salas cercanas dirá «Construye el "
+                             + "juego primero», porque sin pack no hay "
+                             + "versión de código que comparar.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                 }
                 Text("Misma Wi-Fi, sin cuenta y sin salir de tu red local. "
                      + "Cada uno juega en su dispositivo con su copia; "
@@ -56,10 +158,12 @@ struct LocalView: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
             Section("Crear una sala") {
-                TextField("Nombre de la sala",
-                          text: $tienda.superficie.local.nombreSala)
-                Stepper("Jugadores máximo: \(tienda.superficie.local.maxJugadores)",
-                        value: $tienda.superficie.local.maxJugadores, in: 2...8)
+                // Sin nombre de sala ni máximo que ajustar: el
+                // original no los tiene. La sala lleva tu
+                // nombre, caben hasta 8 y el máximo real lo
+                // dice la sala del juego al abrirla.
+                LabeledContent("Jugadores", value: "Hasta 8")
+                notaSala("Los demás necesitan la misma versión del juego y los mismos mods.")
                 if tienda.superficie.local.salaPreparada {
                     Label(red.anunciando
                           ? "Sala anunciada en tu Wi-Fi"
@@ -105,12 +209,18 @@ struct LocalView: View {
                     .textInputAutocapitalization(.characters)
                 Button("Unirse") { unirseConCodigo() }
                 if !tienda.superficie.local.endpointUnion.isEmpty {
-                    LabeledContent("Unido a",
+                    LabeledContent("Unión armada a",
                                    value: tienda.superficie.local.endpointUnion)
                     Text("Abre el juego y entra en su juego local: la sala "
                          + "aparece en su lista en cuanto el anfitrión la "
-                         + "cree dentro del juego.")
+                         + "cree dentro del juego. La unión arma solo el "
+                         + "próximo arranque de este juego y caduca a "
+                         + "los 2 minutos; al arrancar se consume y el "
+                         + "siguiente arranque ya es normal.")
                         .font(.caption).foregroundStyle(.secondary)
+                    Button("Salir de la sala", role: .destructive) {
+                        salirDeLaSala()
+                    }
                 }
             }
             Section("Jugadores") {
@@ -127,8 +237,7 @@ struct LocalView: View {
                                     .foregroundStyle(.secondary)
                             } else if salaMotor.rol == "host" {
                                 Button("Expulsar", role: .destructive) {
-                                    _ = LocalRed.expulsar(nodo: nodo.indice)
-                                    salaMotor = LocalRed.salaDelMotor()
+                                    expulsar(nodo)
                                 }
                                 .font(.caption)
                             }
@@ -151,29 +260,25 @@ struct LocalView: View {
                     salaMotor = LocalRed.salaDelMotor()
                 }
             }
-            Section("Ajustes de la sala") {
-                Toggle("Todos en el reloj del anfitrión",
-                       isOn: $tienda.superficie.local.relojDelAnfitrion)
-                Toggle("Paquetes grandes por el enlace de la sala",
-                       isOn: $tienda.superficie.local.paquetesGrandesPorSala)
-                Text("El reloj del anfitrión mantiene a todos en paso entre "
-                     + "pantallas distintas, como en el original.")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
             Section("Peanuts Online") {
-                LabeledContent("Estado", value: "No portado aún")
-                Text("En Android funciona con Nextendo; en iOS aún no está "
-                     + "portado. Local no depende de eso.")
+                LabeledContent("Estado", value: "Apagado")
+                Text("Apagado también en Android: Nextendo cerró sus "
+                     + "servidores. Local no depende de eso.")
                     .font(.caption).foregroundStyle(.secondary)
             }
         }.temaFormulario()
         .navigationTitle("Peanuts Local")
         .onAppear {
+            nombreBorrador = nombreJugador
             asegurarIDJugador()
+            comprobarUnionArmada()
             salaMotor = LocalRed.salaDelMotor()
             red.buscar()
         }
-        .onDisappear { red.pararBusqueda() }
+        .onDisappear {
+            confirmarNombreJugador()
+            red.pararBusqueda()
+        }
         .onChange(of: red.salas) { _, salas in
             // Las salas encontradas van al nodo coop del motor para
             // que el juego las vea al buscar; sin nodo aún, se
@@ -200,12 +305,13 @@ struct LocalView: View {
                 + "ese juego, con su versión y sus mods."
             return
         }
-        if tienda.superficie.local.nombreSala
+        if nombreJugador
             .trimmingCharacters(in: .whitespaces).isEmpty {
-            aviso = "Ponle un nombre a la sala."
+            aviso = "Pon tu nombre primero: es el nombre de la sala."
             return
         }
         asegurarIDJugador()
+        if let juegoID { LocalRed.limpiarUnionArmada(titleID: juegoID) }
         tienda.superficie.local.rol = "anfitrion"
         tienda.superficie.local.endpointUnion = ""
         tienda.superficie.local.salaPreparada = true
@@ -218,7 +324,7 @@ struct LocalView: View {
         guard let juegoID else { return }
         let sala = LocalRed.salaDelMotor()
         guard let txt = LocalRed.codificarTXT(
-            titleID: juegoID, build: nil,
+            titleID: juegoID, build: buildReal,
             versionVisible: juego?.versionDetectada,
             mods: huella, apodo: nombreJugador,
             cuenta: sala?.cuenta ?? 0, maximo: sala?.maximo ?? 0,
@@ -235,15 +341,17 @@ struct LocalView: View {
     private func filaSala(_ sala: LocalRed.SalaAnunciada) -> some View {
         let compatibilidad = juegoID.map {
             LocalRed.compatibilidad(
-                sala: sala, titleID: $0, build: nil, mods: huella,
-                construido: juego != nil)
+                sala: sala, titleID: $0, build: buildReal, mods: huella,
+                construido: construidoReal)
         }
         return Button {
             unirse(a: sala)
         } label: {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(sala.nombre).foregroundStyle(.primary)
+                    Text(sala.nombre.hasPrefix("Sala de ")
+                         ? sala.nombre : "Sala de \(sala.nombre)")
+                        .foregroundStyle(.primary)
                     Text(detalleSala(sala)).font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -273,6 +381,23 @@ struct LocalView: View {
     }
 
     private func unirse(a sala: LocalRed.SalaAnunciada) {
+        guard let juegoID else {
+            aviso = "Abre Peanuts Local desde un juego: la unión es "
+                + "para ese juego, con su versión y sus mods."
+            return
+        }
+        // Incompatible no se arma: el motivo es el de la fila
+        // (otro juego, otra versión, otros mods, llena, sin
+        // construir o protocolo más nuevo).
+        let compatibilidad = LocalRed.compatibilidad(
+            sala: sala, titleID: juegoID, build: buildReal,
+            mods: huella, construido: construidoReal)
+        guard compatibilidad == .bien else {
+            aviso = "No te puedes unir a la sala de \(sala.nombre): "
+                + "\(compatibilidad.texto). No se ha armado ninguna "
+                + "unión."
+            return
+        }
         guard !sala.direccion.isEmpty,
               let endpoint = LocalRed.endpointDeDireccion(
                   "\(sala.direccion):\(sala.puerto)") else {
@@ -282,13 +407,20 @@ struct LocalView: View {
         }
         armarUnion(endpoint)
         aviso = sala.abierta
-            ? "Unido a la sala de \(sala.nombre). Abre el juego y entra "
-              + "en su juego local."
+            ? "Unión armada a la sala de \(sala.nombre) para el "
+              + "próximo arranque de este juego (caduca a los "
+              + "2 minutos). Abre el juego y entra en su juego local."
             : "La sala de \(sala.nombre) aún no está abierta en el "
-              + "juego; puedes entrar ya y aparecerá en cuanto la cree."
+              + "juego; la unión queda armada 2 minutos para el "
+              + "próximo arranque y aparecerá en cuanto la cree."
     }
 
     private func unirseConCodigo() {
+        guard juegoID != nil else {
+            aviso = "Abre Peanuts Local desde un juego: la unión es "
+                + "para ese juego, con su versión y sus mods."
+            return
+        }
         guard let endpoint = LocalRed.endpoint(
             deCodigoOTexto: tienda.superficie.local.codigoUnion) else {
             aviso = "Eso no es un código de sala ni una dirección. El "
@@ -296,20 +428,83 @@ struct LocalView: View {
             return
         }
         armarUnion(endpoint)
-        aviso = "Unido a \(endpoint.texto). Si no responde, comprueba "
-            + "que estáis en la misma Wi-Fi o usa el punto de acceso "
-            + "de un teléfono."
+        aviso = "Unión armada a \(endpoint.texto) para el próximo "
+            + "arranque de este juego (caduca a los 2 minutos; con "
+            + "código no se puede comprobar la versión ni los mods "
+            + "del anfitrión antes de arrancar). Si no responde, "
+            + "comprueba que estáis en la misma Wi-Fi o usa el punto "
+            + "de acceso de un teléfono."
     }
 
-    /// Arma el arranque como estación y pasa el anfitrión al motor.
+    /// Sale de la sala unida: limpia el endpoint y el rol guardados
+    /// (AjustesLocal los persiste; sin esto la unión duraba para
+    /// siempre y cada arranque entraba armado como estación). El
+    /// código escrito se conserva por si quieres volver a unirte.
+    private func salirDeLaSala() {
+        if let juegoID { LocalRed.limpiarUnionArmada(titleID: juegoID) }
+        tienda.superficie.local.endpointUnion = ""
+        tienda.superficie.local.rol = "anfitrion"
+        tienda.superficie.local.salaPreparada = false
+        aviso = "Has salido de la sala y la unión armada se ha "
+            + "limpiado. El próximo arranque ya no entrará unido a ella."
+    }
+
+    /// Si lo guardado ya no es una unión armada vigente de este
+    /// juego (caducó o era de otro título), se limpia aquí en
+    /// vez de enseñar un «Unido a» que ya no arma nada.
+    private func comprobarUnionArmada() {
+        guard tienda.superficie.local.rol == "unirse",
+              !tienda.superficie.local.endpointUnion.isEmpty
+        else { return }
+        let vigente = juegoID.flatMap {
+            LocalRed.unionArmada(titleID: $0)
+        }
+        if vigente?.texto != tienda.superficie.local.endpointUnion {
+            if let juegoID {
+                LocalRed.limpiarUnionArmada(titleID: juegoID)
+            }
+            tienda.superficie.local.endpointUnion = ""
+            tienda.superficie.local.rol = "anfitrion"
+            aviso = "La unión armada caducó (vale 2 minutos y solo "
+                + "para su juego) y se ha limpiado: el próximo "
+                + "arranque será normal. Únete otra vez si la sala "
+                + "sigue ahí."
+        }
+    }
+
+    /// Expulsar con resultado: el código del motor manda y se
+    /// dice si salió o no, no se finge.
+    private func expulsar(_ nodo: LocalRed.Nodo) {
+        let codigo = LocalRed.expulsar(nodo: nodo.indice)
+        salaMotor = LocalRed.salaDelMotor()
+        let nombre = nodo.nombre.isEmpty
+            ? "Jugador \(nodo.indice)" : nodo.nombre
+        switch codigo {
+        case 0:
+            aviso = "\(nombre) expulsado de la sala. Puede volver "
+                + "a unirse."
+        case -1:
+            aviso = "No se pudo expulsar a \(nombre): el módulo "
+                + "local del motor no está en este arranque."
+        default:
+            aviso = "No se pudo expulsar a \(nombre): el motor "
+                + "devolvió el error \(codigo)."
+        }
+    }
+
+    /// Arma el arranque como estación (2 minutos, solo este
+    /// título) y pasa el anfitrión al motor.
     private func armarUnion(_ endpoint: LocalRed.Endpoint) {
         asegurarIDJugador()
+        if let juegoID {
+            LocalRed.armarUnion(titleID: juegoID, endpoint: endpoint)
+        }
         tienda.superficie.local.rol = "unirse"
         tienda.superficie.local.endpointUnion = endpoint.texto
         tienda.superficie.local.salaPreparada = false
         red.pararAnuncio()
         var sala = LocalRed.SalaAnunciada(
-            version: 1, titleID: juegoID, build: nil, mods: huella,
+            version: 1, titleID: juegoID, build: buildReal, mods: huella,
             nombre: nombreJugador, cuenta: 0, maximo: 0,
             puerto: endpoint.puerto, versionVisible: nil)
         sala.direccion = endpoint.direccion

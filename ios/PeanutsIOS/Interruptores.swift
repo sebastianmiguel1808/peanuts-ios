@@ -1,8 +1,9 @@
 import SwiftUI
 
 /// Un interruptor avanzado del original (`advanced_settings.tsv` +
-/// `env_switches.tsv`, 662 filas). Clave interna en inglés tal cual;
-/// la etiqueta y la explicación son las del original.
+/// `env_switches.tsv`, 662 filas). La clave DM_ queda tal cual;
+/// la etiqueta, el área y la explicación se muestran en español
+/// (el texto inglés del original no se enseña crudo).
 struct InterruptorAvanzado: Codable, Identifiable {
     let nombre: String
     let nivel: String        // friendly / advanced / developer / internal
@@ -12,11 +13,167 @@ struct InterruptorAvanzado: Codable, Identifiable {
     let tipo: String         // toggle / choice / number / text
     let opciones: [String]
     let defecto: String
-    let ambito: String
+    let ambito: String       // both / game (solo por juego)
     let aviso: String
     let significado: String
     var id: String { nombre }
-    var titulo: String { etiqueta.isEmpty ? nombre : etiqueta }
+
+    /// Etiquetas conocidas del original, en español. El resto no
+    /// trae etiqueta: el título es el nombre DM_, como en el
+    /// original.
+    private static let etiquetasEs: [String: String] = [
+        "Frame rate cap": "Límite de fotogramas",
+        "Game language": "Idioma del juego",
+        "Frame generation floor": "Suelo de generación de fotogramas",
+        "RAM saver": "Ahorro de RAM",
+        "Motion sensitivity": "Sensibilidad de movimiento",
+        "GPU timing": "Temporización de GPU",
+        "Rumble": "Vibración",
+        "Classic render passes": "Pasadas de render clásicas",
+        "GPU driver": "Driver de GPU",
+        "Texture cache limit": "Límite de caché de texturas",
+        "Memory pressure guard": "Guardia de presión de memoria",
+        "Instanced draws": "Dibujos instanciados",
+        "Mesh prepass workaround": "Arreglo de la prepasada de mallas",
+        "Background pipelines": "Pipelines en segundo plano",
+        "Soft textures": "Texturas suaves",
+        "Soft texture levels": "Niveles de textura suave",
+        "Full vegetation": "Vegetación completa",
+    ]
+    var titulo: String {
+        if let traducida = Self.etiquetasEs[etiqueta] { return traducida }
+        return etiqueta.isEmpty ? nombre : etiqueta
+    }
+
+    var areaEs: String {
+        ["Diagnostics": "Diagnóstico", "Graphics": "Gráficos",
+         "Game": "Juego", "Performance": "Rendimiento",
+         "Memory": "Memoria", "Packing": "Construcción",
+         "Input": "Controles", "Audio": "Audio"][area] ?? area
+    }
+
+    /// Explicación genérica en español según el área, en vez del
+    /// significado en inglés del original.
+    var explicacionEs: String {
+        switch area {
+        case "Graphics":
+            return "Interruptor de gráficos del motor. En Auto decide la app o el perfil del juego; fijarlo solo tiene sentido si buscas un efecto concreto de dibujo o de shaders."
+        case "Performance":
+            return "Interruptor de rendimiento del motor (ritmo de fotogramas, hilos o tiempos). En Auto decide la app o el perfil del juego."
+        case "Memory":
+            return "Interruptor de memoria del motor (reservas, cachés o límites). Un valor malo puede cerrar el juego; en Auto decide la app."
+        case "Input":
+            return "Interruptor de controles del motor (mando, táctil o movimiento). En Auto decide la app."
+        case "Audio":
+            return "Interruptor de audio del motor. En Auto decide la app."
+        case "Packing":
+            return "Interruptor de la construcción del juego (el packer), no del juego en marcha: en iPhone normalmente no hace nada al jugar."
+        case "Game":
+            return "Interruptor propio del juego o de su perfil. En Auto decide el perfil; fijarlo pisa lo que el perfil diga."
+        default:
+            return "Interruptor de diagnóstico del motor (registros y trazas para depurar). No cambia el juego; en Auto no se escribe nada."
+        }
+    }
+
+    // MARK: Opciones del original, parseadas
+    //
+    // En el catálogo vienen como «Off=0;On=1» (etiqueta=valor,
+    // separados por ;) o como rango con valores de ejemplo:
+    // «0..120 fps» y «0,30,45,60» (también «min..max|presets»
+    // en una sola entrada). Se guarda solo el valor; en
+    // pantalla se muestra la etiqueta en español.
+    struct Opcion: Identifiable {
+        let etiqueta: String
+        let valor: String
+        var id: String { valor + "|" + etiqueta }
+    }
+
+    private static func etiquetaEs(_ etiqueta: String) -> String {
+        switch etiqueta {
+        case "Off": return "Apagado"
+        case "On": return "Encendido"
+        default:
+            return etiqueta
+                .replacingOccurrences(of: " levels", with: " niveles")
+                .replacingOccurrences(of: " level", with: " nivel")
+        }
+    }
+
+    private var trozosOpciones: [String] {
+        var trozos: [String] = []
+        for entrada in opciones {
+            for trozo in entrada.split(separator: ";") {
+                for parte in trozo.split(separator: "|") {
+                    let limpio = parte.trimmingCharacters(in: .whitespaces)
+                    if !limpio.isEmpty { trozos.append(limpio) }
+                }
+            }
+        }
+        return trozos
+    }
+
+    /// Rango «min..max unidad», si el original lo declara.
+    var rango: (minimo: String, maximo: String, unidad: String)? {
+        for trozo in trozosOpciones where trozo.contains("..") {
+            let lados = trozo.components(separatedBy: "..")
+            guard lados.count == 2 else { continue }
+            let resto = lados[1].split(separator: " ",
+                                       maxSplits: 1).map(String.init)
+            guard let maximo = resto.first else { continue }
+            return (lados[0].trimmingCharacters(in: .whitespaces),
+                    maximo, resto.count > 1 ? resto[1] : "")
+        }
+        return nil
+    }
+
+    /// Valores de ejemplo de un rango («0,30,45,60»).
+    var valoresEjemplo: [String] {
+        var valores: [String] = []
+        for trozo in trozosOpciones
+        where trozo.contains(",") && !trozo.contains("=")
+            && !trozo.contains("..") {
+            valores += trozo.split(separator: ",")
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
+        }
+        return valores
+    }
+
+    /// Opciones etiqueta=valor ya parseadas (sin rangos ni
+    /// valores de ejemplo, que van aparte).
+    var opcionesParseadas: [Opcion] {
+        var lista: [Opcion] = []
+        for trozo in trozosOpciones
+        where !trozo.contains("..") && !trozo.contains(",") {
+            if let corte = trozo.firstIndex(of: "=") {
+                let etiqueta = String(trozo[..<corte])
+                    .trimmingCharacters(in: .whitespaces)
+                let valor = String(trozo[trozo.index(after: corte)...])
+                    .trimmingCharacters(in: .whitespaces)
+                if !valor.isEmpty {
+                    lista.append(Opcion(etiqueta: Self.etiquetaEs(etiqueta),
+                                        valor: valor))
+                }
+            } else {
+                lista.append(Opcion(etiqueta: Self.etiquetaEs(trozo),
+                                    valor: trozo))
+            }
+        }
+        return lista
+    }
+
+    /// Cómo se muestra un valor guardado: su etiqueta, no el
+    /// valor crudo, cuando el original la declara.
+    func textoValor(_ valor: String) -> String {
+        if let opcion = opcionesParseadas.first(where: { $0.valor == valor }) {
+            return opcion.etiqueta
+        }
+        if tipo == "toggle" {
+            if valor == "1" { return "Encendido" }
+            if valor == "0" { return "Apagado" }
+        }
+        return valor
+    }
 }
 
 enum CatalogoInterruptores {
@@ -34,7 +191,17 @@ enum CatalogoInterruptores {
     /// aplana a espacios (las claves extra van en «Entorno extra»,
     /// donde el arranque ya filtra protegidas y online).
     static func envTxt(_ valores: [String: String]) -> String {
-        valores.keys.sorted().map { clave in
+        // Una clave guardada por una versión anterior no puede
+        // colar líneas: solo claves [A-Z0-9_] y nunca las que
+        // pone el launcher ni las online (ArranqueHost también
+        // las salta, pero no deben ni salir de aquí).
+        valores.keys.sorted().compactMap { clave -> String? in
+            guard !clave.isEmpty,
+                  clave.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "_" }),
+                  !protegidas.contains(clave),
+                  !clave.hasPrefix("PN_ONLINE"),
+                  !clave.hasPrefix("PN_NEXTENDO_")
+            else { return nil }
             let valor = (valores[clave] ?? "")
                 .components(separatedBy: .newlines).joined(separator: " ")
             return "\(clave)=\(valor)"
@@ -42,29 +209,75 @@ enum CatalogoInterruptores {
     }
 
     /// env.txt efectivo de un juego: global heredado, el juego gana,
-    /// como la herencia de ajustes del original.
+    /// como la herencia de ajustes del original. Las claves de
+    /// ámbito solo-por-juego (`scope=game`) no se toman del
+    /// global aunque una versión anterior las fijara ahí: fuera
+    /// del juego no existen, como en el original.
     static func envTxt(global: [String: String],
                        juego: [String: String]) -> String {
-        envTxt(global.merging(juego) { _, delJuego in delJuego })
+        let ambitoJuego = Set(todos.filter { $0.ambito == "game" }
+            .map { $0.nombre })
+        let globalValido = global.filter { !ambitoJuego.contains($0.key) }
+        return envTxt(globalValido.merging(juego) { _, delJuego in delJuego })
     }
 
-    /// El «Entorno extra» del juego se fusiona al final del env.txt:
-    /// lo último escrito gana sobre el catálogo, como en el original.
-    /// Después va PN_AMIIBO, que manda la app y ningún archivo:
-    /// vale 1 si el amiibo está encendido para este juego, con la
-    /// elección del juego mandando sobre la global si la hay
-    /// (`AmiiboSwitch.on` del original, tri-estado; apagado por
-    /// defecto). El llamador pasa ya el efectivo
-    /// (`ajustes.amiiboEfectivo(global:)`). Así la tabla pnamiibo
-    /// del motor responde solo en ese juego.
+    /// Líneas CLAVE=valor de un archivo env del jugador en
+    /// Documents/Peanuts, como `GameActivity.envLines` del
+    /// original: sin líneas vacías, sin comentarios (#) y solo
+    /// con «=» tras la clave. Si el archivo no existe, nada.
+    private static func lineasArchivoEnv(_ nombreArchivo: String) -> [String] {
+        guard let documentos = FileManager.default.urls(
+                for: .documentDirectory, in: .userDomainMask).first,
+              let texto = try? String(
+                contentsOf: documentos
+                    .appendingPathComponent("Peanuts", isDirectory: true)
+                    .appendingPathComponent(nombreArchivo),
+                encoding: .utf8)
+        else { return [] }
+        return texto.components(separatedBy: .newlines).compactMap { linea in
+            let limpia = linea.trimmingCharacters(in: .whitespaces)
+            guard !limpia.isEmpty, !limpia.hasPrefix("#"),
+                  let corte = limpia.firstIndex(of: "="),
+                  corte != limpia.startIndex
+            else { return nil }
+            return limpia
+        }
+    }
+
+    /// Env del jugador en el orden del original
+    /// (`GameActivity.start`): primero PN_AMIIBO si el amiibo
+    /// está encendido para este juego —solo se escribe =1, como
+    /// `AmiiboSwitch.env`; apagado no escribe nada y el motor
+    /// usa su bloque sin amiibo— y antes de cualquier línea del
+    /// jugador, que gana si repite clave. Después el catálogo
+    /// fijado (`env`, global+juego), el env.txt del jugador, el
+    /// «Entorno extra» del juego y por último env-<titleID>.txt.
+    /// Los archivos se leen de Documents/Peanuts solo si el
+    /// llamador pasa el titleID. El llamador pasa ya el amiibo
+    /// efectivo (`ajustes.amiiboEfectivo(global:)`).
     static func fusionando(entornoExtra: String, sobre env: String,
-                           amiibo: Bool = false) -> String {
+                           amiibo: Bool = false,
+                           titleID: String? = nil) -> String {
+        var partes: [String] = []
+        if amiibo { partes.append("PN_AMIIBO=1") }
+        if !env.isEmpty { partes.append(env) }
+        if titleID != nil {
+            let generales = lineasArchivoEnv("env.txt")
+            if !generales.isEmpty {
+                partes.append(generales.joined(separator: "\n"))
+            }
+        }
         let extra = entornoExtra.trimmingCharacters(in: .whitespacesAndNewlines)
-        var salida = extra.isEmpty ? env
-            : (env.isEmpty ? extra : env + "\n" + extra)
-        let linea = "PN_AMIIBO=\(amiibo ? 1 : 0)"
-        salida = salida.isEmpty ? linea : salida + "\n" + linea
-        return salida
+        if !extra.isEmpty { partes.append(extra) }
+        if let titleID,
+           !titleID.isEmpty,
+           titleID.allSatisfy({ $0.isLetter || $0.isNumber }) {
+            let delJuego = lineasArchivoEnv("env-\(titleID).txt")
+            if !delJuego.isEmpty {
+                partes.append(delJuego.joined(separator: "\n"))
+            }
+        }
+        return partes.joined(separator: "\n")
     }
 
     // MARK: ¿Lo honra el motor iOS?
@@ -74,7 +287,7 @@ enum CatalogoInterruptores {
     // con setenv (la última línea gana) antes de la precarga del
     // host; el motor lo lee con getenv/vka_env_str al arrancar o
     // al primer uso. Pero no todo el catálogo tiene lector en el
-    // motor iOS compilado (493 fuentes de
+    // motor iOS compilado (494 fuentes de
     // engine/manifests/fuentes-motor.txt): la mayoría de DM_VK_*
     // es del backend Vulkan/Android/Turnip, que aquí no se
     // compila (Metal), y otro tanto es del packer de escritorio.
@@ -94,7 +307,7 @@ enum CatalogoInterruptores {
         "DM_GUEST_VULKAN", "HOME", "DM_PROFILE_PATH",
         "DM_PROFILE_SEED", "DM_PROFILE_PAIRS", "DM_PROFILE_PROGRAMS",
         "DM_PROFILE_MANIFEST", "DM_NX_KEYS", "DM_MSL_DIR",
-        "DM_NVN_SHMAP", "DM_FONT_DIR", "TMPDIR",
+        "DM_NVN_SHMAP", "TMPDIR",
     ]
 
     /// Claves con lector literal en el motor iOS compilado.
@@ -191,7 +404,8 @@ enum CatalogoInterruptores {
         if nombre == "DM_OVERLAY" {
             return "La lee esta app, no el motor: 0 esconde el "
                 + "overlay sobre el juego y 1 lo muestra, por "
-                + "encima del ajuste «Overlay»."
+                + "encima del ajuste «Overlay» (también con el "
+                + "preset Personalizado)."
         }
         if nombre == "PN_SHADERWATCH" {
             return "Aprender shaders de Android: en iOS la caché "
@@ -230,19 +444,19 @@ enum CatalogoInterruptores {
         func pon(_ clave: String, _ valor: String) {
             lineas.append("\(clave)=\(valor)")
         }
-        // Modo consola (ScreenMode.env): solo una elección expresa
-        // pisa el op_mode del perfil; el global por defecto
-        // (Sobremesa) no, o un juego de perfil portátil arrancaría
-        // en sobremesa sin que nadie lo pidiera.
-        if let modo = juego.modoConsola {
+        // Modo consola (ScreenMode.env): solo una elección
+        // expresa pisa el op_mode del perfil —la del juego, o la
+        // global si la hay—; sin ninguna no se escribe nada y
+        // cada juego arranca como su perfil dice.
+        if let modo = juego.modoConsola
+            ?? global.modoConsolaGlobalEleccion {
             pon("DM_OPMODE", modo == .sobremesa ? "1" : "0")
-        } else if global.modoConsolaGlobal == .portatil {
-            pon("DM_OPMODE", "0")
         }
         // Escala de resolución: bajar es DM_RENDER_SCALE (loader.c,
         // 0,5–1, vistas 3D a esa fracción); 1× no escribe nada y
         // >1× no tiene lector en iOS (declarado en pantalla).
-        let escala = juego.escalaResolucion ?? global.escalaResolucionGlobal
+        let escala = EscalaResolucion.ajustada(
+            juego.escalaResolucion ?? global.escalaResolucionGlobal)
         if escala < 1 {
             pon("DM_RENDER_SCALE",
                 String(format: "%.2f", max(0.5, escala)))
@@ -263,7 +477,9 @@ enum CatalogoInterruptores {
         // aspect_plan en su perfil (loader.c asp_shape); para el
         // resto la línea queda sin efecto, como en el original
         // sin variante.
-        if let aspecto = juego.relacionAspecto {
+        if let aspecto = juego.relacionAspecto,
+           aspecto.range(of: "^[0-9]{1,3}:[0-9]{1,3}$",
+                         options: .regularExpression) != nil {
             pon("DM_VK_PICTURE_ASPECT", aspecto)
         }
         // Límite de fps: DM_FPS_LIMIT (hle_fpslock.c); 0 = el del
@@ -289,8 +505,11 @@ enum CatalogoInterruptores {
             ?? global.resolucionDinamicaGlobal
         pon("DM_DYNAMIC_RESOLUTION", dinamica ? "1" : "0")
         // Generación de fotogramas de Metal (nvn_fg.inc): fotograma
-        // intermedio en juegos a 30 fps; sin Lossless.dll.
-        if juego.generacionFotogramas || global.generacionFotogramasGlobal {
+        // intermedio en juegos a 30 fps; sin Lossless.dll. La
+        // elección del juego manda sobre la global, también para
+        // apagarla en un juego con el global encendido.
+        if juego.generacionFotogramasEleccion
+            ?? global.generacionFotogramasGlobal {
             pon("DM_FRAMEGEN", "1")
         }
         // Temporización de GPU por segmento (nvn_mtl.m; es también
@@ -299,55 +518,131 @@ enum CatalogoInterruptores {
         // Vibración y sensibilidad de movimiento (hle_hid.c,
         // haptics_apple.m; ambas también en vivo).
         pon("DM_RUMBLE", juego.vibracion ? "1" : "0")
+        // Etiquetas Xbox: fila eliminada upstream; un valor
+        // guardado antiguo ya no se emite (paridad 100p).
         pon("DM_MOTION_SENS",
             String(format: "%.2f", juego.sensibilidadMovimiento))
-        // Idioma: sin DM_LANG el host da en-US (hle_oe.c), así que
-        // el idioma de consola se escribe siempre.
-        let idioma = juego.idiomaJuego ?? global.idiomaConsola
-        let codigo: String
-        switch idioma {
-        case "Inglés": codigo = "en-US"
-        case "Francés": codigo = "fr"
-        case "Japonés": codigo = "ja"
-        default: codigo = "es"
+        // Idioma (GameLanguage del original): la elección del
+        // juego, si la hay, manda sobre la de la consola;
+        // «Idioma del teléfono» se mapea al código de consola
+        // más cercano y, si la consola no tiene ese idioma, no
+        // se escribe nada y el host da en-US (hle_oe.c). Una
+        // línea DM_LANG del jugador va después y gana.
+        if let codigo = codigoIdioma(juego.idiomaJuego
+                                     ?? global.idiomaConsola) {
+            pon("DM_LANG", codigo)
         }
-        pon("DM_LANG", codigo)
-        // Hora del día: DM_TIME quiere fecha y hora; los presets
-        // de la UI son hoy a esa hora (hle_time.c).
-        if let hora = juego.horaDelDia {
-            let horas = ["Mañana": 9, "Mediodía": 13,
-                         "Tarde": 18, "Noche": 22]
-            if let h = horas[hora] {
-                let f = DateFormatter()
-                f.locale = Locale(identifier: "en_US_POSIX")
-                f.dateFormat = "yyyy-MM-dd"
-                pon("DM_TIME",
-                    "\(f.string(from: Date()))T\(String(format: "%02d", h)):00")
-            }
-        }
+        // Hora del día: no va aquí. La fecha concreta global la
+        // emite LineasArranqueParidad (DM_TIME, TimeOfDay del
+        // original) antes de las líneas del jugador; los presets
+        // de la versión anterior se descartan al leer el estado.
         // Overlay: DM_OVERLAY lo lee esta app al presentar la
-        // ventana (0 lo esconde aunque el ajuste lo muestre); el
-        // contador propio del front (DM_SHOW_FPS) queda apagado
-        // para no duplicar la píldora, salvo que el jugador lo
-        // encienda en el catálogo/entorno extra, que van después.
+        // ventana (0 lo esconde aunque el ajuste lo muestre;
+        // Personalizado también lo muestra). «Mostrar fps»
+        // solo apaga la línea de fps de la píldora, como la
+        // línea fps del original: no apaga la píldora entera
+        // ni enciende el contador propio del front
+        // (DM_SHOW_FPS queda apagado para no duplicarla, salvo
+        // que el jugador lo encienda en el catálogo/entorno
+        // extra, que van después).
         pon("DM_OVERLAY", global.overlay == "Apagado" ? "0" : "1")
         pon("DM_SHOW_FPS", "0")
         // Tamaño/posición de imagen: viewport personalizado del
         // front (DmLayout.h, escala 0,6–1, Y -1 arriba/1 abajo).
-        // La forma Estirar/Rellenar no tiene lector en iOS.
-        if global.tamanoPantalla < 1 || global.posicionPantalla != "Centro" {
+        // El tamaño va en los pasos del original (50–100 % de
+        // 5 en 5, PictureFit); por debajo del 60 % el front lo
+        // deja en 60 %, y la fila lo declara. La forma
+        // Estirar/Rellenar no tiene lector en iOS: Rellenar
+        // además solo existe en juegos con plan de aspecto.
+        let tamanoImagen = TamanoImagen.normalizado(global.tamanoPantalla)
+        if tamanoImagen < 1 || global.posicionPantalla != "Centro" {
             pon("DM_VIEWPORT_CUSTOM", "1")
             pon("DM_VIEWPORT_SCALE",
-                String(format: "%.2f", max(0.6, global.tamanoPantalla)))
+                String(format: "%.2f", max(0.6, tamanoImagen)))
             pon("DM_VIEWPORT_Y", global.posicionPantalla == "Arriba"
                 ? "-1" : global.posicionPantalla == "Abajo" ? "1" : "0")
         }
         return lineas
     }
 
+    /// Códigos de consola del original (`GameLanguage.CODES`).
+    private static let codigosIdioma: Set<String> = [
+        "en-US", "en-GB", "ja", "fr", "fr-CA", "de", "it", "es",
+        "es-419", "nl", "pt", "pt-BR", "ru", "ko", "zh-Hans",
+        "zh-Hant", "pl", "th",
+    ]
+
+    /// Código de consola de una elección guardada: un código tal
+    /// cual, un nombre de la versión anterior, o «Idioma del
+    /// teléfono» mapeado como `GameLanguage.code`. nil = no se
+    /// escribe DM_LANG (el host da en-US).
+    private static func codigoIdioma(_ eleccion: String) -> String? {
+        if codigosIdioma.contains(eleccion) { return eleccion }
+        switch eleccion {
+        case "Español": return "es"
+        case "Español (Latinoamérica)": return "es-419"
+        case "Inglés": return "en-US"
+        case "Francés": return "fr"
+        case "Alemán": return "de"
+        case "Italiano": return "it"
+        case "Portugués": return "pt"
+        case "Japonés": return "ja"
+        case "Idioma del teléfono", "El de la consola":
+            let etiqueta = Locale.preferredLanguages.first
+                ?? Locale.current.identifier
+            return codigoTelefono(etiqueta)
+        default:
+            return nil
+        }
+    }
+
+    /// `GameLanguage.code` del original, tal cual: de una
+    /// etiqueta BCP-47 (fr-FR, zh-Hant-TW) al código de consola,
+    /// o nil si la consola no tiene ese idioma.
+    private static func codigoTelefono(_ etiqueta: String) -> String? {
+        let partes = etiqueta.replacingOccurrences(of: "_", with: "-")
+            .split(separator: "-").map(String.init)
+        guard let primera = partes.first else { return nil }
+        let idioma = primera.lowercased()
+        var escritura = ""
+        var region = ""
+        for parte in partes.dropFirst() {
+            if parte.count == 4 && escritura.isEmpty && region.isEmpty {
+                escritura = parte.lowercased()
+            } else if (parte.count == 2 || parte.count == 3)
+                        && region.isEmpty {
+                region = parte.lowercased()
+            }
+        }
+        switch idioma {
+        case "ja": return "ja"
+        case "en":
+            return region.isEmpty || region == "us" || region == "ca"
+                || region == "ph" ? "en-US" : "en-GB"
+        case "fr": return region == "ca" ? "fr-CA" : "fr"
+        case "de": return "de"
+        case "it": return "it"
+        case "es":
+            return region.isEmpty || region == "es" ? "es" : "es-419"
+        case "nl": return "nl"
+        case "pt": return region == "br" ? "pt-BR" : "pt"
+        case "ru": return "ru"
+        case "ko": return "ko"
+        case "pl": return "pl"
+        case "th": return "th"
+        case "zh":
+            return escritura == "hant"
+                || (escritura.isEmpty
+                    && (region == "tw" || region == "hk" || region == "mo"))
+                ? "zh-Hant" : "zh-Hans"
+        default: return nil
+        }
+    }
+
     /// env completo de arranque: ajustes amables primero, luego
-    /// catálogo global+juego, entorno extra y PN_AMIIBO (lo último
-    /// gana, como settingsEnv + env.txt en el original).
+    /// PN_AMIIBO, catálogo global+juego, env.txt, entorno extra
+    /// y el env del juego (lo último gana, como settingsEnv +
+    /// líneas del jugador en el original).
     static func envArranque(juego: JuegoBiblioteca, global: AjustesApp,
                             hzPantalla: Int) -> String {
         let ajustes = lineasAjustes(juego: juego.ajustes,
@@ -358,7 +653,8 @@ enum CatalogoInterruptores {
             entornoExtra: juego.ajustes.entornoExtra,
             sobre: envTxt(global: global.interruptoresGlobales,
                           juego: juego.ajustes.interruptores),
-            amiibo: juego.ajustes.amiiboEfectivo(global: global.amiiboGlobal))
+            amiibo: juego.ajustes.amiiboEfectivo(global: global.amiiboGlobal),
+            titleID: juego.catalogo.titleID)
         return ajustes.isEmpty ? resto : ajustes + "\n" + resto
     }
 }
@@ -373,18 +669,29 @@ struct InterruptoresView: View {
     let titulo: String
     @Binding var valores: [String: String]
     var mostrarDesarrollador: Bool = false
+    /// true en Ajustes globales: los de ámbito solo-por-juego
+    /// (`scope=game`) no existen fuera de un juego y no salen.
+    var esGlobal: Bool = false
     @State private var busqueda = ""
     @State private var editando: InterruptorAvanzado?
 
     private var visibles: [InterruptorAvanzado] {
         CatalogoInterruptores.todos.filter { i in
             if i.nivel == "internal" { return false }
+            // PN_* y NX* los pone la app o el packer, no el
+            // jugador: fuera del editor, como en el original.
+            if i.nombre.hasPrefix("PN_") || i.nombre.hasPrefix("NX") {
+                return false
+            }
+            if esGlobal && i.ambito == "game" { return false }
             if i.nivel == "developer" && !mostrarDesarrollador
                 && valores[i.nombre] == nil { return false }
             if busqueda.isEmpty { return true }
             let q = busqueda.lowercased()
             return i.nombre.lowercased().contains(q)
+                || i.titulo.lowercased().contains(q)
                 || i.etiqueta.lowercased().contains(q)
+                || i.areaEs.lowercased().contains(q)
                 || i.area.lowercased().contains(q)
         }
     }
@@ -392,7 +699,7 @@ struct InterruptoresView: View {
     var body: some View {
         List {
             Section {
-                Text("Valor «Auto» por defecto: no se escribe nada y decide la app o el perfil del juego. Lo que fijes forma el env.txt y al jugar se aplica al motor antes de que cargue (la última línea gana; el entorno extra del juego va después). Las marcadas «Sin efecto en iOS» se pasan igual, pero en iPhone nadie las lee: toca una para ver el motivo.")
+                Text("Valor «Auto» por defecto: no se escribe nada y decide la app o el perfil del juego. Lo que fijes forma el env.txt y al jugar se aplica al motor antes de que cargue (la última línea gana; después van tu env.txt de Documents/Peanuts, el entorno extra del juego y env-<ID del juego>.txt). Las claves PN_ y NX las pone la app y no se editan aquí. Las marcadas «Sin efecto en iOS» se pasan igual, pero en iPhone nadie las lee: toca una para ver el motivo.")
                     .font(.caption).foregroundStyle(.secondary)
                 LabeledContent("Fijados", value: "\(valores.count)")
                 LabeledContent("Motor", value: PuenteMotor.estadoTexto)
@@ -413,7 +720,7 @@ struct InterruptoresView: View {
                                 HStack {
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text(i.titulo).foregroundStyle(.primary)
-                                        Text(i.nombre)
+                                        Text("\(i.nombre) · \(i.areaEs)")
                                             .font(.caption.monospaced())
                                             .foregroundStyle(.secondary)
                                         if !CatalogoInterruptores.seHonra(i.nombre) {
@@ -423,10 +730,11 @@ struct InterruptoresView: View {
                                         }
                                     }
                                     Spacer()
-                                    Text(valores[i.nombre] ?? "Auto")
+                                    Text(valores[i.nombre]
+                                            .map { i.textoValor($0) } ?? "Auto")
                                         .foregroundStyle(valores[i.nombre] == nil
                                                          ? .secondary : .primary)
-                                        .font(.callout.monospaced())
+                                        .font(.callout)
                                 }
                             }
                         }
@@ -458,13 +766,15 @@ private struct EditorInterruptor: View {
                 Section {
                     LabeledContent("Clave", value: interruptor.nombre)
                     if !interruptor.area.isEmpty {
-                        LabeledContent("Área", value: interruptor.area)
+                        LabeledContent("Área", value: interruptor.areaEs)
                     }
                     if !interruptor.pruebaSi.isEmpty {
-                        Text("Pruébalo si… \(interruptor.pruebaSi)")
+                        Text("El original lo recomienda solo en un caso concreto; si no es el tuyo, déjalo en Auto.")
+                            .font(.caption).foregroundStyle(.secondary)
                     }
                     if !interruptor.aviso.isEmpty {
-                        Text(interruptor.aviso).foregroundStyle(.orange)
+                        Text("Aviso del original: puede afectar a la estabilidad, a la memoria o al aspecto del juego. Pruébalo solo si buscas ese efecto.")
+                            .foregroundStyle(.orange)
                     }
                     LabeledContent("Ámbito", value: interruptor.ambito == "game"
                                    ? "Solo por juego en el original"
@@ -493,14 +803,19 @@ private struct EditorInterruptor: View {
                             }
                         }
                     }
-                    ForEach(opcionesRapidas, id: \.self) { opcion in
+                    if let rango = interruptor.rango {
+                        Text("Valor entre \(rango.minimo) y \(rango.maximo)\(rango.unidad.isEmpty ? "" : " \(rango.unidad)").")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    ForEach(opcionesRapidas) { opcion in
                         Button {
-                            valores[interruptor.nombre] = opcion; cerrar()
+                            valores[interruptor.nombre] = opcion.valor
+                            cerrar()
                         } label: {
                             HStack {
-                                Text(opcion).font(.body.monospaced())
+                                Text(opcion.etiqueta)
                                 Spacer()
-                                if valores[interruptor.nombre] == opcion {
+                                if valores[interruptor.nombre] == opcion.valor {
                                     Image(systemName: "checkmark")
                                 }
                             }
@@ -512,17 +827,21 @@ private struct EditorInterruptor: View {
                             .font(.body.monospaced())
                         Button("Guardar") {
                             let v = texto.trimmingCharacters(in: .whitespaces)
-                            if !v.isEmpty {
+                            if errorValor(v) == nil {
                                 valores[interruptor.nombre] = v; cerrar()
                             }
                         }
-                        .disabled(texto.trimmingCharacters(in: .whitespaces).isEmpty)
+                        .disabled(errorValor(
+                            texto.trimmingCharacters(in: .whitespaces)) != nil)
+                    }
+                    if let error = errorValor(
+                        texto.trimmingCharacters(in: .whitespaces)),
+                       !texto.isEmpty {
+                        Text(error).font(.caption).foregroundStyle(.orange)
                     }
                 }
-                if !interruptor.significado.isEmpty {
-                    Section("Qué hace (texto del original)") {
-                        Text(interruptor.significado).font(.caption)
-                    }
+                Section("Qué hace") {
+                    Text(interruptor.explicacionEs).font(.caption)
                 }
             }.temaFormulario()
             .navigationTitle(interruptor.titulo)
@@ -535,9 +854,56 @@ private struct EditorInterruptor: View {
         }
     }
 
-    private var opcionesRapidas: [String] {
-        if !interruptor.opciones.isEmpty { return interruptor.opciones }
-        if interruptor.tipo == "toggle" { return ["1", "0"] }
-        return []
+    /// Valor propio válido según el tipo del original: un
+    /// interruptor solo 0/1, un número dentro de su rango si lo
+    /// declara y una elección entre sus opciones. nil = vale.
+    private func errorValor(_ v: String) -> String? {
+        if v.isEmpty { return "Escribe un valor o deja Auto." }
+        if v.contains(where: { $0.isNewline }) {
+            return "El valor no puede llevar saltos de línea."
+        }
+        switch interruptor.tipo {
+        case "toggle":
+            return v == "0" || v == "1"
+                ? nil : "Solo vale 0 (apagado) o 1 (encendido)."
+        case "number":
+            guard let n = Double(v.replacingOccurrences(of: ",", with: "."))
+            else { return "Tiene que ser un número." }
+            if let rango = interruptor.rango,
+               let minimo = Double(rango.minimo),
+               let maximo = Double(rango.maximo),
+               n < minimo || n > maximo {
+                return "Fuera del rango del original (\(rango.minimo)–\(rango.maximo))."
+            }
+            return nil
+        case "choice":
+            let opciones = interruptor.opcionesParseadas
+            return opciones.isEmpty
+                || opciones.contains(where: { $0.valor == v })
+                ? nil : "Elige una de las opciones del original."
+        default:
+            return nil
+        }
+    }
+
+    /// Opciones rápidas con etiqueta en español; se guarda
+    /// solo el valor. Los valores de ejemplo de un rango van
+    /// con su unidad en la etiqueta.
+    private var opcionesRapidas: [InterruptorAvanzado.Opcion] {
+        var lista = interruptor.opcionesParseadas
+        if lista.isEmpty && interruptor.tipo == "toggle" {
+            lista = [InterruptorAvanzado.Opcion(etiqueta: "Apagado",
+                                                valor: "0"),
+                     InterruptorAvanzado.Opcion(etiqueta: "Encendido",
+                                                valor: "1")]
+        }
+        let unidad = interruptor.rango?.unidad ?? ""
+        for ejemplo in interruptor.valoresEjemplo
+        where !lista.contains(where: { $0.valor == ejemplo }) {
+            lista.append(InterruptorAvanzado.Opcion(
+                etiqueta: unidad.isEmpty ? ejemplo : "\(ejemplo) \(unidad)",
+                valor: ejemplo))
+        }
+        return lista
     }
 }

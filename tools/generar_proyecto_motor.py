@@ -241,9 +241,15 @@ def project_yml(fs):
     # amiibo_db.tsv igual: la tabla offline de AmiiboBase.swift se
     # lee del bundle por nombre y .tsv no es extensión que
     # xcodegen garantice como recurso.
-    a("        excludes: [Info.plist, PeanutsIOS.entitlements, LICENSE, NOTICE, LICENSE-MIT-nxnative, root_keys.toml, amiibo_db.tsv]")
+    # standard.ttf: la fuente compartida del original (Noto Sans OFL,
+    # third_party/fonts; GameFonts.java la copia a fonts/standard.ttf y
+    # DM_FONT_DIR apunta ahí). Sin ella hle_sdk16 no encuentra ninguna
+    # fuente en iOS (sus rutas de sistema son las de Android) y los
+    # juegos que piden la compartida leen un registro sin inicializar.
+    a("        excludes: [Info.plist, PeanutsIOS.entitlements, LICENSE, NOTICE, LICENSE-MIT-nxnative, root_keys.toml, amiibo_db.tsv, standard.ttf, OFL.txt]")
     for recurso in ("LICENSE", "NOTICE", "LICENSE-MIT-nxnative",
-                    "root_keys.toml", "amiibo_db.tsv"):
+                    "root_keys.toml", "amiibo_db.tsv",
+                    "standard.ttf", "OFL.txt"):
         a(f"      - path: PeanutsIOS/{recurso}")
         a("        buildPhase: resources")
     # Packer en dispositivo: tools.zip (herramientas del original +
@@ -273,6 +279,11 @@ def project_yml(fs):
     a("      base:")
     a("        PRODUCT_BUNDLE_IDENTIFIER: dev.peanuts.ios")
     a("        PRODUCT_NAME: PeanutsIOS")
+    # Versión del original fijado (VERSION 0.2.3, release -1); el
+    # número de build lo pone CI con el run_number para que cada
+    # IPA sea distinguible al actualizar en LiveContainer.
+    a('        MARKETING_VERSION: "0.2.3"')
+    a('        CURRENT_PROJECT_VERSION: "1"')
     a("        INFOPLIST_FILE: PeanutsIOS/Info.plist")
     a("        CODE_SIGNING_ALLOWED: NO")
     a('        TARGETED_DEVICE_FAMILY: "1,2"')
@@ -284,6 +295,10 @@ def project_yml(fs):
     a("        SUPPORTED_PLATFORMS: iphoneos")
     a('        IPHONEOS_DEPLOYMENT_TARGET: "26.0"')
     a("        LD_GENERATE_MAP_FILE: YES")   # mapa de enlace como artefacto (tanda 13)
+    # Python.framework y libcapstone.dylib viven en Frameworks/:
+    # sin rpath explícito el @rpath de su install name no resuelve
+    # y dyld mata la app al arrancar (no fiarse del default).
+    a('        LD_RUNPATH_SEARCH_PATHS: "@executable_path/Frameworks"')
     # DEC-1 (audit/solucion-total/05-integracion.md §3): símbolos en el
     # binario durante el diagnóstico en dispositivo — el assert de CI
     # busca _pn_motor_sonda (visibilidad oculta: solo vive en la tabla
@@ -334,7 +349,11 @@ def project_yml(fs):
               "nxhost_peanuts_amiibo_place", "nxhost_peanuts_amiibo_remove",
               "nxhost_peanuts_amiibo_status", "nxhost_peanuts_amiibo_wait_lib",
               "nxhost_drs_set", "nxhost_exec_program_callback",
-              "nxhost_graphics_mode_set"]
+              "nxhost_graphics_mode_set",
+              # Solo lo busca Swift por dlsym (trucos en vivo): sin raíz
+              # el dead-strip se lo comía pese al force_load y el panel
+              # decía siempre «desde el próximo arranque» (pasada 73).
+              "nxhost_cheat_set"]
     # Débiles sin definición en el árbol (tanda 40, CI #110):
     # weak_import SOLO no basta en Mach-O cuando el símbolo no está
     # en ninguna librería enlazada: con two-level namespace ld64 no
@@ -351,7 +370,10 @@ def project_yml(fs):
     # estorbar. nximport_keys no va: está definido (import/nx_nca.c).
     debiles = ["dmsh_xlate_main", "Py_InitializeFromConfig",
                "nxhost_fps", "nxhost_overlay_set", "nxhost_overlay_state",
-               "vka_pso_watch", "vka_pso_watch_learn"]
+               "vka_pso_watch", "vka_pso_watch_learn",
+               # shim_readback.cpp (companion): escapó al barrido de las
+               # tandas 39/40 por su forma extern "C" de C++ (pasada 73).
+               "vka_rb_available", "vka_rb_submit"]
     # Packer: traductor C# NativeAOT estático (job dmsh-xlate-ios,
     # artefacto consumido por needs) con su bootstrapper y soporte
     # del runtime pack, y helpers C del original (zbic/cra/rwspin)

@@ -31,6 +31,7 @@ Origen fijado (el árbol del que se copió engine/ en la tanda 5):
 import argparse
 import hashlib
 import os
+import re
 import shutil
 import sys
 
@@ -60,14 +61,42 @@ def sha256(ruta):
     return m.hexdigest()
 
 
+def _ruta_segura(ruta, prefijo=""):
+    """Ruta relativa sin salir del árbol: sin absolutos, sin
+    «..» y, si se pide, bajo el prefijo (engine/). El manifiesto
+    es código del repo, pero una fila dañada no debe copiar ni
+    verificar archivos fuera del workspace en CI."""
+    partes = ruta.split("/")
+    return (bool(ruta) and not ruta.startswith("/")
+            and "\\" not in ruta
+            and all(p not in ("", ".", "..") for p in partes)
+            and (not prefijo or ruta.startswith(prefijo)))
+
+
 def leer_manifiesto():
     filas = []
     with open(MANIFIESTO, encoding="utf-8") as f:
-        for linea in f:
+        for numero, linea in enumerate(f, 1):
             linea = linea.rstrip("\n")
             if not linea or linea.startswith("#"):
                 continue
-            destino, repo, origen, digest = linea.split("\t")
+            campos = linea.split("\t")
+            if len(campos) != 4:
+                raise SystemExit(
+                    f"manifiesto línea {numero}: se esperaban 4 campos")
+            destino, repo, origen, digest = campos
+            if not _ruta_segura(destino, "engine/"):
+                raise SystemExit(
+                    f"manifiesto línea {numero}: destino inseguro {destino!r}")
+            if repo != "propio" and repo not in REPOS:
+                raise SystemExit(
+                    f"manifiesto línea {numero}: repo desconocido {repo!r}")
+            if repo != "propio" and not _ruta_segura(origen):
+                raise SystemExit(
+                    f"manifiesto línea {numero}: origen inseguro {origen!r}")
+            if not re.fullmatch(r"[0-9a-f]{64}", digest):
+                raise SystemExit(
+                    f"manifiesto línea {numero}: sha256 no válido")
             filas.append((destino, repo, origen, digest))
     return filas
 
@@ -90,7 +119,9 @@ def comprobar(upstream_dir=None):
             errores.append(f"destino duplicado en manifiesto: {destino}")
         destinos[destino] = (repo, origen, digest)
         ruta = os.path.join(RAIZ, destino)
-        if not os.path.isfile(ruta):
+        if os.path.islink(ruta):
+            errores.append(f"symlink en engine/ (no se sigue): {destino}")
+        elif not os.path.isfile(ruta):
             errores.append(f"falta en engine/: {destino} ({repo}:{origen})")
         elif sha256(ruta) != digest:
             errores.append(f"hash distinto en engine/: {destino}")
@@ -138,6 +169,9 @@ def reunir(upstream_dir):
             propios += 1
             continue
         fuente = os.path.join(RAIZ, upstream_dir, repo, origen)
+        if os.path.islink(fuente) or os.path.islink(ruta):
+            print(f"ERROR: symlink no admitido: {repo}:{origen} -> {destino}")
+            return 1
         if not os.path.isfile(fuente):
             print(f"ERROR: falta origen {repo}:{origen} (¿clon en {upstream_dir}/?)")
             return 1

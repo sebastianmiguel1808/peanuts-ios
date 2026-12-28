@@ -39,10 +39,12 @@ engine/**
 !engine/peanuts/peanuts/profile/
 !engine/peanuts/peanuts/rt/
 !engine/peanuts/peanuts/rt/mods/
+!engine/peanuts/peanuts/rt/shim/
 !engine/puente/
 !engine/traductor/
 !engine/README.md
 !engine/apple/front/DmGamepad.m
+!engine/apple/front/DmLayout.h
 !engine/apple/front/dm_input.h
 !engine/apple/front/front.h
 !engine/apple/front/front_adaptador.m
@@ -128,6 +130,7 @@ engine/**
 !engine/peanuts/peanuts/peanuts_shaderwatch.c
 !engine/peanuts/peanuts/profile/schema_stamp.h
 !engine/peanuts/peanuts/rt/mods/mod_module.cpp
+!engine/peanuts/peanuts/rt/shim/shim_readback.cpp
 !engine/puente/ArranqueHost.c
 !engine/puente/ArranqueHost.h
 !engine/puente/ConstructorJuego.c

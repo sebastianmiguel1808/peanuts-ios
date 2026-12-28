@@ -74,6 +74,14 @@ struct PeanutsIOSApp: App {
             .sheet(isPresented: $preguntandoQuienJuega) {
                 QuienJuegaView().environmentObject(tienda)
             }
+            // Un solo aviso para toda la app: un fallo al registrar
+            // claves, firmware o carpeta se ve estés donde estés,
+            // nunca queda silencioso en otra pestaña.
+            .alert("Peanuts Native", isPresented: Binding(
+                        get: { tienda.aviso != nil },
+                        set: { if !$0 { tienda.aviso = nil } })) {
+                Button("Vale", role: .cancel) {}
+            } message: { Text(tienda.aviso ?? "") }
         }
     }
 
@@ -98,12 +106,16 @@ private struct EstadoGuardado: Codable {
     var biblioteca: [JuegoBiblioteca] = []
     var ajustes = AjustesApp()
     var superficie = EstadoSuperficie()
+    /// IDs no detectados en el último escaneo (huérfanos ocultos,
+    /// como los «hidden» del original): se conservan con sus ajustes
+    /// hasta que el jugador los muestra y los quita, o reaparecen.
+    var huerfanos: [String] = []
 
     init() {}
     init(biblioteca: [JuegoBiblioteca], ajustes: AjustesApp,
-         superficie: EstadoSuperficie) {
+         superficie: EstadoSuperficie, huerfanos: [String] = []) {
         self.biblioteca = biblioteca; self.ajustes = ajustes
-        self.superficie = superficie
+        self.superficie = superficie; self.huerfanos = huerfanos
     }
     // Tolerante: un JSON de una tanda anterior no debe perder la biblioteca.
     init(from decoder: Decoder) throws {
@@ -111,12 +123,18 @@ private struct EstadoGuardado: Codable {
         biblioteca = try c.decodeIfPresent([JuegoBiblioteca].self, forKey: .biblioteca) ?? []
         ajustes = try c.decodeIfPresent(AjustesApp.self, forKey: .ajustes) ?? AjustesApp()
         superficie = try c.decodeIfPresent(EstadoSuperficie.self, forKey: .superficie) ?? EstadoSuperficie()
+        huerfanos = try c.decodeIfPresent([String].self, forKey: .huerfanos) ?? []
     }
 }
 
 /// Estado de la app.
 @MainActor
 final class Tienda: ObservableObject {
+    /// La tienda viva de la app, si ya existe: el constructor y el
+    /// arranque del juego la usan para sincronizar la biblioteca y
+    /// guardar el estado sin que cada vista tenga que pasársela.
+    private(set) static weak var compartida: Tienda?
+
     /// Catálogo completo de perfiles (Acerca de › Juegos).
     let catalogoCompleto: [JuegoCatalogo]
     /// Solo los juegos encontrados en la carpeta del jugador.
@@ -132,6 +150,12 @@ final class Tienda: ObservableObject {
     @Published var firmwareImportado = false     // firmware propio
     @Published var escaneando = false
     @Published var errorEscaneo: String?
+    /// Aviso no fatal del escaneo (subcarpetas ilegibles): el escaneo
+    /// vale, pero esos juegos no aparecen y se dice por qué.
+    @Published var avisoEscaneo: String?
+    /// Huérfanos del último escaneo: ocultos tras su interruptor en
+    /// la biblioteca, con sus ajustes intactos.
+    @Published var idsHuerfanos: Set<String> = [] { didSet { guardarEstado() } }
     @Published var ultimoEscaneo: Date?
     /// Carátulas reales leídas de la carpeta, por title ID. Solo en memoria.
     @Published var caratulas: [String: Data] = [:]
@@ -157,6 +181,17 @@ final class Tienda: ObservableObject {
             if let guardada = try? JSONDecoder()
                 .decode(ConfiguracionInicial.self, from: datos) {
                 configuracion = guardada
+            } else if let copia = UserDefaults.standard
+                .data(forKey: Self.claveConfiguracion + ".bak"),
+                      let guardada = try? JSONDecoder()
+                .decode(ConfiguracionInicial.self, from: copia) {
+                // Principal roto pero .bak bueno: se carga el .bak y
+                // el roto se conserva aparte, como abajo.
+                configuracion = guardada
+                UserDefaults.standard.set(
+                    datos, forKey: Self.claveConfiguracion + ".roto")
+                UserDefaults.standard.removeObject(
+                    forKey: Self.claveConfiguracion)
             } else {
                 // JSON que no decodifica: se conserva como .roto en vez
                 // de perderlo al guardar la configuración nueva.
@@ -172,12 +207,15 @@ final class Tienda: ObservableObject {
             biblioteca = estado.biblioteca
             ajustes = estado.ajustes
             superficie = estado.superficie
+            idsHuerfanos = Set(estado.huerfanos)
+                .intersection(Set(biblioteca.map(\.id)))
         }
         caratulasPropias = Self.cargarCaratulasPropias()
         caratulas = caratulasPropias
         fotosUsuarios = Self.cargarFotosUsuarios()
         fotoFondoEditor = Self.cargarFotoFondoEditor()
         cargando = false
+        Self.compartida = self
         if superficie.local.idJugador.isEmpty {
             // Tras cargando=false para que el ID generado se persista.
             superficie.local.idJugador = "PN-" + String(UUID().uuidString.prefix(8))
@@ -186,6 +224,17 @@ final class Tienda: ObservableObject {
 
     func indice(de juego: JuegoBiblioteca) -> Int? {
         biblioteca.firstIndex { $0.id == juego.id }
+    }
+
+    /// Quita un huérfano de la biblioteca a mano (el «Remove» del
+    /// original): su entrada y sus ajustes se van; ningún archivo
+    /// del jugador ni su partida guardada se toca. Si el juego
+    /// reaparece en un escaneo, entra como nuevo.
+    func quitarDeBiblioteca(id: String) {
+        biblioteca.removeAll { $0.id == id }
+        idsHuerfanos.remove(id)
+        caratulas[id] = nil
+        guardarEstadoAhora()
     }
 
     /// Enlace de escritura a los ajustes de un juego, persistido al cambiar.
@@ -217,11 +266,25 @@ final class Tienda: ObservableObject {
 
     private static func cargarEstado() -> EstadoGuardado? {
         guard let url = urlEstado else { return nil }
-        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        let copia = url.appendingPathExtension("bak")
         if let datos = try? Data(contentsOf: url),
            let estado = try? JSONDecoder().decode(EstadoGuardado.self, from: datos) {
             return estado
         }
+        // Principal ausente o roto: el .bak de la escritura anterior
+        // es mejor que empezar de cero y perder biblioteca y ajustes.
+        if let datos = try? Data(contentsOf: copia),
+           let estado = try? JSONDecoder().decode(EstadoGuardado.self, from: datos) {
+            if FileManager.default.fileExists(atPath: url.path) {
+                // El roto se aparta ya: si se quedara, la próxima
+                // escritura lo copiaría encima del .bak bueno.
+                let roto = url.appendingPathExtension("roto")
+                try? FileManager.default.removeItem(at: roto)
+                try? FileManager.default.moveItem(at: url, to: roto)
+            }
+            return estado
+        }
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
         // El JSON existe pero no decodifica: se renombra a .roto para
         // no perderlo cuando se guarde el estado nuevo encima.
         let roto = url.appendingPathExtension("roto")
@@ -255,12 +318,17 @@ final class Tienda: ObservableObject {
         guard let url = Self.urlEstado else { return }
         let estado = EstadoGuardado(biblioteca: biblioteca,
                                     ajustes: ajustes,
-                                    superficie: superficie)
+                                    superficie: superficie,
+                                    huerfanos: idsHuerfanos.sorted())
         guard let datos = try? JSONEncoder().encode(estado) else { return }
         try? FileManager.default.createDirectory(
             at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        // Copia .bak de lo anterior antes de escribir encima.
-        if FileManager.default.fileExists(atPath: url.path) {
+        // Copia .bak de lo anterior antes de escribir encima, solo
+        // si lo anterior decodifica: un principal roto no debe pisar
+        // el último .bak bueno.
+        if let anteriores = try? Data(contentsOf: url),
+           (try? JSONDecoder().decode(EstadoGuardado.self,
+                                      from: anteriores)) != nil {
             let copia = url.appendingPathExtension("bak")
             try? FileManager.default.removeItem(at: copia)
             try? FileManager.default.copyItem(at: url, to: copia)
@@ -280,6 +348,46 @@ final class Tienda: ObservableObject {
         }
         clavesImportadas = configuracion.clavesImportadas
         firmwareImportado = configuracion.firmwareImportado
+    }
+
+    // MARK: Arranque y constructor
+
+    /// El juego arrancó de verdad: ultimoJugado = ahora y estado a
+    /// disco ya (el proceso puede no volver a la biblioteca).
+    func registrarArranque(juegoID: String) {
+        if let i = biblioteca.firstIndex(where: { $0.id == juegoID }) {
+            biblioteca[i].ultimoJugado = Date()
+        }
+        guardarEstadoAhora()
+    }
+
+    /// Refleja el estado del constructor en la biblioteca: listo
+    /// solo si el pack está de verdad en Documents (pack.tsv +
+    /// main.patched.bin) o el constructor dice listo; en marcha o
+    /// en cola = construyendo; error/cancelado vuelven a falta
+    /// construir salvo que el pack ya esté. Sin cambios no se toca
+    /// la biblioteca (el sondeo del constructor llama cada 500 ms).
+    func sincronizarEstadoConstructor(titleID: String,
+                                      estado: ConstructorJuego.Estado) {
+        guard let i = biblioteca.firstIndex(where: { $0.id == titleID })
+        else { return }
+        let packListo = RutasJuego.packListo(titleID: titleID)
+        let nuevo: EstadoJuego?
+        switch estado {
+        case .listo:
+            nuevo = .listo
+        case .enMarcha, .enCola, .esperandoPermisoKit:
+            nuevo = .construyendo
+        case .error:
+            nuevo = packListo ? .listo : .error
+        case .cancelado:
+            nuevo = packListo ? .listo : .importado
+        case .sinTrabajo, .noEnlazado:
+            nuevo = packListo ? .listo : nil
+        }
+        if let nuevo, biblioteca[i].estado != nuevo {
+            biblioteca[i].estado = nuevo
+        }
     }
 
     // MARK: Carátulas propias
@@ -541,6 +649,7 @@ final class Tienda: ObservableObject {
         tareaEscaneo?.cancel()
         escaneando = true
         errorEscaneo = nil
+        avisoEscaneo = nil
         tareaEscaneo = Task { [weak self] in
             guard let self else { return }
             guard let (carpeta, caducado) = self.resolver(marca) else {
@@ -552,19 +661,54 @@ final class Tienda: ObservableObject {
             if caducado, let nueva = self.bookmark(de: carpeta) {
                 self.configuracion.bookmarkCarpetaJuegos = nueva
             }
-            let resultado = await Task.detached(priority: .userInitiated) {
+            let trabajo = await Task.detached(priority: .userInitiated) {
                 let accediendo = carpeta.startAccessingSecurityScopedResource()
                 defer { if accediendo { carpeta.stopAccessingSecurityScopedResource() } }
-                return EscaneoBiblioteca.escanear(carpeta: carpeta)
+                let resultado = EscaneoBiblioteca.escanear(carpeta: carpeta)
+                // Lo que el escaneo no dice: subcarpetas que no se
+                // pudieron leer (sus juegos faltarían sin explicación)
+                // y juegos con title ID 04… (programa 1 de una edición
+                // Switch 2), que su regex de title ID —solo 01…— deja
+                // como «sin ID». Se recogen aquí y se funden al aplicar.
+                let extra = Self.revisarCarpeta(carpeta)
+                return (resultado, extra.ilegibles, extra.detectados04)
             }.value
+            let (resultado, ilegibles, detectados04) = trabajo
             guard !Task.isCancelled else { self.escaneando = false; return }
-            self.aplicar(resultado)
+            if let errorRaiz = resultado.errorRaiz {
+                // Raíz ilegible: no se aplica nada ni se da el
+                // escaneo por hecho; la biblioteca queda como estaba.
+                self.errorEscaneo = errorRaiz
+                self.escaneando = false
+                return
+            }
+            self.aplicar(resultado, detectados04: detectados04)
+            if !ilegibles.isEmpty {
+                let nombres = ilegibles.prefix(3)
+                    .map { "«\($0)»" }.joined(separator: ", ")
+                let resto = ilegibles.count > 3
+                    ? " y \(ilegibles.count - 3) más" : ""
+                self.avisoEscaneo = "No se pudieron leer "
+                    + "\(ilegibles.count) subcarpeta"
+                    + (ilegibles.count == 1 ? "" : "s")
+                    + " de tu carpeta de juegos (\(nombres)\(resto)): "
+                    + "los juegos que haya dentro no aparecen, y los que "
+                    + "ya estaban quedan ocultos como no encontrados. "
+                    + "Revisa los permisos de esas carpetas o vuelve a "
+                    + "elegir la carpeta en Importar."
+            }
             self.escaneando = false
             self.ultimoEscaneo = Date()
         }
     }
 
-    private func aplicar(_ resultado: EscaneoBiblioteca.Resultado) {
+    private func aplicar(_ resultado: EscaneoBiblioteca.Resultado,
+                         detectados04: [Detectado04] = []) {
+        // Defensa en profundidad: con error de raíz no se toca nada.
+        guard resultado.errorRaiz == nil else {
+            errorEscaneo = resultado.errorRaiz
+            return
+        }
         let anteriores = Dictionary(biblioteca.map { ($0.id, $0) },
                                     uniquingKeysWith: { primero, _ in primero })
         let catalogoPorID = Dictionary(catalogoCompleto.map { ($0.titleID, $0) },
@@ -596,10 +740,14 @@ final class Tienda: ObservableObject {
             // Versión detectada: la del archivo base; si no, la primera que haya.
             juego.versionDetectada = juego.archivoBase?.versionDetectada
                 ?? detectado.archivos.compactMap(\.versionDetectada).first
-            // Estado veraz: listo solo si hay un .nup construido; versión
-            // detectada fuera del perfil = versión no probada (como el
-            // diálogo «Construir igualmente» del original).
-            if detectado.archivos.contains(where: { $0.tipo == .construido }) {
+            // Estado veraz: listo si el pack construido está en
+            // Documents/Peanuts/packs/<titleID> (pack.tsv +
+            // main.patched.bin, lo que deja el constructor) o si hay
+            // un .nup construido en la carpeta; versión detectada
+            // fuera del perfil = versión no probada (como el diálogo
+            // «Construir igualmente» del original).
+            if RutasJuego.packListo(titleID: titleID)
+                || detectado.archivos.contains(where: { $0.tipo == .construido }) {
                 juego.estado = .listo
             } else if let version = juego.versionDetectada, perfil != nil,
                       !catalogo.versiones.contains(version) {
@@ -632,11 +780,206 @@ final class Tienda: ObservableObject {
                 nueva.append(juego)
             }
         }
+        // Juegos 04… que el escaneo dejó sin ID: entran con su title
+        // ID de verdad. La entrada «SINID-…» que el escaneo hubiera
+        // creado para el mismo archivo se retira y le pasa sus
+        // ajustes, tiempo jugado y fecha de añadido.
+        for detectado in detectados04 {
+            let rutas = Set(detectado.archivos.map(\.rutaRelativa))
+            var heredada: JuegoBiblioteca? = anteriores[detectado.titleID]
+            nueva.removeAll { entrada in
+                guard entrada.id.hasPrefix("SINID-"),
+                      entrada.archivos.contains(
+                        where: { rutas.contains($0.rutaRelativa) })
+                else { return false }
+                if heredada == nil { heredada = anteriores[entrada.id] ?? entrada }
+                return true
+            }
+            if let i = nueva.firstIndex(where: { $0.id == detectado.titleID }) {
+                for archivo in detectado.archivos
+                where !nueva[i].archivos.contains(archivo) {
+                    nueva[i].archivos.append(archivo)
+                }
+                continue
+            }
+            let perfil = catalogoPorID[detectado.titleID]
+            let catalogo = perfil ?? JuegoCatalogo(
+                titleID: detectado.titleID, nombre: detectado.nombre,
+                versiones: [])
+            var juego = heredada ?? JuegoBiblioteca(catalogo: catalogo)
+            juego.catalogo = catalogo
+            juego.tienePerfil = perfil != nil
+            juego.archivos = detectado.archivos.sorted {
+                $0.tipo.rawValue < $1.tipo.rawValue
+            }
+            juego.versionDetectada = detectado.archivos
+                .compactMap(\.versionDetectada).first
+            if RutasJuego.packListo(titleID: detectado.titleID)
+                || detectado.archivos.contains(where: { $0.tipo == .construido }) {
+                juego.estado = .listo
+            } else if juego.estado == .listo || juego.estado == .construyendo
+                        || juego.estado == .error
+                        || juego.estado == .versionNoProbada {
+                juego.estado = .importado
+            }
+            nueva.append(juego)
+        }
+        // Huérfanas: entradas que este escaneo no detectó (carpeta
+        // movida, disco fuera, archivo renombrado) se conservan con
+        // sus ajustes, tiempo jugado y carátula en vez de borrarse;
+        // si su pack sigue en Documents, quedan listas para jugar.
+        // Quedan ocultas tras su interruptor (los «hidden» del
+        // original) y solo desaparecen si el jugador las quita a mano.
+        let detectadas = Set(nueva.map(\.id))
+        idsHuerfanos = Set(biblioteca.map(\.id)).subtracting(detectadas)
+        for anterior in biblioteca where !detectadas.contains(anterior.id) {
+            var huerfana = anterior
+            if RutasJuego.packListo(titleID: huerfana.id) {
+                huerfana.estado = .listo
+            }
+            nueva.append(huerfana)
+            if let datos = caratulas[huerfana.id] {
+                nuevasCaratulas[huerfana.id] = datos
+            }
+        }
         for (id, datos) in caratulasPropias { nuevasCaratulas[id] = datos }
         caratulas = nuevasCaratulas
         biblioteca = nueva.sorted {
             $0.catalogo.nombre.localizedCaseInsensitiveCompare($1.catalogo.nombre)
                 == .orderedAscending
         }
+        // Si el constructor tiene un trabajo en curso o recién
+        // terminado, su estado manda sobre lo que el escaneo dedujo.
+        let constructor = ConstructorJuego.compartido
+        if !constructor.titleIDActual.isEmpty {
+            sincronizarEstadoConstructor(titleID: constructor.titleIDActual,
+                                         estado: constructor.estado)
+        }
+    }
+
+    // MARK: Subcarpetas ilegibles y title ID 04…
+
+    /// Un juego con title ID 04… encontrado en la carpeta (ver
+    /// `revisarCarpeta`): entra en la biblioteca con su ID de verdad.
+    struct Detectado04 {
+        var titleID: String
+        var nombre: String
+        var archivos: [ArchivoJuego] = []
+    }
+
+    /// Recorre la carpeta como el escaneo (6 niveles, sin ocultos) y
+    /// recoge lo que este no dice: las subcarpetas que no se pueden
+    /// leer —sin esto sus juegos faltarían sin explicación— y los
+    /// archivos y carpetas de juego cuyo nombre trae un title ID
+    /// 04… de 16 hex, que la regex del escaneo (solo 01…) no acepta.
+    /// La raíz no se cuenta: si ella es ilegible manda `errorRaiz`.
+    nonisolated private static func revisarCarpeta(
+        _ raiz: URL) -> (ilegibles: [String], detectados04: [Detectado04]) {
+        var ilegibles: [String] = []
+        var porID: [String: Int] = [:]
+        var detectados: [Detectado04] = []
+        let extensionesJuego: Set<String> = ["nsp", "xci", "nsz", "xcz", "nup"]
+
+        func registrar(titleID: String, nombre: String,
+                       archivo: ArchivoJuego) {
+            if let i = porID[titleID] {
+                if !detectados[i].archivos.contains(archivo) {
+                    detectados[i].archivos.append(archivo)
+                }
+            } else {
+                porID[titleID] = detectados.count
+                detectados.append(Detectado04(
+                    titleID: titleID,
+                    nombre: EscaneoBiblioteca.nombreLimpio(nombre),
+                    archivos: [archivo]))
+            }
+        }
+
+        func relativa(_ url: URL) -> String {
+            let ruta = url.path
+            let base = raiz.path.hasSuffix("/") ? raiz.path : raiz.path + "/"
+            return ruta.hasPrefix(base)
+                ? String(ruta.dropFirst(base.count)) : url.lastPathComponent
+        }
+
+        /// Title ID 04… de 16 hex en el nombre, sin pegarse a más hex.
+        func titleID04(en nombre: String) -> String? {
+            let patron = "(?<![0-9A-Fa-f])04[0-9A-Fa-f]{14}(?![0-9A-Fa-f])"
+            guard let rango = nombre.range(of: patron,
+                                           options: .regularExpression)
+            else { return nil }
+            return String(nombre[rango]).uppercased()
+        }
+
+        func esCarpetaDeJuego(_ url: URL) -> Bool {
+            let fm = FileManager.default
+            if fm.fileExists(atPath: url.appendingPathComponent(
+                "nsp-direct.tsv").path) { return true }
+            for marca in ["romfs", "exefs", "base", "updates"] {
+                var esCarpeta: ObjCBool = false
+                if fm.fileExists(
+                    atPath: url.appendingPathComponent(marca).path,
+                    isDirectory: &esCarpeta), esCarpeta.boolValue {
+                    return true
+                }
+            }
+            return false
+        }
+
+        func recorrer(_ directorio: URL, profundidad: Int,
+                      titleIDPadre: String?) {
+            guard profundidad <= 6 else { return }
+            let entradas: [URL]
+            do {
+                entradas = try FileManager.default.contentsOfDirectory(
+                    at: directorio,
+                    includingPropertiesForKeys: [.isDirectoryKey],
+                    options: [.skipsHiddenFiles])
+            } catch {
+                if profundidad > 0 {
+                    ilegibles.append(relativa(directorio))
+                }
+                return
+            }
+            for entrada in entradas.sorted(
+                by: { $0.lastPathComponent < $1.lastPathComponent }) {
+                let esCarpeta = (try? entrada.resourceValues(
+                    forKeys: [.isDirectoryKey]))?.isDirectory ?? false
+                let nombre = entrada.lastPathComponent
+                if esCarpeta {
+                    let id = titleID04(en: nombre) ?? titleIDPadre
+                    if let id, esCarpetaDeJuego(entrada) {
+                        registrar(
+                            titleID: id, nombre: nombre,
+                            archivo: ArchivoJuego(
+                                nombre: nombre,
+                                rutaRelativa: relativa(entrada),
+                                formato: "carpeta", tipo: .carpeta,
+                                versionDetectada:
+                                    EscaneoBiblioteca.version(en: nombre)))
+                    } else {
+                        recorrer(entrada, profundidad: profundidad + 1,
+                                 titleIDPadre: id)
+                    }
+                    continue
+                }
+                let ext = entrada.pathExtension.lowercased()
+                guard extensionesJuego.contains(ext),
+                      let id = titleID04(en: nombre) ?? titleIDPadre
+                else { continue }
+                registrar(
+                    titleID: id,
+                    nombre: entrada.deletingPathExtension().lastPathComponent,
+                    archivo: ArchivoJuego(
+                        nombre: nombre, rutaRelativa: relativa(entrada),
+                        formato: ext.uppercased(),
+                        tipo: ext == "nup" ? .construido : .base,
+                        versionDetectada:
+                            EscaneoBiblioteca.version(en: nombre)))
+            }
+        }
+
+        recorrer(raiz, profundidad: 0, titleIDPadre: nil)
+        return (ilegibles, detectados)
     }
 }

@@ -134,16 +134,22 @@ struct PildoraOverlay: View {
     var generacionFotogramas = false
 
     var body: some View {
-        if mostrarFps && preset != "Apagado" {
+        // «Mostrar fps» apaga solo la línea de fps, no la
+        // píldora entera; en Mínimo sin fps no queda nada y no
+        // se dibuja una píldora vacía. La píldora del original
+        // (HudSettings.PILL_*) no lleva frametime ni FG: eso va
+        // en la tabla de Rendimiento.
+        if preset != "Apagado" && (mostrarFps || preset != "Mínimo") {
             HStack(spacing: 10) {
-                Label(fps.map { "\(Int($0.rounded())) fps" } ?? "— fps",
-                      systemImage: "gauge.with.dots.needle.33percent")
+                if mostrarFps {
+                    Label(fps.map { "\(Int($0.rounded())) fps" }
+                            ?? "— fps",
+                          systemImage: "gauge.with.dots.needle.33percent")
+                }
                 if completo && intervalos.count >= 4 {
                     barras
                 }
                 if completo {
-                    Text("frametime " + (frametimeMs.map {
-                        String(format: "%.1f ms", $0) } ?? "—"))
                     Text("1% low " + (bajo1.map {
                         "\(Int($0.rounded()))" } ?? "—"))
                 }
@@ -157,7 +163,6 @@ struct PildoraOverlay: View {
                 if completo, let ram = ramTexto {
                     Text("RAM \(ram)")
                 }
-                if generacionFotogramas { Text("FG") }
             }
             .font(.caption.monospacedDigit())
             .foregroundStyle(.white)
@@ -230,7 +235,8 @@ struct VistaPreviaEnJuegoView: View {
                 fondoJuego
                 if let juego, juego.ajustes.controlesTactiles {
                     MandoTactilVista(
-                        disposicion: tienda.superficie.disposicion(paraJuego: juegoID))
+                        disposicion: tienda.superficie.disposicion(paraJuego: juegoID),
+                        opacidadJuego: juego.ajustes.opacidadControles)
                         .padding(10)
                 }
                 overlay
@@ -334,6 +340,7 @@ struct VistaPreviaEnJuegoView: View {
                     .padding(10).background(.black.opacity(0.5), in: Circle())
                     .foregroundStyle(.white)
             }
+            .accessibilityLabel("Menú de sesión")
             Spacer()
             VStack(spacing: 10) {
                 Button { rapidoAbierto.toggle(); sesionAbierta = false } label: {
@@ -341,12 +348,14 @@ struct VistaPreviaEnJuegoView: View {
                         .padding(10).background(.black.opacity(0.5), in: Circle())
                         .foregroundStyle(.white)
                 }
+                .accessibilityLabel("Menú rápido")
                 if juego?.ajustes.panelCompanion == true {
                     Button { panelAbierto.toggle() } label: {
                         Image(systemName: "rectangle.on.rectangle")
                             .padding(10).background(.black.opacity(0.5), in: Circle())
                             .foregroundStyle(.white)
                     }
+                    .accessibilityLabel("Pantalla compañera")
                 }
             }
         }
@@ -440,7 +449,7 @@ struct VistaPreviaEnJuegoView: View {
         Peanuts Native iOS 0.2.3
         Juego: \(juego.catalogo.nombre) (\(juego.catalogo.titleID))
         Estado: \(juego.textoEstado)
-        Versión con perfil: \(juego.catalogo.versiones.joined(separator: ", "))
+        Versión con perfil: \(juego.textoVersionPerfil)
 
         Registro del motor:
         \(registroMotor.isEmpty ? "Sin registro del motor." : registroMotor)
@@ -472,7 +481,7 @@ struct VistaPreviaEnJuegoView: View {
             Spacer(minLength: 0)
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
-                    Label("Companion", systemImage: "rectangle.on.rectangle")
+                    Label("Pantalla compañera", systemImage: "rectangle.on.rectangle")
                         .font(.headline)
                     Spacer()
                     Button { panelAbierto = false } label: {
@@ -508,7 +517,7 @@ struct VistaPreviaEnJuegoView: View {
                 HStack(spacing: 16) {
                     estadistica("fps", "—")
                     estadistica("Frametime", "—")
-                    estadistica("Sesión", textoTiempo(juego?.tiempoJugadoSegundos ?? 0))
+                    estadistica("Jugado", textoTiempo(juego?.tiempoJugadoSegundos ?? 0))
                     estadistica("Estado térmico",
                                 estadoTermico.replacingOccurrences(
                                     of: "Térmico: ", with: ""))
@@ -516,11 +525,17 @@ struct VistaPreviaEnJuegoView: View {
                 if let ajustes = tienda.ajustesDeJuego(id: juegoID) {
                     HStack {
                         Text("Tamaño del panel").font(.caption)
-                        Slider(value: ajustes.panelTamano, in: 0.25...0.7)
+                        Slider(value: ajustes.panelTamano,
+                               in: 0.25...0.7, step: 0.01)
+                        Text("\(Int((ajustes.wrappedValue.panelTamano * 100).rounded())) %")
+                            .font(.caption).monospacedDigit()
                     }
                     HStack {
                         Text("Transparencia").font(.caption)
-                        Slider(value: ajustes.panelTransparencia, in: 0.4...1.0)
+                        Slider(value: ajustes.panelTransparencia,
+                               in: 0.4...1.0, step: 0.02)
+                        Text("\(Int((ajustes.wrappedValue.panelTransparencia * 100).rounded())) %")
+                            .font(.caption).monospacedDigit()
                     }
                 }
                 Text("En Android va en la segunda pantalla; aquí es un panel "
@@ -553,16 +568,18 @@ struct VistaPreviaEnJuegoView: View {
             abajo: abajo)
     }
 
+    /// Sin frame del runtime no se inventa contenido (nada de
+    /// mapa/equipo/objetos elegidos por la app: eso lo decide el
+    /// paquete): instalado según el disco y estadísticas.
     private var contenidoPanel: String {
-        switch juego?.ajustes.companionMuestra ?? "Automático" {
-        case "Mapa": return "Mapa en vivo del juego (con el motor y su companion)."
-        case "Equipo": return "Equipo en vivo del juego (con el motor y su companion)."
-        case "Objetos": return "Objetos en vivo del juego (con el motor y su companion)."
-        case "Misiones": return "Misiones en vivo del juego (con el motor y su companion)."
-        case "Estadísticas": return "Estadísticas en vivo."
-        default: return "Sin companion instalado: estadísticas en vivo, "
-            + "como el original en juegos sin companion."
+        if let instalado = CompanionRuntime.instaladoEnDisco(
+            titleID: juegoID) {
+            return "Companion instalado en disco: \(instalado.texto). "
+                + "Su página la dibuja el runtime al jugar; en esta "
+                + "vista previa no hay frame que enseñar."
         }
+        return "Sin companion instalado en disco: estadísticas en "
+            + "vivo, como el original en juegos sin companion."
     }
 
     private func estadistica(_ titulo: String, _ valor: String) -> some View {
@@ -621,6 +638,21 @@ struct EnJuegoRealView: View {
                     Spacer()
                 }
                 .padding(12)
+                // La disposición táctil guardada, real sobre el
+                // juego: botones que inyectan en el motor y toques
+                // fuera de los controles a la pantalla táctil del
+                // juego (ControlesTactiles.swift). Con un menú, el
+                // panel o la pausa abiertos se esconde y suelta.
+                if let juego, juego.ajustes.controlesTactiles {
+                    MandoTactilEnJuegoView(
+                        disposicion: tienda.superficie
+                            .disposicion(paraJuego: juegoID),
+                        opacidadJuego: juego.ajustes.opacidadControles,
+                        vibracionApp: tienda.ajustes.vibracionApp,
+                        activo: !sesionAbierta && !rapidoAbierto
+                            && !panelAbierto && !pausado,
+                        abrirSesion: { sesionAbierta = true })
+                }
                 botonesBorde
                 if panelAbierto && tienda.ajustes.panelEnJuego {
                     PanelCompanionRealView(
@@ -643,6 +675,12 @@ struct EnJuegoRealView: View {
         }
         .onAppear {
             medidor.arrancar()
+            // La disposición guardada gobierna el mando en
+            // pantalla de este proceso, también con «Mando en
+            // pantalla» apagado (sin dibujo y todo toque a la
+            // pantalla táctil del juego): el pad fijo del front
+            // y su engranaje se esconden y no duplican botones.
+            PuenteTactil.gobernar()
             if tienda.ajustes.empezarPausado && !pausado {
                 alternarPausa()
             }
@@ -667,8 +705,11 @@ struct EnJuegoRealView: View {
     private func alternarPausa() {
         if pausado {
             PuenteMotor.reanudar()
+            TiempoJugado.compartido.reanudar()
         } else {
             PuenteMotor.pausar()
+            // El tiempo en pausa no cuenta como jugado.
+            TiempoJugado.compartido.pausar()
         }
         pausado.toggle()
     }
@@ -680,6 +721,7 @@ struct EnJuegoRealView: View {
                     .padding(10).background(.black.opacity(0.5), in: Circle())
                     .foregroundStyle(.white)
             }
+            .accessibilityLabel("Menú de sesión")
             Spacer()
             VStack(spacing: 10) {
                 Button { rapidoAbierto.toggle(); sesionAbierta = false } label: {
@@ -687,12 +729,14 @@ struct EnJuegoRealView: View {
                         .padding(10).background(.black.opacity(0.5), in: Circle())
                         .foregroundStyle(.white)
                 }
+                .accessibilityLabel("Menú rápido")
                 if juego?.ajustes.panelCompanion == true {
                     Button { panelAbierto.toggle() } label: {
                         Image(systemName: "rectangle.on.rectangle")
                             .padding(10).background(.black.opacity(0.5), in: Circle())
                             .foregroundStyle(.white)
                     }
+                    .accessibilityLabel("Pantalla compañera")
                 }
             }
         }
@@ -806,7 +850,7 @@ struct PanelCompanionRealView: View {
             Spacer(minLength: 0)
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
-                    Label("Companion", systemImage: "rectangle.on.rectangle")
+                    Label("Pantalla compañera", systemImage: "rectangle.on.rectangle")
                         .font(.headline)
                     Spacer()
                     Button { cerrar() } label: {
@@ -834,7 +878,12 @@ struct PanelCompanionRealView: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
             .padding(16)
-            .frame(maxWidth: .infinity, alignment: .topLeading)
+            // El tamaño del panel de este juego manda también
+            // sobre el juego real, no solo en la vista previa.
+            .frame(maxWidth: .infinity,
+                   minHeight: UIScreen.main.bounds.height
+                       * CGFloat(juego?.ajustes.panelTamano ?? 0.38),
+                   alignment: .topLeading)
             .background(tema.tarjeta.opacity(
                 juego?.ajustes.panelTransparencia ?? 0.92))
             .clipShape(RoundedRectangle(cornerRadius: 18))
@@ -867,8 +916,13 @@ struct PanelCompanionRealView: View {
     }
 }
 
-/// Menú rápido con raíl de pestañas del original: Rendimiento, Pantalla,
-/// Trucos, Mods, Jugadores, Controles, Peanuts y Ajustes del menú.
+/// Menú rápido con raíl de pestañas del original, en el orden de
+/// PestanasEnJuego.orden: Peanuts, Rendimiento, Pantalla,
+/// [Trucos], [Mods], [amiibo], [Jugadores], Controles y Ajustes
+/// del menú (General). Trucos/Mods solo si hay algo que mostrar
+/// (y Mods sin que «Pestaña de mods» lo esconda), amiibo solo en
+/// juegos que lo usan y Jugadores con sala local en curso o
+/// juego enlazado.
 struct MenuRapidoView: View {
     @EnvironmentObject var tienda: Tienda
     let juegoID: String
@@ -878,31 +932,49 @@ struct MenuRapidoView: View {
     /// Rendimiento muestra los contadores reales. En la vista
     /// previa todo queda guardado para el arranque, sin fingir.
     var enMarcha = false
-    @State private var pestana = "Rendimiento"
+    @State private var pestana = "Peanuts"
+    @State private var notaTrucos: String?
+    @State private var notaMods: String?
+    @State private var notaJugadores: String?
     @StateObject private var medidor = MedidorFotogramas()
 
-    private static let pestanasTodas = ["Rendimiento", "Pantalla", "Trucos", "Mods",
-                                   "Jugadores", "Controles", "Peanuts",
-                                   "Ajustes del menú"]
-    /// Sin «Pestaña de mods» el raíl no la muestra, como el original.
     private var pestanas: [String] {
-        tienda.ajustes.pestanaMods ? Self.pestanasTodas
-            : Self.pestanasTodas.filter { $0 != "Mods" }
+        let hayTrucos = tienda.superficie.trucos.contains {
+            $0.juegoID == juegoID
+        }
+        let hayMods = tienda.ajustes.pestanaMods
+            && tienda.superficie.mods.contains { $0.juegoID == juegoID }
+        let hayJugadores = tienda.superficie.local.salaPreparada
+            || tienda.superficie.local.rol == "unirse"
+            || LocalRed.salaDelMotor() != nil
+            || (tienda.biblioteca.first { $0.id == juegoID }?
+                .ajustes.linkPlay ?? false)
+        return PestanasEnJuego.orden(
+            trucos: hayTrucos, mods: hayMods,
+            amiibo: AmiiboBase.usaAmiibo(titleID: juegoID),
+            jugadores: hayJugadores)
     }
-    private static let iconos = ["gauge.with.dots.needle.33percent", "display",
-                                 "wand.and.stars", "puzzlepiece.extension",
-                                 "person.2", "gamecontroller", "globe",
-                                 "slider.horizontal.3"]
+    private static let iconos = [
+        "Peanuts": "globe",
+        "Rendimiento": "gauge.with.dots.needle.33percent",
+        "Pantalla": "display",
+        "Trucos": "wand.and.stars",
+        "Mods": "puzzlepiece.extension",
+        "amiibo": "figure.stand",
+        "Jugadores": "person.2",
+        "Controles": "gamecontroller",
+        "Ajustes del menú": "slider.horizontal.3",
+    ]
 
     var body: some View {
         HStack(spacing: 0) {
             VStack(spacing: 4) {
-                ForEach(Array(pestanas.enumerated()), id: \.offset) { i, nombre in
+                ForEach(pestanas, id: \.self) { nombre in
                     Button {
                         pestana = nombre
                     } label: {
                         VStack(spacing: 2) {
-                            Image(systemName: Self.iconos[Self.pestanasTodas.firstIndex(of: nombre) ?? i])
+                            Image(systemName: Self.iconos[nombre] ?? "circle")
                             Text(nombre).font(.system(size: 8))
                                 .multilineTextAlignment(.center)
                         }
@@ -921,7 +993,21 @@ struct MenuRapidoView: View {
             Divider()
             Form { contenido }.temaFormulario()
         }
-        .onAppear { if enMarcha { medidor.arrancar() } }
+        .onAppear {
+            if enMarcha { medidor.arrancar() }
+            // Abre en la última pestaña mostrada, como el
+            // original; si ya no existe (sin trucos/mods…),
+            // Peanuts.
+            pestana = pestanas.contains(
+                tienda.ajustes.ultimaPestanaEnJuego)
+                ? tienda.ajustes.ultimaPestanaEnJuego : "Peanuts"
+        }
+        .onChange(of: pestana) { _, nueva in
+            tienda.ajustes.ultimaPestanaEnJuego = nueva
+        }
+        .onChange(of: pestanas) { _, nuevas in
+            if !nuevas.contains(pestana) { pestana = "Peanuts" }
+        }
         .onDisappear { medidor.parar() }
         .onChange(of: tienda.biblioteca.first { $0.id == juegoID }?.ajustes) {
             antes, despues in
@@ -993,14 +1079,15 @@ struct MenuRapidoView: View {
 
     @ViewBuilder private var contenido: some View {
         switch pestana {
+        case "Rendimiento": rendimiento
         case "Pantalla": pantalla
         case "Trucos": trucos
         case "Mods": mods
+        case "amiibo": amiibo
         case "Jugadores": jugadores
         case "Controles": controles
-        case "Peanuts": peanuts
         case "Ajustes del menú": ajustesMenu
-        default: rendimiento
+        default: peanuts
         }
     }
 
@@ -1031,7 +1118,11 @@ struct MenuRapidoView: View {
                         ?? tienda.ajustes.limiteFpsGlobal },
                     set: { ajustes.wrappedValue.limiteFps = $0 })) {
                     Text("El del juego").tag(0)
+                    Text("15").tag(15)
+                    Text("20").tag(20)
                     Text("30").tag(30)
+                    Text("40").tag(40)
+                    Text("45").tag(45)
                     Text("60").tag(60)
                     Text("90 (experimental)").tag(90)
                     Text("120 (experimental)").tag(120)
@@ -1046,18 +1137,14 @@ struct MenuRapidoView: View {
                         Text($0.rawValue).tag($0)
                     }
                 }
-                HStack {
-                    Text("Escala")
-                    Slider(value: Binding<Double>(
-                        get: { ajustes.wrappedValue.escalaResolucion
-                            ?? tienda.ajustes.escalaResolucionGlobal },
-                        set: { ajustes.wrappedValue.escalaResolucion = $0 }),
-                           in: 0.5...2.0, step: 0.25)
-                    Text(String(format: "%.2gx",
-                                locale: Locale(identifier: "es_ES"),
-                                ajustes.wrappedValue.escalaResolucion
-                                    ?? tienda.ajustes.escalaResolucionGlobal))
-                        .monospacedDigit()
+                Picker("Escala", selection: Binding<Double>(
+                    get: { ajustes.wrappedValue.escalaResolucion
+                        ?? tienda.ajustes.escalaResolucionGlobal },
+                    set: { ajustes.wrappedValue.escalaResolucion = $0 })) {
+                    ForEach(EscalaResolucion.pasos, id: \.self) { paso in
+                        Text(paso == 1.0 ? "1x (el del juego)"
+                             : EscalaResolucion.texto(paso)).tag(paso)
+                    }
                 }
                 Picker("Reescalador", selection: Binding<Reescalador>(
                     get: { ajustes.wrappedValue.reescalador
@@ -1067,14 +1154,22 @@ struct MenuRapidoView: View {
                         Text($0.rawValue).tag($0)
                     }
                 }
-                HStack {
-                    Text("Nitidez")
-                    Slider(value: ajustes.nitidez, in: 0...1)
+                Picker("Nitidez", selection: ajustes.nitidez) {
+                    ForEach(Array(Nitidez.pasos.enumerated()),
+                            id: \.offset) { _, paso in
+                        Text(paso.nombre).tag(paso.valor)
+                    }
                 }
-                Toggle("Resolución dinámica", isOn: Binding<Bool>(
-                    get: { ajustes.wrappedValue.resolucionDinamica
-                        ?? tienda.ajustes.resolucionDinamicaGlobal },
-                    set: { ajustes.wrappedValue.resolucionDinamica = $0 }))
+                // Por rango, como el original, no un interruptor.
+                Picker("Resolución dinámica", selection: Binding<Int>(
+                    get: { ajustes.wrappedValue.resolucionDinamicaIndice
+                        ?? tienda.ajustes.resolucionDinamicaIndiceGlobal },
+                    set: { ajustes.wrappedValue.resolucionDinamicaIndice = $0 })) {
+                    ForEach(Array(ResolucionDinamica.minimos.enumerated()),
+                            id: \.offset) { indice, _ in
+                        Text(ResolucionDinamica.texto(indice)).tag(indice)
+                    }
+                }
                 Toggle("Generación de fotogramas",
                        isOn: ajustes.generacionFotogramas)
                 Toggle("Ahorro de RAM", isOn: ajustes.ahorroRAM)
@@ -1088,24 +1183,30 @@ struct MenuRapidoView: View {
     }
 
     @ViewBuilder private var pantalla: some View {
-        Section("Overlay") {
-            Picker("Overlay", selection: $tienda.ajustes.overlay) {
+        Section("Superposición") {
+            Picker("Superposición", selection: $tienda.ajustes.overlay) {
                 ForEach(["Apagado", "Mínimo", "Normal", "Completo", "Personalizado"],
                         id: \.self) { Text($0).tag($0) }
             }
             Toggle("Mostrar fps", isOn: $tienda.ajustes.mostrarFps)
-            Text("Píldora sobre el juego real: Mínimo fps; Normal añade estado térmico; Completo añade gráfico, frametime, 1% low, batería y RAM. Personalizado aún no tiene interruptores por línea: muestra lo de Completo. DM_OVERLAY=0 en el catálogo la esconde. iOS no da grados del SoC ni carga de GPU.")
+            Text("Píldora sobre el juego real: Mínimo fps; Normal añade estado térmico; Completo añade gráfico, 1% low, batería y RAM (el frametime va en Rendimiento, no en la píldora). «Mostrar fps» apaga solo la línea de fps. Personalizado aún no tiene interruptores por línea: muestra lo de Completo. DM_OVERLAY=0 en el catálogo la esconde. iOS no da grados del SoC ni carga de GPU.")
                 .font(.caption).foregroundStyle(.secondary)
         }
         Section("Imagen") {
             Picker("Forma", selection: $tienda.ajustes.formaPantalla) {
-                ForEach(["Ajustar", "Estirar", "Rellenar"], id: \.self) {
+                ForEach(["Ajustar", "Estirar"], id: \.self) {
                     Text($0).tag($0)
+                }
+                // Rellenar solo existe en juegos con plan de
+                // aspecto: no se ofrece, como en Ajustes.
+                if tienda.ajustes.formaPantalla == "Rellenar" {
+                    Text("Rellenar (guardado, sin efecto en iOS)")
+                        .tag("Rellenar")
                 }
             }
             HStack {
                 Text("Tamaño")
-                Slider(value: $tienda.ajustes.tamanoPantalla, in: 0.5...1.0)
+                Slider(value: $tienda.ajustes.tamanoPantalla, in: 0.5...1.0, step: 0.05)
                 Text("\(Int(tienda.ajustes.tamanoPantalla * 100))%")
                     .monospacedDigit()
             }
@@ -1114,44 +1215,117 @@ struct MenuRapidoView: View {
                     Text($0).tag($0)
                 }
             }
-            Toggle("Filtro CRT", isOn: $tienda.ajustes.filtroCRT)
+            Picker("Filtro CRT", selection: $tienda.ajustes.filtroCRTModo) {
+                ForEach(Array(FiltroCRT.modos.enumerated()),
+                        id: \.offset) { indice, nombre in
+                    Text(nombre).tag(indice)
+                }
+            }
             Text("Tamaño y posición aplican en vivo (viewport del front, escala 0,6–1). Forma Estirar/Rellenar y filtro CRT son del present Vulkan de Android (DM_VK_CRT): en iOS no tienen lector y no cambian la imagen.")
                 .font(.caption).foregroundStyle(.secondary)
             Button("Abrir panel companion") { abrirCompanion() }
         }
     }
 
+    /// Trucos: al tocar se sincroniza el archivo fusionado
+    /// siempre, y con el juego en marcha se intenta el puente
+    /// real nxhost_cheat_set; solo si el motor devuelve 1 se
+    /// dice «en vivo», si no, «desde el próximo arranque».
     @ViewBuilder private var trucos: some View {
-        Section("Trucos en vivo") {
+        Section("Trucos") {
+            if let ajustes = tienda.ajustesDeJuego(id: juegoID) {
+                Toggle("Trucos activados", isOn: ajustes.trucosActivados)
+                    .onChange(of: ajustes.wrappedValue.trucosActivados) {
+                        _, _ in
+                        notaTrucos = ModsYTrucosAplicados
+                            .sincronizarTrucos(tienda: tienda,
+                                               juegoID: juegoID)
+                    }
+            }
             let lista = tienda.superficie.trucos.filter { $0.juegoID == juegoID }
             if lista.isEmpty {
                 Text("Sin trucos importados para este juego.")
                     .foregroundStyle(.secondary)
             }
             ForEach(lista) { truco in
-                Toggle(truco.nombre, isOn: Binding<Bool>(
-                    get: { tienda.superficie.trucos
-                        .first { $0.id == truco.id }?.activado ?? false },
-                    set: { nuevo in
-                        if let i = tienda.superficie.trucos
-                            .firstIndex(where: { $0.id == truco.id }) {
-                            tienda.superficie.trucos[i].activado = nuevo
-                        }
-                    }))
-            }
-            if !lista.isEmpty {
-                Button("Apagar todos") {
-                    for i in tienda.superficie.trucos.indices
-                    where tienda.superficie.trucos[i].juegoID == juegoID {
-                        tienda.superficie.trucos[i].activado = false
+                if ModsYTrucosAplicados.esMaster(truco) {
+                    HStack {
+                        Text(truco.nombre)
+                        Spacer()
+                        Text("Principal").font(.caption)
+                            .foregroundStyle(.secondary)
+                        Image(systemName: "lock.fill")
+                            .foregroundStyle(.secondary)
                     }
+                } else {
+                    Toggle(truco.nombre, isOn: Binding<Bool>(
+                        get: { tienda.superficie.trucos
+                            .first { $0.id == truco.id }?.activado ?? false },
+                        set: { nuevo in
+                            tocarTruco(truco, activado: nuevo)
+                        }))
                 }
             }
-            Text("Se aplican en vivo con el motor; aquí quedan guardados.")
+            if lista.contains(where: {
+                !ModsYTrucosAplicados.esMaster($0)
+            }) {
+                Button("Apagar todos") {
+                    for truco in lista
+                    where !ModsYTrucosAplicados.esMaster(truco)
+                        && truco.activado {
+                        tocarTruco(truco, activado: false,
+                                   sincronizarAlFinal: false)
+                    }
+                    notaTrucos = ModsYTrucosAplicados.sincronizarTrucos(
+                        tienda: tienda, juegoID: juegoID)
+                }
+            }
+            if let notaTrucos {
+                Text(notaTrucos)
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Text(enMarcha
+                 ? "Al tocar, el archivo de trucos se sincroniza y se "
+                   + "intenta aplicar en vivo por el puente del motor "
+                   + "(nxhost_cheat_set); si el motor no tiene ese "
+                   + "truco cargado, manda desde el próximo arranque. "
+                   + "Los master van siempre con «Trucos activados»."
+                 : "Vista previa: al tocar, el archivo de trucos se "
+                   + "sincroniza y manda desde el próximo arranque; "
+                   + "aquí no hay motor al que aplicarlos en vivo.")
                 .font(.caption).foregroundStyle(.secondary)
         }
     }
 
+    private func tocarTruco(_ truco: TrucoJuego, activado: Bool,
+                            sincronizarAlFinal: Bool = true) {
+        if let i = tienda.superficie.trucos
+            .firstIndex(where: { $0.id == truco.id }) {
+            tienda.superficie.trucos[i].activado = activado
+        }
+        var nota: String?
+        if enMarcha {
+            let codigo = ModsYTrucosAplicados.aplicarTrucoEnVivo(
+                nombre: truco.nombre, activado: activado)
+            nota = codigo == 1
+                ? "«\(truco.nombre)» \(activado ? "activado" : "apagado") "
+                  + "en vivo por el puente del motor."
+                : "«\(truco.nombre)» guardado; el motor no lo aplicó "
+                  + "en vivo (código \(codigo)), así que manda desde "
+                  + "el próximo arranque."
+        }
+        if sincronizarAlFinal {
+            let estado = ModsYTrucosAplicados.sincronizarTrucos(
+                tienda: tienda, juegoID: juegoID)
+            notaTrucos = nota.map { $0 + " " + estado } ?? estado
+        } else if let nota {
+            notaTrucos = nota
+        }
+    }
+
+    /// Mods en el juego: el overlay se lee al montar el romfs,
+    /// así que tocar aquí escenifica y emite para el próximo
+    /// arranque; no cambia el juego en marcha y se dice.
     @ViewBuilder private var mods: some View {
         Section("Mods") {
             let lista = tienda.superficie.mods.filter { $0.juegoID == juegoID }
@@ -1167,8 +1341,19 @@ struct MenuRapidoView: View {
                             .firstIndex(where: { $0.id == mod.id }) {
                             tienda.superficie.mods[i].activado = nuevo
                         }
+                        notaMods = ModsYTrucosAplicados.sincronizarMods(
+                            tienda: tienda, juegoID: juegoID)
                     }))
             }
+            if let notaMods {
+                Text(notaMods)
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Text("El orden y los interruptores mandan desde el "
+                 + "próximo arranque (el overlay se lee al montar el "
+                 + "romfs); el juego en marcha no cambia. El código "
+                 + "exefs necesita construcción con mods.")
+                .font(.caption).foregroundStyle(.secondary)
         }
     }
 
@@ -1188,16 +1373,20 @@ struct MenuRapidoView: View {
                                 .foregroundStyle(.secondary)
                         } else if sala.rol == "host" {
                             Button("Expulsar", role: .destructive) {
-                                _ = LocalRed.expulsar(nodo: nodo.indice)
+                                expulsarJugador(nodo)
                             }
                             .font(.caption)
                         }
                     }
                 }
-                Text("Sala \(sala.fase == "open" ? "abierta" : sala.fase): "
+                Text("Sala \(sala.fase == "open" ? "abierta" : sala.fase == "closed" ? "cerrada" : "en curso"): "
                      + "\(sala.cuenta) de \(sala.maximo). Expulsar es del "
                      + "anfitrión, como el original.")
                     .font(.caption).foregroundStyle(.secondary)
+                if let notaJugadores {
+                    Text(notaJugadores)
+                        .font(.caption).foregroundStyle(.secondary)
+                }
             } else if tienda.superficie.local.salaPreparada {
                 Label("\(tienda.superficie.usuarioActivo(paraJuego: juegoID)?.nombre ?? "Jugador 1") (anfitrión)",
                       systemImage: "crown")
@@ -1214,6 +1403,23 @@ struct MenuRapidoView: View {
         }
     }
 
+    private func expulsarJugador(_ nodo: LocalRed.Nodo) {
+        let codigo = LocalRed.expulsar(nodo: nodo.indice)
+        let nombre = nodo.nombre.isEmpty
+            ? "Jugador \(nodo.indice)" : nodo.nombre
+        switch codigo {
+        case 0:
+            notaJugadores = "\(nombre) expulsado de la sala. Puede "
+                + "volver a unirse."
+        case -1:
+            notaJugadores = "No se pudo expulsar a \(nombre): el "
+                + "módulo local del motor no está en este arranque."
+        default:
+            notaJugadores = "No se pudo expulsar a \(nombre): el "
+                + "motor devolvió el error \(codigo)."
+        }
+    }
+
     @ViewBuilder private var controles: some View {
         Section("Controles") {
             if let ajustes = tienda.ajustesDeJuego(id: juegoID) {
@@ -1222,22 +1428,27 @@ struct MenuRapidoView: View {
                                    .usuarioActivo(paraJuego: juegoID)?.nombre
                                    ?? "Jugador 1")
                 Toggle("Vibración", isOn: ajustes.vibracion)
-                HStack {
-                    Text("Sensibilidad de movimiento")
-                    Slider(value: ajustes.sensibilidadMovimiento, in: 0.25...2.0)
+                Picker("Sensibilidad de movimiento",
+                       selection: ajustes.sensibilidadMovimiento) {
+                    ForEach(SensibilidadMovimiento.pasos, id: \.self) {
+                        Text(SensibilidadMovimiento.texto($0)).tag($0)
+                    }
                 }
                 Toggle("Mando en pantalla", isOn: ajustes.controlesTactiles)
                 if ajustes.wrappedValue.controlesTactiles {
                     HStack {
                         Text("Opacidad")
-                        Slider(value: ajustes.opacidadControles, in: 0.2...1.0)
+                        Slider(value: ajustes.opacidadControles,
+                               in: 0.1...1.0, step: 0.05)
+                        Text("\(Int((ajustes.wrappedValue.opacidadControles * 100).rounded())) %")
+                            .monospacedDigit()
                     }
                 }
             }
             NavigationLink("Editar disposición táctil") {
                 EditorTactilView(juegoID: juegoID)
             }
-            Text("Vibración y sensibilidad de movimiento aplican en vivo. El mando en pantalla de la ventana real lo manda el menú del front (engranaje), no este interruptor, que solo gobierna la vista previa. Asignación de botones del mando físico: con el mando conectado, botón a botón como el original.")
+            Text("Vibración y sensibilidad de movimiento aplican en vivo. El mando en pantalla es la disposición guardada del editor, aplicada sobre el juego real e inyectando en el motor; apagado, no se dibuja y todo toque va a la pantalla táctil del juego. La opacidad de aquí multiplica la de la disposición. Con un mando físico conectado el mando en pantalla se esconde y vuelve al desconectarlo. Asignación de botones del mando físico: con el mando conectado, botón a botón como el original.")
                 .font(.caption).foregroundStyle(.secondary)
         }
     }
@@ -1255,6 +1466,9 @@ struct MenuRapidoView: View {
             Text("Apagado también en Android: Nextendo cerró sus servidores.")
                 .font(.caption).foregroundStyle(.secondary)
         }
+    }
+
+    @ViewBuilder private var amiibo: some View {
         Section("amiibo") {
             if let ajustes = tienda.ajustesDeJuego(id: juegoID) {
                 Picker("amiibo en este juego",
@@ -1319,8 +1533,8 @@ struct MenuRapidoView: View {
             Toggle("Panel en el juego", isOn: $tienda.ajustes.panelEnJuego)
             Toggle("Pestaña de mods", isOn: $tienda.ajustes.pestanaMods)
             Picker("Botón de menú rápido", selection: $tienda.ajustes.botonMenuRapido) {
-                ForEach(["Deslizar desde el borde", "Botón flotante",
-                         "Home del mando", "− y + mantenidos"], id: \.self) {
+                ForEach(["Inicio del mando", "− y + mantenidos",
+                         "Ambos (como el original)"], id: \.self) {
                     Text($0).tag($0)
                 }
             }
@@ -1344,7 +1558,10 @@ struct MenuRapidoView: View {
             }
             Toggle("Empezar en pausa", isOn: $tienda.ajustes.empezarPausado)
             Text("Disposición: dos menús, sesión a la izquierda y rápido a la "
-                 + "derecha, en una sola pantalla.")
+                 + "derecha, en una sola pantalla. Sin efecto en iOS "
+                 + "todavía: botón de menú rápido, sonidos de menú, "
+                 + "tamaño y texto del menú y «Un menú a la derecha» se "
+                 + "guardan y nada los lee aún.")
                 .font(.caption).foregroundStyle(.secondary)
         }
     }
