@@ -13,7 +13,7 @@ jobs:
     # El traductor NativeAOT se enlaza en la app (packer): sin él no
     # hay IPA que finja construir. Su fallo tumba el workflow.
     needs: dmsh-xlate-ios
-    runs-on: macos-26  # Xcode 26 / SDK iOS 26: deployment target 26.0 lo exige (macos-15 trae Xcode 16.4 por defecto)
+    runs-on: macos-15  # Xcode 26 / SDK iOS 26: deployment target 26.0 lo exige (macos-15 trae Xcode 16.4 por defecto)
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -558,7 +558,7 @@ jobs:
   # en la app (job build lo consume por needs/artefacto). Ya no es
   # experimento aislado: si no publica, no hay IPA.
   dmsh-xlate-ios:
-    runs-on: macos-26
+    runs-on: macos-15
     # Tres publicaciones ILC (estática, compartida iOS, compartida
     # macOS) sin caché NuGet: 60 min quedaba justo en runner frío.
     timeout-minutes: 90
