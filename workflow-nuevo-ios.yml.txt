@@ -1,0 +1,826 @@
+name: Peanuts Native iOS
+on:
+  workflow_dispatch:
+  push:
+    paths: ["ios/**", "engine/**", "tools/**", ".github/workflows/ios.yml"]
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build:
+    # El traductor NativeAOT se enlaza en la app (packer): sin él no
+    # hay IPA que finja construir. Su fallo tumba el workflow.
+    needs: dmsh-xlate-ios
+    runs-on: macos-26  # Xcode 26 / SDK iOS 26: deployment target 26.0 lo exige (macos-15 trae Xcode 16.4 por defecto)
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          # El job ejecuta código upstream (scripts, cargo build
+          # scripts, brew): sin token en .git/config, como en
+          # dmsh-xlate-ios. Nunca empuja.
+          persist-credentials: false
+      - name: Herramientas y versiones (primero, fallo barato)
+        # Antes iba tras cargo+packer: un brew/xcodegen roto o un
+        # runner sin Xcode 26 se descubría tras decenas de minutos
+        # macOS. rustc/cargo del raíz no son los de kits (su
+        # rust-toolchain.toml fija 1.100.1): se registran dentro de
+        # engine/kits al compilar, no aquí.
+        timeout-minutes: 15
+        run: |
+          set -o pipefail
+          { xcodebuild -version; xcrun --sdk iphoneos --show-sdk-version; python3 --version; ls -d /Applications/Xcode*.app; } 2>&1 | tee -a build.log
+          xcodebuild -version | grep -q '^Xcode 26\.' \
+            || { echo "ERROR: el runner no trae Xcode 26 (deployment 26.0)" | tee -a build.log; exit 1; }
+          xcrun --sdk iphoneos --show-sdk-version | grep -q '^26\.' \
+            || { echo "ERROR: SDK iphoneos no es 26.x" | tee -a build.log; exit 1; }
+          brew install xcodegen
+          xcodegen --version 2>&1 | tee -a build.log
+      - name: Clonar upstream fijado (Peanuts v0.2.3-1 + nxnative)
+        # El repo lleva solo código nuestro; engine/ entero (66 MB) se
+        # reconstruye aquí desde los commits exactos de los que se copió
+        # (tools/motor-origenes.tsv). Sin juegos ni claves: solo fuentes
+        # públicas GPL-3.0-or-later (Peanuts) y MIT (nxnative).
+        run: |
+          set -o pipefail
+          {
+            mkdir -p upstream/peanuts-native upstream/nxnative
+            git -C upstream/peanuts-native init -q
+            git -C upstream/peanuts-native remote add origin https://github.com/igawa6/peanuts-native
+            git -C upstream/peanuts-native fetch -q --depth 1 origin 075173975b2d06fda1cf72c465c8d3d70d5a3538
+            git -C upstream/peanuts-native checkout -q FETCH_HEAD
+            git -C upstream/nxnative init -q
+            git -C upstream/nxnative remote add origin https://github.com/seedds/nxnative
+            git -C upstream/nxnative fetch -q --depth 1 origin 67b5e6d21c2100f9362bf4fde9692e05b6276059
+            git -C upstream/nxnative checkout -q FETCH_HEAD
+            echo "peanuts-native $(git -C upstream/peanuts-native rev-parse HEAD)"
+            echo "nxnative $(git -C upstream/nxnative rev-parse HEAD)"
+            test "$(git -C upstream/peanuts-native rev-parse HEAD)" = "075173975b2d06fda1cf72c465c8d3d70d5a3538"
+            test "$(git -C upstream/nxnative rev-parse HEAD)" = "67b5e6d21c2100f9362bf4fde9692e05b6276059"
+            # El mismo SHA vive en 3 sitios (aquí, cabecera del
+            # manifiesto y REPOS de ci_reunir_motor.py; el de
+            # peanuts además en el job dmsh): si uno deriva, caer
+            # aquí y no con un hash de archivo suelto más tarde.
+            for sha in 075173975b2d06fda1cf72c465c8d3d70d5a3538 67b5e6d21c2100f9362bf4fde9692e05b6276059; do
+              grep -q "$sha" tools/motor-origenes.tsv || { echo "ERROR: $sha no está en motor-origenes.tsv"; exit 1; }
+              grep -q "$sha" tools/ci_reunir_motor.py || { echo "ERROR: $sha no está en ci_reunir_motor.py"; exit 1; }
+            done
+          } 2>&1 | tee -a build.log
+      - name: Reunir motor según manifiesto (hashes exactos)
+        run: |
+          set -o pipefail
+          python3 tools/ci_reunir_motor.py --upstream-dir upstream 2>&1 | tee -a build.log
+          python3 tools/ci_reunir_motor.py --check --upstream-dir upstream 2>&1 | tee -a build.log
+      - name: Comprobar piezas del motor
+        # El motor se compila entero en la librería estática
+        # PeanutsMotor (núcleo Peanuts 0.2.3 + mitad Apple/Metal de
+        # nxnative + terceros, según el manifiesto de fuentes); al
+        # binario/IPA solo llega lo referenciado desde la app hasta
+        # cablear el arranque del host. Si falta una pieza, no
+        # compilar fingiendo que existe.
+        run: |
+          test -f engine/puente/PeanutsMotor.h
+          test -f engine/apple/plat/plat_apple.c
+          test -f engine/apple/gpb/gpb_metal_shim.c
+          test -f engine/apple/gfx/nvn/nvn_mtl.m
+          test -f engine/peanuts/LICENSE
+          test -f engine/apple/LICENSE
+          test -f engine/manifests/fuentes-motor.txt
+          while IFS= read -r f; do
+            case "$f" in ''|'#'*) continue;; esac
+            test -f "$f" || { echo "falta fuente del manifiesto: $f"; exit 1; }
+          done < engine/manifests/fuentes-motor.txt
+      - name: Comprobar schema_stamp.h
+        # El header va en el repo como propio (hash en el
+        # manifiesto): comprobar, no regenerar tapando una
+        # deriva entre la fuente y el header subido.
+        run: python3 tools/regenerar_schema_stamp.py --check
+      - name: Comprobar proyecto generado al día
+        # La versión se afirma aquí (barato) y no solo en el
+        # Info.plist construido: MARKETING_VERSION del generador
+        # debe ser el VERSION del upstream fijado.
+        run: |
+          set -o pipefail
+          python3 tools/generar_proyecto_motor.py --check 2>&1 | tee -a build.log
+          grep -q "MARKETING_VERSION: \"$(cat upstream/peanuts-native/VERSION)\"" ios/project.yml \
+            || { echo "ERROR: MARKETING_VERSION != VERSION upstream ($(cat upstream/peanuts-native/VERSION))" | tee -a build.log; exit 1; }
+          grep -q 'com.apple.developer.kernel.increased-memory-limit: true' ios/project.yml \
+            || { echo "ERROR: project.yml sin increased-memory-limit" | tee -a build.log; exit 1; }
+      - name: Generar host_msl_gen.h con Metal toolchain
+        # Shaders del host compilados a metallib. Sin «|| true»: si el
+        # script o un shader fallan, el CI debe caer aquí y no seguir
+        # con una cabecera vieja. Decisión: sin Metal toolchain el
+        # script degrada a propósito a solo-fuentes (el host compila
+        # en runtime y lo dice en [RED]), así que eso no es error;
+        # pero si el toolchain SÍ está presente, HOST_MSL_COMPILER no
+        # puede quedar en "none" (sería una degradación silenciosa).
+        run: |
+          set -o pipefail
+          python3 engine/apple/tools/host_msl.py --sdk iphoneos --min 26.0 \
+            engine/gen/host_msl_gen.h engine/apple/gfx/msl/*.metal \
+            2>&1 | tee -a build.log
+          test -f engine/gen/host_msl_gen.h
+          grep -E '^#define HOST_MSL_(SDK|COMPILER)' engine/gen/host_msl_gen.h | tee -a build.log
+          grep -q '^#define HOST_MSL_SDK "iphoneos"$' engine/gen/host_msl_gen.h \
+            || { echo "ERROR: HOST_MSL_SDK no es iphoneos" | tee -a build.log; exit 1; }
+          N_METAL=$(ls engine/apple/gfx/msl/*.metal | wc -l | tr -d ' ')
+          N_SRC=$(grep -c '^static const char k_host_msl_src_' engine/gen/host_msl_gen.h)
+          echo "host_msl: $N_SRC fuentes embebidas de $N_METAL .metal" | tee -a build.log
+          [ "$N_SRC" -eq "$N_METAL" ] \
+            || { echo "ERROR: host_msl_gen.h trae $N_SRC shaders de $N_METAL" | tee -a build.log; exit 1; }
+          if xcrun -sdk iphoneos metal --version >/dev/null 2>&1; then
+            if grep -q '^#define HOST_MSL_COMPILER "none"$' engine/gen/host_msl_gen.h; then
+              echo "ERROR: hay Metal toolchain pero HOST_MSL_COMPILER es none" | tee -a build.log
+              exit 1
+            fi
+          else
+            echo "AVISO: sin Metal toolchain; host_msl solo con fuentes (compilación en runtime)" | tee -a build.log
+          fi
+      - name: Comprobar kits .pnk
+        run: |
+          test -f engine/kits/Cargo.toml
+          test -f engine/kits/include/PeanutsKits.h
+          test -f engine/kits/ios-pack-ffi/src/ffi.rs
+          test -f engine/kits/trust/root_keys.toml
+          test -f ios/PeanutsIOS/KitsPnk.swift
+      - name: Caché de cargo y rustup (sin target/)
+        # Solo descargas verificadas por Cargo.lock (--locked) y el
+        # toolchain fijado en rust-toolchain.toml; target/ NO se
+        # cachea: un libpeanuts_kits.a restaurado podría pasar el
+        # assert de símbolos siendo de fuentes viejas.
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.rustup/toolchains
+          key: cargo-${{ runner.os }}-${{ hashFiles('engine/kits/Cargo.lock', 'engine/kits/rust-toolchain.toml') }}
+      - name: Tests Rust de kits (host)
+        working-directory: engine/kits
+        timeout-minutes: 30
+        run: |
+          set -o pipefail
+          { rustc --version; cargo --version; } 2>&1 | tee -a ../../build.log
+          cargo test --locked 2>&1 | tee -a ../../build.log
+      - name: Compilar libpeanuts_kits.a (iPhone)
+        working-directory: engine/kits
+        timeout-minutes: 30
+        env:
+          IPHONEOS_DEPLOYMENT_TARGET: "26.0"
+        run: |
+          set -o pipefail
+          rustup target add aarch64-apple-ios
+          cargo build --locked --release --target aarch64-apple-ios -p ios-pack-ffi
+          test -f target/aarch64-apple-ios/release/libpeanuts_kits.a
+          # nm de Xcode 16 no lee objetos de rustc 1.100 (LLVM 23): símbolos vía strings.
+          # Exactamente los 11 _pnk_* de la FFI (los mismos que fuerza
+          # OTHER_LDFLAGS con -Wl,-u en ios/project.yml): ni uno menos.
+          PNK='^_pnk_(version|caracteristicas|verificar|instalar|compilar_perfil|diferencia|desde_carpeta|fijar_confianza|verificar_feed|gpu_metal|liberar)$'
+          strings target/aarch64-apple-ios/release/libpeanuts_kits.a | grep -E "$PNK" | sort -u | tee -a ../../build.log
+          N=$(strings target/aarch64-apple-ios/release/libpeanuts_kits.a | grep -E "$PNK" | sort -u | wc -l | tr -d ' ')
+          echo "símbolos _pnk_* en libpeanuts_kits.a: $N (esperados 11)" | tee -a ../../build.log
+          test "$N" -eq 11
+          # Transitivas nativas de std Rust para este target, al log (tanda 13): si el enlace pide otra, se ve aquí
+          cargo rustc --locked --release --target aarch64-apple-ios -p ios-pack-ffi -- --print native-static-libs 2>&1 | tail -3 | tee -a ../../build.log
+      - name: Traductor NativeAOT (artefacto del job dmsh-xlate-ios)
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: dmsh-xlate-ios
+          path: engine/packer-stage/dmsh
+      - name: Preparar packer (CPython 3.14, capstone5, lz4, zbic, tools.zip)
+        timeout-minutes: 30
+        # Falla ruidosamente si una pieza no es arm64/iOS o no trae
+        # sus símbolos: sin packer no sale IPA (tools/preparar_packer_ios.sh).
+        run: |
+          set -o pipefail
+          # upload-artifact conserva la estructura bajo runner.temp:
+          # aplanar a dmsh/{dmsh_xlate.a,libdmsh_runtime_support.a,bootstrapper.o}
+          find engine/packer-stage/dmsh -type f | tee -a build.log
+          for f in dmsh_xlate.a libdmsh_runtime_support.a bootstrapper.o; do
+            N=$(find engine/packer-stage/dmsh -name "$f" | wc -l | tr -d ' ')
+            [ "$N" -eq 1 ] || { echo "ERROR: artefacto dmsh con $N copias de $f (esperada 1)"; exit 1; }
+            encontrado=$(find engine/packer-stage/dmsh -name "$f" | head -1)
+            [ "$encontrado" = "engine/packer-stage/dmsh/$f" ] || mv "$encontrado" "engine/packer-stage/dmsh/$f"
+          done
+          # El traductor debe venir del mismo árbol que el packer:
+          # tree.sha del artefacto contra el digest recalculado del
+          # clon completo de este job (antes se descargaba y nadie
+          # lo miraba; un dmsh de otro árbol pasaba en silencio).
+          TREE=$(find engine/packer-stage/dmsh -name tree.sha | head -1)
+          test -n "$TREE" || { echo "ERROR: artefacto dmsh sin tree.sha"; exit 1; }
+          grep -Eq '^[0-9a-f]{16}$' "$TREE" || { echo "ERROR: tree.sha malformado"; exit 1; }
+          ESPERADO=$(python3 upstream/peanuts-native/packer/xlate_tree.py)
+          echo "tree-sha dmsh: $(cat "$TREE") (esperado $ESPERADO)" | tee -a build.log
+          [ "$(cat "$TREE")" = "$ESPERADO" ] \
+            || { echo "ERROR: dmsh construido de otro árbol de fuentes" | tee -a build.log; exit 1; }
+          ls -la engine/packer-stage/dmsh
+          test -f engine/packer-stage/dmsh/dmsh_xlate.a
+          test -f engine/packer-stage/dmsh/libdmsh_runtime_support.a
+          test -f engine/packer-stage/dmsh/bootstrapper.o
+          nm -gU engine/packer-stage/dmsh/dmsh_xlate.a | grep -E ' _dmsh_xlate_main$'
+          sh tools/preparar_packer_ios.sh upstream/peanuts-native 2>&1 | tee -a build.log
+          test -f engine/packer-stage/Python.xcframework/ios-arm64/Python.framework/Headers/Python.h
+          test -f engine/packer-stage/libpn_helpers.a
+          test -f ios/PeanutsIOS/pack/tools.zip
+          test -f ios/PeanutsIOS/pack/version.txt
+      - name: Generar proyecto
+        working-directory: ios
+        run: xcodegen generate
+      - name: Compilar motor+app (sin firmar, para LiveContainer)
+        working-directory: ios
+        timeout-minutes: 60
+        run: |
+          set -o pipefail
+          xcodebuild -project PeanutsIOS.xcodeproj -scheme PeanutsIOS \
+            -configuration Release -sdk iphoneos \
+            -derivedDataPath build CODE_SIGNING_ALLOWED=NO \
+            CURRENT_PROJECT_VERSION=${{ github.run_number }}.${{ github.run_attempt }} build \
+            2>&1 | tee -a ../build.log
+      - name: Meter Python en el .app (stdlib + capstone/lz4)
+        # Forma oficial del XCFramework: install_python pone la
+        # stdlib en <app>/python y los módulos binarios como
+        # frameworks en Frameworks/; install_site_packages hace lo
+        # mismo con capstone/lz4 de app_packages. Sin esto el
+        # packer no arranca en el iPhone aunque enlace.
+        run: |
+          set -o pipefail
+          APP=ios/build/Build/Products/Release-iphoneos/PeanutsIOS.app
+          test -d "$APP"
+          source engine/packer-stage/Python.xcframework/build/utils.sh
+          install_python engine/packer-stage/Python.xcframework "$APP"
+          install_site_packages engine/packer-stage/Python.xcframework \
+            engine/packer-stage/app_packages "$APP" || \
+            install_site_packages engine/packer-stage/Python.xcframework \
+              engine/packer-stage/app_packages
+          cp engine/packer-stage/libcapstone.dylib "$APP/Frameworks/libcapstone.dylib"
+          test -f "$APP/python/lib/python3.14/os.py"
+          test -d "$APP/Frameworks/Python.framework"
+          test -f "$APP/pack/tools.zip"
+          test -f "$APP/pack/version.txt"
+          find "$APP" -iname '*capstone*' -o -iname '*lz4*' | head -20 | tee -a build.log
+          # Paquetes Python enteros, no solo la dylib suelta: sin
+          # capstone/__init__.py o sin los .so de lz4 el packer
+          # muere en el iPhone aunque el enlace fuera verde.
+          find "$APP" -path '*capstone/__init__.py' | grep -q . \
+            || { echo "ERROR: sin paquete capstone en el .app" | tee -a build.log; exit 1; }
+          for m in _version block/_block frame/_frame; do
+            find "$APP" -path "*lz4/$m.cpython-314-arm64-ios.so" | grep -q . \
+              || { echo "ERROR: sin lz4/$m en el .app" | tee -a build.log; exit 1; }
+          done
+          du -sh "$APP" | tee -a build.log
+      - name: Firmar ad-hoc el ejecutable con entitlements
+        # Como build_ipa.sh de nxnative: un build sin firmar no
+        # tiene firma de la que el instalador (LiveContainer/
+        # SideStore) lea la petición de Increased Memory Limit,
+        # y se perdería (jetsam bajo y alias corto). Solo el
+        # ejecutable, ad-hoc, con ese único entitlement; el
+        # instalador refirma y lo conserva. Extended Virtual
+        # Addressing no se pide: no es firmable con equipo
+        # gratuito y upstream tampoco lo pide por defecto.
+        run: |
+          set -o pipefail
+          APP=ios/build/Build/Products/Release-iphoneos/PeanutsIOS.app
+          # Fuente única: el .entitlements que xcodegen genera de
+          # ios/project.yml. Antes este paso fabricaba su propio
+          # plist con un solo entitlement: si project.yml ganaba
+          # otro, la firma no lo llevaba y nadie lo veía.
+          ENT=ios/PeanutsIOS/PeanutsIOS.entitlements
+          test -f "$ENT" || { echo "ERROR: xcodegen no generó $ENT" | tee -a build.log; exit 1; }
+          cat "$ENT" | tee -a build.log
+          [ "$(/usr/libexec/PlistBuddy -c 'Print :com.apple.developer.kernel.increased-memory-limit' "$ENT")" = "true" ] \
+            || { echo "ERROR: $ENT sin increased-memory-limit=true" | tee -a build.log; exit 1; }
+          xattr -cr "$APP" 2>/dev/null || true
+          codesign --force --sign - --entitlements "$ENT" "$APP/PeanutsIOS" 2>&1 | tee -a build.log
+          codesign -d --entitlements - --xml "$APP/PeanutsIOS" > "$RUNNER_TEMP/ent-firmados.plist" 2>/dev/null
+          cat "$RUNNER_TEMP/ent-firmados.plist" | tee -a build.log
+          # Valor, no solo presencia de la clave: un <false/> pasaba
+          # el grep anterior y jetsam quedaba bajo igual.
+          [ "$(/usr/libexec/PlistBuddy -c 'Print :com.apple.developer.kernel.increased-memory-limit' "$RUNNER_TEMP/ent-firmados.plist")" = "true" ] \
+            || { echo "ERROR: la firma ad-hoc no lleva increased-memory-limit=true" | tee -a build.log; exit 1; }
+          echo "entitlements en la firma ad-hoc: increased-memory-limit OK" | tee -a build.log
+      - name: Verificar Mach-O (plataforma, arquitectura, dependencias)
+        # Asserts duros: si el binario no es arm64 / minos 26.0 / sin
+        # firmar / con los 11 _pnk_*, el CI cae y no se empaqueta IPA.
+        if: always()
+        run: |
+          set -o pipefail
+          BIN=ios/build/Build/Products/Release-iphoneos/PeanutsIOS.app/PeanutsIOS
+          find ios/build -name '*LinkMap*' -exec cp {} linkmap.txt \; -quit || true
+          if [ ! -f "$BIN" ]; then
+            echo "ERROR: sin binario que verificar ($BIN)" | tee -a build.log
+            exit 1
+          fi
+          { file "$BIN"; xcrun vtool -show-build "$BIN"; otool -L "$BIN"; otool -l "$BIN" | grep -A2 LC_RPATH || true; } 2>&1 | tee -a build.log
+          fallo() { echo "ERROR Mach-O: $1" | tee -a build.log; exit 1; }
+          ARQS=$(lipo -archs "$BIN")
+          echo "arquitecturas: $ARQS (esperado: arm64)" | tee -a build.log
+          [ "$ARQS" = "arm64" ] || fallo "arquitecturas '$ARQS' != arm64"
+          MINOS=$(xcrun vtool -show-build "$BIN" | awk '$1 == "minos" {print $2}')
+          echo "minos: $MINOS (esperado: 26.0)" | tee -a build.log
+          [ "$MINOS" = "26.0" ] || fallo "minos '$MINOS' != 26.0"
+          # Token completo + coincidencia exacta: _pnk_verificar no debe
+          # contar dentro de _pnk_verificar_feed ni de un símbolo mayor.
+          PNK='^_pnk_(version|caracteristicas|verificar|instalar|compilar_perfil|diferencia|desde_carpeta|fijar_confianza|verificar_feed|gpu_metal|liberar)$'
+          # Solo símbolos DEFINIDOS de nm: strings también saca la
+          # strtab, donde un débil sin definir (-U) aparece igual
+          # que uno enlazado; el assert anterior no distinguía.
+          # El binario va sin strip a propósito: nm debe leerlo.
+          nm "$BIN" > "$RUNNER_TEMP/nm.txt" || fallo "nm no lee el binario final"
+          DEFINIDOS=$(awk 'NF == 3 && $2 ~ /^[TtDdBbSsCc]$/ {print $3}' "$RUNNER_TEMP/nm.txt" | sort -u)
+          echo "$DEFINIDOS" | grep -E "$PNK" | tee -a build.log || true
+          N=$(echo "$DEFINIDOS" | grep -cE "$PNK" || true)
+          echo "símbolos _pnk_* en el binario final: $N (esperados 11)" | tee -a build.log
+          [ "$N" -eq 11 ] || fallo "$N símbolos _pnk_* != 11"
+          # La sonda JIT/memoria y el constructor deben sobrevivir al
+          # dead-strip: sin ellos Sebastián no puede dar el veredicto JIT.
+          for S in _pn_motor_sonda _pn_constructor_encolar _pn_constructor_estado_json; do
+            echo "$DEFINIDOS" | grep -qx "$S" \
+              || fallo "símbolo $S ausente en el binario final (dead-strip)"
+            echo "símbolo $S presente" | tee -a build.log
+          done
+          # Packer enlazado de verdad: traductor, Python y helpers
+          # presentes; capacidades dejan de decir «ausente».
+          for S in _dmsh_xlate_main _Py_InitializeFromConfig _zbic_decompress _cra_unscramble _rws_source _pn_packer_registrar; do
+            echo "$DEFINIDOS" | grep -qx "$S" \
+              || fallo "símbolo del packer $S ausente en el binario final"
+            echo "símbolo del packer $S presente" | tee -a build.log
+          done
+          APP=ios/build/Build/Products/Release-iphoneos/PeanutsIOS.app
+          for F in pack/tools.zip pack/version.txt python/lib/python3.14/os.py Frameworks/Python.framework/Python Frameworks/libcapstone.dylib; do
+            test -f "$APP/$F" || fallo "falta $F en el .app (packer incompleto)"
+          done
+          otool -L "$BIN" | grep -q 'Python.framework/Python' || fallo "el binario no enlaza Python.framework/Python"
+          if otool -L "$BIN" | grep -Eq '/Users/runner|/opt/homebrew|/usr/local/'; then
+            otool -L "$BIN" | tee -a build.log
+            fallo "dependencia con ruta del runner/homebrew (dyld no la tendrá en el iPhone)"
+          fi
+          # Todo Mach-O embebido (Python, capstone, .so de lz4 y
+          # frameworks de módulos) debe ser arm64: existir no basta.
+          find "$APP/Frameworks" -type f -print0 | while IFS= read -r -d '' F; do
+            if file "$F" | grep -q 'Mach-O'; then
+              A=$(lipo -archs "$F" 2>/dev/null || echo "?")
+              echo "embebido $F: $A" | tee -a build.log
+              [ "$A" = "arm64" ] || { echo "ERROR Mach-O: $F es $A != arm64" | tee -a build.log; exit 1; }
+            fi
+          done
+          # Symlinks del .app: ninguno absoluto ni saliendo del bundle
+          # (zip los desreferencia al empaquetar; un destino externo
+          # metería un archivo del runner en la IPA).
+          find "$APP" -type l -print0 | while IFS= read -r -d '' L; do
+            D=$(readlink "$L")
+            echo "symlink $L -> $D" | tee -a build.log
+            case "$D" in /*|*../*) echo "ERROR Mach-O: symlink sospechoso $L -> $D" | tee -a build.log; exit 1;; esac
+          done
+          # Imagen Mach-O completa: rpath a Frameworks (Python/
+          # capstone), símbolos exportados que Python busca por
+          # ctypes y secciones de registro del host (swhle/
+          # swforce/swnvn: las ~1.584 entradas HLE/NVN; si el
+          # dead-strip se las come, el juego arranca sin servicios
+          # aunque el enlace sea verde).
+          otool -l "$BIN" | grep -A2 LC_RPATH | tee -a build.log
+          # La ruta dentro del LC_RPATH, no cualquier mención en la
+          # salida de otool (una dependencia @rpath también casa).
+          otool -l "$BIN" | awk '/cmd LC_RPATH/{r=1} r && /path /{print $2; r=0}' \
+            | grep -qx '@executable_path/Frameworks' \
+            || fallo "sin LC_RPATH @executable_path/Frameworks"
+          for S in _dmsh_xlate_main _zbic_decompress _cra_unscramble _rws_source; do
+            nm -gU "$BIN" 2>/dev/null | grep -q " $S\$" \
+              || fallo "símbolo $S no exportado (ctypes no lo verá)"
+          done
+          # Las 5 secciones, en __DATA (es donde plat_table/
+          # getsectiondata busca; el mismo nombre en otro segmento
+          # pasaba el grep y en LiveContainer no se encontraba) y
+          # con suelo de entradas: existir con 1 entrada también
+          # pasaba. Suelos bajo el conteo de macros en las fuentes
+          # compiladas (swhle ~521 GL/VK/EGL, swforce ~1080
+          # HLE_FORCE(+BIG), swnvn ~496 NVN, pnamiibo 32,
+          # pnforce ~176) para cazar un dead-strip parcial sin
+          # fijar el número exacto. Entrada: 16 B (hle_ent/
+          # nvn_impl) o 24 B (hle_force_ent).
+          otool -l "$BIN" | awk '
+            /sectname /{sec=$2} /segname /{seg=$2}
+            /size 0x/{if (sec ~ /^(swhle|swforce|swnvn|pnamiibo|pnforce)$/) print sec, seg, $2; sec=""}' \
+            > "$RUNNER_TEMP/secciones.txt"
+          cat "$RUNNER_TEMP/secciones.txt" | tee -a build.log
+          for PAR in "swhle 16 400" "swforce 24 900" "swnvn 16 400" "pnamiibo 24 20" "pnforce 24 80"; do
+            set -- $PAR; SEC=$1; ENT=$2; MIN=$3
+            LINEA=$(awk -v s="$SEC" '$1 == s {print $2, $3}' "$RUNNER_TEMP/secciones.txt")
+            [ -n "$LINEA" ] || fallo "sin sección de registro $SEC en el Mach-O"
+            SEG=$(echo "$LINEA" | awk '{print $1}')
+            TAM=$(( $(echo "$LINEA" | awk '{print $2}') ))
+            [ "$SEG" = "__DATA" ] || fallo "sección $SEC en $SEG != __DATA (plat_table no la verá)"
+            [ $((TAM % 8)) -eq 0 ] || fallo "sección $SEC con tamaño $TAM no múltiplo de 8"
+            NENT=$((TAM / ENT))
+            echo "sección $SEC: $TAM B, ~$NENT entradas (suelo $MIN)" | tee -a build.log
+            [ "$NENT" -ge "$MIN" ] || fallo "sección $SEC con ~$NENT entradas < suelo $MIN (dead-strip parcial)"
+          done
+          # Débiles -U: al log si quedaron sin definir (esperado en
+          # nxhost_fps/overlay/pso_watch sin backend Vulkan) o si
+          # una definición los resolvió.
+          for S in _nxhost_fps _nxhost_overlay_set _nxhost_overlay_state _vka_pso_watch _vka_pso_watch_learn _vka_rb_available _vka_rb_submit; do
+            if nm -gU "$BIN" 2>/dev/null | grep -q " $S\$"; then echo "débil $S: definido" | tee -a build.log;
+            else echo "débil $S: sin definir (bind débil a NULL)" | tee -a build.log; fi
+          done
+          FIRMAS=$(otool -l "$BIN" | grep -c 'LC_CODE_SIGNATURE' || true)
+          echo "LC_CODE_SIGNATURE: $FIRMAS (esperado: 1, firma ad-hoc con entitlements)" | tee -a build.log
+          [ "$FIRMAS" -eq 1 ] || fallo "$FIRMAS LC_CODE_SIGNATURE != 1"
+          codesign -d --entitlements - --xml "$BIN" > "$RUNNER_TEMP/ent-verificar.plist" 2>/dev/null
+          [ "$(/usr/libexec/PlistBuddy -c 'Print :com.apple.developer.kernel.increased-memory-limit' "$RUNNER_TEMP/ent-verificar.plist" 2>/dev/null)" = "true" ] \
+            || fallo "sin increased-memory-limit=true en la firma del ejecutable"
+      - name: Verificar Info.plist (BGTask del feed + Archivos)
+        # Solo BGTask/Info.plist: el identificador del feed de kits
+        # debe ir declarado (si no, BGTaskScheduler no lo registra)
+        # y Documents debe ser visible en Archivos (packs/saves).
+        if: always()
+        run: |
+          set -o pipefail
+          PLIST=ios/build/Build/Products/Release-iphoneos/PeanutsIOS.app/Info.plist
+          if [ ! -f "$PLIST" ]; then
+            echo "ERROR: sin Info.plist que verificar ($PLIST)" | tee -a build.log
+            exit 1
+          fi
+          /usr/libexec/PlistBuddy -c 'Print :BGTaskSchedulerPermittedIdentifiers' "$PLIST" 2>&1 | tee -a build.log
+          /usr/libexec/PlistBuddy -c 'Print :BGTaskSchedulerPermittedIdentifiers' "$PLIST" | grep -qx '    dev.peanuts.ios.kits-feed' \
+            || { echo "ERROR Info.plist: falta dev.peanuts.ios.kits-feed en BGTaskSchedulerPermittedIdentifiers" | tee -a build.log; exit 1; }
+          /usr/libexec/PlistBuddy -c 'Print :UIBackgroundModes' "$PLIST" | grep -qx '    fetch' \
+            || { echo "ERROR Info.plist: falta fetch en UIBackgroundModes" | tee -a build.log; exit 1; }
+          [ "$(/usr/libexec/PlistBuddy -c 'Print :UIFileSharingEnabled' "$PLIST")" = "true" ] \
+            || { echo "ERROR Info.plist: UIFileSharingEnabled no es true (packs/saves invisibles en Archivos)" | tee -a build.log; exit 1; }
+          [ "$(/usr/libexec/PlistBuddy -c 'Print :LSSupportsOpeningDocumentsInPlace' "$PLIST")" = "true" ] \
+            || { echo "ERROR Info.plist: LSSupportsOpeningDocumentsInPlace no es true" | tee -a build.log; exit 1; }
+          VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$PLIST")
+          BUILD=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$PLIST")
+          echo "Info.plist: versión $VERSION build $BUILD" | tee -a build.log
+          [ "$VERSION" = "$(cat upstream/peanuts-native/VERSION)" ] \
+            || { echo "ERROR Info.plist: versión $VERSION != VERSION upstream" | tee -a build.log; exit 1; }
+          [ "$BUILD" = "${{ github.run_number }}.${{ github.run_attempt }}" ] \
+            || { echo "ERROR Info.plist: build $BUILD != run_number.run_attempt" | tee -a build.log; exit 1; }
+          # Identidad del bundle construido (claves que inyecta
+          # Xcode/actool y que LiveContainer lee al importar): un
+          # bundle id o ejecutable distinto pasaba en silencio.
+          for PAR in "CFBundleIdentifier dev.peanuts.ios" "CFBundleExecutable PeanutsIOS" "CFBundlePackageType APPL" "MinimumOSVersion 26.0" "CFBundleIconName AppIcon"; do
+            set -- $PAR
+            V=$(/usr/libexec/PlistBuddy -c "Print :$1" "$PLIST" 2>/dev/null || echo "")
+            [ "$V" = "$2" ] || { echo "ERROR Info.plist: $1=$V != $2" | tee -a build.log; exit 1; }
+          done
+          /usr/libexec/PlistBuddy -c 'Print :UIDeviceFamily' "$PLIST" | grep -qx '    1' \
+            || { echo "ERROR Info.plist: UIDeviceFamily sin 1 (iPhone)" | tee -a build.log; exit 1; }
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleSupportedPlatforms' "$PLIST" | grep -qx '    iPhoneOS' \
+            || { echo "ERROR Info.plist: CFBundleSupportedPlatforms sin iPhoneOS" | tee -a build.log; exit 1; }
+          echo "Info.plist: BGTask dev.peanuts.ios.kits-feed + fetch + FileSharing + identidad OK" | tee -a build.log
+      - name: Empaquetar IPA
+        working-directory: ios
+        run: |
+          set -o pipefail
+          rm -rf Payload
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/PeanutsIOS.app Payload/
+          zip -qry PeanutsNative-iOS.ipa Payload
+          # Contenido entero, no 4 rutas: recursos que la app busca
+          # en el bundle, sin duplicados/rutas que escapen, sin
+          # claves/juegos/.git dentro y ejecutable con permiso x.
+          python3 - <<'EOF' 2>&1 | tee -a ../build.log
+          import plistlib, sys, zipfile
+          z = zipfile.ZipFile("PeanutsNative-iOS.ipa")
+          nombres = z.namelist()
+          errores = []
+          if len(nombres) != len(set(nombres)):
+              errores.append("entradas duplicadas en la IPA")
+          for n in nombres:
+              if n.startswith("/") or ".." in n.split("/"):
+                  errores.append(f"ruta que escapa: {n}")
+              if not n.startswith("Payload/PeanutsIOS.app/"):
+                  errores.append(f"fuera del .app: {n}")
+              bajo = n.lower()
+              if bajo.endswith((".keys", ".p12", ".mobileprovision", ".nsp", ".xci", ".ipa")) or "/.git/" in n or n.endswith(".DS_Store"):
+                  errores.append(f"prohibido en la IPA: {n}")
+          base = "Payload/PeanutsIOS.app/"
+          for f in ("PeanutsIOS", "Info.plist", "Assets.car", "catalogo.json",
+                    "interruptores.json", "amiibo_db.tsv", "root_keys.toml",
+                    "standard.ttf", "OFL.txt", "LICENSE", "NOTICE",
+                    "LICENSE-MIT-nxnative", "pack/tools.zip", "pack/version.txt",
+                    "python/lib/python3.14/os.py",
+                    "Frameworks/Python.framework/Python",
+                    "Frameworks/libcapstone.dylib"):
+              if base + f not in nombres:
+                  errores.append(f"falta {f} en la IPA")
+          if not any(n.endswith("capstone/__init__.py") for n in nombres):
+              errores.append("falta paquete capstone en la IPA")
+          if sum(1 for n in nombres if "/lz4/" in n and n.endswith(".so")) < 3:
+              errores.append("faltan .so de lz4 en la IPA")
+          info = z.getinfo(base + "PeanutsIOS")
+          if not (info.external_attr >> 16) & 0o111:
+              errores.append("ejecutable sin permiso de ejecución en la IPA")
+          plist = plistlib.loads(z.read(base + "Info.plist"))
+          if plist.get("CFBundleIdentifier") != "dev.peanuts.ios":
+              errores.append(f"bundle id en IPA: {plist.get('CFBundleIdentifier')}")
+          print(f"IPA: {len(nombres)} entradas, versión {plist.get('CFBundleShortVersionString')} build {plist.get('CFBundleVersion')}")
+          for e in errores:
+              print("ERROR IPA:", e)
+          sys.exit(1 if errores else 0)
+          EOF
+          shasum -a 256 PeanutsNative-iOS.ipa | tee PeanutsNative-iOS.ipa.sha256 | tee -a ../build.log
+          ls -lh PeanutsNative-iOS.ipa | tee -a ../build.log
+      - name: Subir IPA (siempre que exista)
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: PeanutsNative-iOS
+          path: |
+            ios/PeanutsNative-iOS.ipa
+            ios/PeanutsNative-iOS.ipa.sha256
+          if-no-files-found: ignore
+          retention-days: 30
+          overwrite: true
+          compression-level: 0
+      - name: Subir mapa de enlace (siempre que exista)
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: linkmap
+          path: linkmap.txt
+          if-no-files-found: ignore
+          retention-days: 30
+          overwrite: true
+      - name: Subir build.log (siempre)
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: build-log
+          path: build.log
+          if-no-files-found: warn
+          retention-days: 30
+          overwrite: true
+
+  # Traductor de shaders C# NativeAOT ios-arm64: se enlaza estático
+  # en la app (job build lo consume por needs/artefacto). Ya no es
+  # experimento aislado: si no publica, no hay IPA.
+  dmsh-xlate-ios:
+    runs-on: macos-26
+    # Tres publicaciones ILC (estática, compartida iOS, compartida
+    # macOS) sin caché NuGet: 60 min quedaba justo en runner frío.
+    timeout-minutes: 90
+    env:
+      # SHA fijado del original auditado (upstream/peanuts-native).
+      PEANUTS_SHA: 075173975b2d06fda1cf72c465c8d3d70d5a3538
+      # OJO: esta variable NO fija el minos del NativeAOT (eso lo hace
+      # AppleMinOSVersion en dmsh_xlate_ios.csproj); queda para la
+      # sonda clang y como declaración de la plataforma destino.
+      IPHONEOS_DEPLOYMENT_TARGET: "26.0"
+    steps:
+      - name: Checkout del port
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          # El job nunca empuja: no dejar el token en .git/config
+          # mientras MSBuild ejecuta targets del upstream.
+          persist-credentials: false
+
+      - name: Checkout fijado del original (solo fuentes del traductor)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: igawa6/peanuts-native
+          ref: ${{ env.PEANUTS_SHA }}
+          path: upstream/peanuts-native
+          persist-credentials: false
+          # Cone mode (defecto): patrones = directorios; los archivos
+          # directamente en packer/ (xlate_tree.py) entran por el
+          # patrón padre. dmsh_xlate_android es OBLIGATORIO aunque no
+          # se compile: xlate_tree.py lo incluye en el digest del
+          # árbol y sin él el tree-sha saldría distinto en silencio
+          # (os.walk de un directorio ausente no falla).
+          sparse-checkout: |
+            packer/dmsh_xlate
+            packer/dmsh_xlate_android
+            third_party/ryujinx
+
+      - name: Comprobar rutas que el csproj y el digest asumen
+        run: |
+          test -f upstream/peanuts-native/packer/dmsh_xlate/Program.cs
+          test -f upstream/peanuts-native/packer/dmsh_xlate/dmsh_xlate.csproj
+          test -f upstream/peanuts-native/packer/dmsh_xlate_android/Entry.cs
+          test -f upstream/peanuts-native/packer/xlate_tree.py
+          test -f upstream/peanuts-native/third_party/ryujinx/src/Ryujinx.Graphics.Shader/Ryujinx.Graphics.Shader.csproj
+          test -f upstream/peanuts-native/third_party/ryujinx/src/Ryujinx.Common/Ryujinx.Common.csproj
+          test -f upstream/peanuts-native/third_party/ryujinx/src/Spv.Generator/Spv.Generator.csproj
+          test -f upstream/peanuts-native/third_party/ryujinx/Directory.Packages.props
+          test -f engine/traductor/dmsh_xlate_ios.csproj
+          test -f engine/traductor/EntradaIos.cs
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: .NET 10 SDK
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
+        with:
+          dotnet-version: "10.0.405"  # SDK exacto (10.0.16, 2026-12-08); 10.0.x flotaba
+
+      - name: Versión de .NET (queda en el log)
+        run: dotnet --list-sdks
+
+      - name: Workload NativeAOT (mobile-librarybuilder)
+        # CI #104/#106: NETSDK1147 mobile-librarybuilder-net10.
+        # Causa raíz #106: las propiedades de publish pasadas por
+        # línea de comandos son GLOBALES en MSBuild y se propagan a
+        # los proyectos Ryujinx referenciados, que entonces exigen
+        # el workload aunque el restore de este csproj pasara. La
+        # forma ahora va por DMSH_NATIVE_LIB (solo la lee nuestro
+        # csproj). Y además, cinturón y tirantes: install explícito
+        # del workload exacto que nombra el error (documentación
+        # NETSDK1147: dotnet workload install <workload ID>), no
+        # solo restore, que no cubrió los referenciados.
+        working-directory: engine/traductor
+        run: |
+          dotnet workload install mobile-librarybuilder-net10
+          dotnet workload restore dmsh_xlate_ios.csproj
+          dotnet workload list
+
+      - name: Digest del árbol de fuentes (--tree-sha)
+        # Sin fallback: si el digest no sale, el job debe caer aquí
+        # (continue-on-error lo aísla de la IPA). Antes el fallback
+        # escribía una frase en tree.sha y --tree-sha la imprimía
+        # con código 0 en vez de decir none.
+        working-directory: engine/traductor
+        run: |
+          mkdir -p obj
+          python3 ../../upstream/peanuts-native/packer/xlate_tree.py > obj/tree.sha
+          grep -Eq '^[0-9a-f]{16}$' obj/tree.sha
+          cat obj/tree.sha
+          cp obj/tree.sha "$RUNNER_TEMP/tree.sha"
+
+      - name: Publicar NativeAOT ios-arm64 estático (forma de la app)
+        working-directory: engine/traductor
+        timeout-minutes: 40
+        run: |
+          # Las dos formas comparten obj/: limpiar el intermedio
+          # native para enlazar cada una de cero (mismo gesto que
+          # packer/dmsh_xlate_android/build.sh del original).
+          rm -rf obj/Release/net10.0/ios-arm64/native
+          DMSH_NATIVE_LIB=Static dotnet publish dmsh_xlate_ios.csproj -c Release -r ios-arm64 \
+            -o "$RUNNER_TEMP/dmsh-static" -v minimal
+          ls -la "$RUNNER_TEMP/dmsh-static"
+          test -f "$RUNNER_TEMP/dmsh-static/dmsh_xlate.a"
+
+      - name: Publicar NativeAOT ios-arm64 compartido (prueba y plan B1)
+        working-directory: engine/traductor
+        timeout-minutes: 40
+        run: |
+          rm -rf obj/Release/net10.0/ios-arm64/native
+          DMSH_NATIVE_LIB=Shared dotnet publish dmsh_xlate_ios.csproj -c Release -r ios-arm64 \
+            -o "$RUNNER_TEMP/dmsh-shared" -v minimal
+          ls -la "$RUNNER_TEMP/dmsh-shared"
+          test -f "$RUNNER_TEMP/dmsh-shared/dmsh_xlate.dylib"
+
+      - name: Comprobar export y Mach-O (arm64, iOS 26.0, sin JIT)
+        run: |
+          set -o pipefail
+          nm -gU "$RUNNER_TEMP/dmsh-static/dmsh_xlate.a" | grep -E ' _dmsh_xlate_main$'
+          nm -gU "$RUNNER_TEMP/dmsh-shared/dmsh_xlate.dylib" | grep -E ' _dmsh_xlate_main$'
+          file "$RUNNER_TEMP/dmsh-shared/dmsh_xlate.dylib"
+          otool -L "$RUNNER_TEMP/dmsh-shared/dmsh_xlate.dylib"
+          xcrun vtool -show-build "$RUNNER_TEMP/dmsh-shared/dmsh_xlate.dylib"
+          [ "$(lipo -archs "$RUNNER_TEMP/dmsh-shared/dmsh_xlate.dylib")" = "arm64" ]
+          PLATAFORMA=$(xcrun vtool -show-build "$RUNNER_TEMP/dmsh-shared/dmsh_xlate.dylib" | awk '$1 == "platform" {print $2}')
+          MINOS=$(xcrun vtool -show-build "$RUNNER_TEMP/dmsh-shared/dmsh_xlate.dylib" | awk '$1 == "minos" {print $2}')
+          echo "plataforma: $PLATAFORMA, minos: $MINOS (esperado: IOS, 26.0)"
+          [ "$PLATAFORMA" = "IOS" ] && [ "$MINOS" = "26.0" ]
+          du -h "$RUNNER_TEMP/dmsh-static/dmsh_xlate.a" "$RUNNER_TEMP/dmsh-shared/dmsh_xlate.dylib"
+
+      - name: Soporte del runtime + bootstrapper + sonda de enlace
+        # La receta NativeLib=Static que la app enlaza de verdad:
+        # bootstrapper.o suelto + libdmsh_runtime_support.a fusionado
+        # van al artefacto que build consume. Si la sonda de enlace
+        # cae, el job cae: no se publica un traductor sin enlazar.
+        run: |
+          set -x
+          set -o pipefail
+          GLOBAL_PACKAGES=$(dotnet nuget locals global-packages --list | sed 's/^global-packages: //')
+          PACK=$(ls -d "$GLOBAL_PACKAGES"/microsoft.netcore.app.runtime.nativeaot.ios-arm64/*/runtimes/ios-arm64/native | sort -V | tail -1)
+          test -n "$PACK" && test -d "$PACK" || { echo "ERROR: sin runtime pack NativeAOT ios-arm64"; exit 1; }
+          echo "runtime pack: $PACK"; ls "$PACK"
+          # CI #108: el pack ios-arm64 10.0.16 no trae
+          # bootstrapperdll.o con ese nombre y el test -f duro
+          # abortaba la sonda antes de escribir el resumen. Se
+          # descubre lo que traiga el pack: .o suelto si existe
+          # (dll preferido), si no el archivo bootstrapper con
+          # -force_load (su constructor inicializa el runtime y en
+          # un archivo on-demand nunca se cargaría). Sin ninguno,
+          # resumen FALLO y salida limpia: la sonda informa, no
+          # aborta a mitad.
+          BOOT=()
+          if [ -f "$PACK/bootstrapperdll.o" ]; then BOOT=("$PACK/bootstrapperdll.o")
+          elif [ -f "$PACK/bootstrapper.o" ]; then BOOT=("$PACK/bootstrapper.o")
+          elif [ -f "$PACK/libbootstrapperdll.a" ]; then BOOT=(-force_load "$PACK/libbootstrapperdll.a")
+          elif [ -f "$PACK/libbootstrapper.a" ]; then BOOT=(-force_load "$PACK/libbootstrapper.a")
+          else
+            echo "ERROR: sin bootstrapper en $PACK (ver ls del log)"
+            exit 1
+          fi
+          echo "bootstrapper de la sonda: ${BOOT[*]}"
+          # Soporte = native/*.a MENOS las variantes excluyentes que
+          # ILC no enlaza en esta configuración (GC servidor,
+          # eventpipe/standalone-GC activados, VxSort activado) y
+          # menos los bootstrapper en forma de archivo (van arriba,
+          # directos o con -force_load). Fusionado en un solo
+          # archivo para que ld resuelva entre ellos.
+          SOPORTE=()
+          for a in "$PACK"/*.a; do
+            case "$(basename "$a")" in
+              libRuntime.ServerGC.a|libeventpipe-enabled.a|libstandalonegc-enabled.a|libRuntime.VxsortEnabled.a|libbootstrapper.a|libbootstrapperdll.a) echo "fuera de la sonda: $a";;
+              *) SOPORTE+=("$a");;
+            esac
+          done
+          xcrun libtool -static -o "$RUNNER_TEMP/libdmsh_runtime_support.a" "${SOPORTE[@]}"
+          # bootstrapper.o como objeto suelto para el enlace de la app
+          # (OTHER_LDFLAGS lo nombra): directo si el pack lo trae, o
+          # fusionado desde su archivo con ld -r.
+          if [ -f "$PACK/bootstrapperdll.o" ]; then cp "$PACK/bootstrapperdll.o" "$RUNNER_TEMP/bootstrapper.o"
+          elif [ -f "$PACK/bootstrapper.o" ]; then cp "$PACK/bootstrapper.o" "$RUNNER_TEMP/bootstrapper.o"
+          else
+            BOOT_A="$PACK/libbootstrapperdll.a"; [ -f "$BOOT_A" ] || BOOT_A="$PACK/libbootstrapper.a"
+            mkdir -p "$RUNNER_TEMP/boot-obj"; cd "$RUNNER_TEMP/boot-obj"
+            ar x "$BOOT_A"
+            xcrun --sdk iphoneos ld -r -arch arm64 -o "$RUNNER_TEMP/bootstrapper.o" *.o
+            cd -
+          fi
+          test -f "$RUNNER_TEMP/bootstrapper.o"
+          file "$RUNNER_TEMP/bootstrapper.o"
+          cat > "$RUNNER_TEMP/sonda.c" <<'EOF'
+          #include <stdio.h>
+          extern int dmsh_xlate_main(int, char **, const char *);
+          int main(void) { printf("%p\n", (void *)dmsh_xlate_main); return 0; }
+          EOF
+          xcrun --sdk iphoneos clang -target arm64-apple-ios26.0 \
+            "$RUNNER_TEMP/sonda.c" \
+            "${BOOT[@]}" \
+            -force_load "$RUNNER_TEMP/dmsh-static/dmsh_xlate.a" \
+            "$RUNNER_TEMP/libdmsh_runtime_support.a" \
+            -framework Foundation -framework CoreFoundation \
+            -framework Security -framework SystemConfiguration \
+            -liconv -lz -lc++ -licucore -lobjc \
+            -o "$RUNNER_TEMP/sonda" \
+          && { file "$RUNNER_TEMP/sonda"; echo "SONDA ENLACE ESTATICO: OK" >> "$GITHUB_STEP_SUMMARY"; }
+
+      - name: Humo AOT en macOS del mismo código (ejecuta, no es iOS)
+        # Publica osx-arm64 y EJECUTA dmsh_xlate_main vía ctypes:
+        # --tree-sha contra el digest calculado y --source-sha contra
+        # sha256(Program.cs + dmsh_xlate.csproj)[:16]. Prueba que
+        # EntradaIos, la reflexión a SwshXlate.Main y los recursos
+        # incrustados sobreviven al trim/AOT; no prueba el iPhone.
+        working-directory: engine/traductor
+        timeout-minutes: 40
+        run: |
+          rm -rf obj/Release/net10.0/osx-arm64/native
+          DMSH_NATIVE_LIB=Shared dotnet publish dmsh_xlate_ios.csproj -c Release -r osx-arm64 \
+            -o "$RUNNER_TEMP/dmsh-osx" -v minimal
+          ls "$RUNNER_TEMP/dmsh-osx"
+          test -f "$RUNNER_TEMP/dmsh-osx/dmsh_xlate.dylib"
+          python3 - "$RUNNER_TEMP/dmsh-osx/dmsh_xlate.dylib" "$RUNNER_TEMP/tree.sha" <<'EOF'
+          import ctypes, hashlib, pathlib, sys
+          lib = ctypes.CDLL(sys.argv[1])
+          lib.dmsh_xlate_main.restype = ctypes.c_int
+          lib.dmsh_xlate_main.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_char_p), ctypes.c_char_p]
+          def llamar(arg, log):
+              argv = (ctypes.c_char_p * 1)(arg.encode())
+              rc = lib.dmsh_xlate_main(1, argv, log.encode())
+              return rc, pathlib.Path(log).read_text().strip()
+          rc, tree = llamar("--tree-sha", "/tmp/dmsh-tree.log")
+          esperado = pathlib.Path(sys.argv[2]).read_text().strip()
+          print(f"--tree-sha: rc={rc} {tree} (esperado {esperado})")
+          assert rc == 0 and tree == esperado
+          base = pathlib.Path("../../upstream/peanuts-native/packer/dmsh_xlate")
+          datos = (base / "Program.cs").read_bytes() + (base / "dmsh_xlate.csproj").read_bytes()
+          esperado = hashlib.sha256(datos).hexdigest()[:16]
+          rc, fuente = llamar("--source-sha", "/tmp/dmsh-source.log")
+          print(f"--source-sha: rc={rc} {fuente} (esperado {esperado})")
+          assert rc == 0 and fuente == esperado
+          EOF
+
+      - name: Resumen honesto
+        if: always()
+        run: |
+          {
+            echo "## Traductor C# NativeAOT ios-arm64 (estado del job: ${{ job.status }})"
+            echo "- Publicación estática y compartida: ver pasos anteriores."
+            echo "- Esto prueba compilación AOT para iOS y ejecución del mismo código en macOS, no ejecución en el iPhone."
+            echo "- build lo enlaza estático en la app; la puerta que queda es construir un juego pequeño en LiveContainer."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Comprobar artefacto del traductor completo
+        run: |
+          for f in "$RUNNER_TEMP/dmsh-static/dmsh_xlate.a" "$RUNNER_TEMP/libdmsh_runtime_support.a" "$RUNNER_TEMP/bootstrapper.o" "$RUNNER_TEMP/dmsh-shared/dmsh_xlate.dylib" "$RUNNER_TEMP/tree.sha"; do
+            test -s "$f" || { echo "ERROR: artefacto dmsh sin $f"; exit 1; }
+          done
+      - name: Artefacto del traductor (lo consume build)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: dmsh-xlate-ios
+          path: |
+            ${{ runner.temp }}/dmsh-static/dmsh_xlate.a
+            ${{ runner.temp }}/libdmsh_runtime_support.a
+            ${{ runner.temp }}/bootstrapper.o
+            ${{ runner.temp }}/dmsh-shared/dmsh_xlate.dylib
+            ${{ runner.temp }}/tree.sha
+          if-no-files-found: error
+          retention-days: 30
+          overwrite: true

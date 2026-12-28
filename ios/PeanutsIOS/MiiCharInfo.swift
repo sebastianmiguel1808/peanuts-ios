@@ -95,13 +95,23 @@ enum MiiCharInfo {
     static let maxMiis = 100
 
     static func nombreLimpio(_ texto: String) -> String {
-        var t = texto.replacingOccurrences(of: "\t", with: " ")
-            .replacingOccurrences(of: "\n", with: " ")
-            .replacingOccurrences(of: "\r", with: " ")
-            .trimmingCharacters(in: .whitespaces)
+        var t = texto.unicodeScalars.map {
+            CharacterSet.controlCharacters.contains($0)
+                ? " " : String($0)
+        }.joined().trimmingCharacters(in: .whitespaces)
         if t.isEmpty { t = "Mii" }
-        if t.count > 10 { t = String(t.prefix(10)) }
-        return t
+        // 10 caracteres y 10 unidades UTF-16: un emoji cuenta
+        // dos y cortarlo a 10 grafemas partía el par
+        // sustituto en el CharInfo.
+        var salida = ""
+        var unidades = 0
+        for caracter in t {
+            let n = String(caracter).utf16.count
+            if salida.count >= 10 || unidades + n > 10 { break }
+            salida.append(caracter)
+            unidades += n
+        }
+        return salida.isEmpty ? "Mii" : salida
     }
 
     static func createIDNuevo() -> String {
@@ -145,7 +155,19 @@ enum MiiCharInfo {
     /// Que un Mii guardado por la versión anterior (solo opciones de
     /// la vista previa) gane su CharInfo sin perder su cara.
     static func asegurarCharInfo(_ mii: inout Mii) {
-        if mii.createID.count != 32 { mii.createID = createIDNuevo() }
+        // Hex de verdad: un create ID guardado con tab o
+        // salto inyectaba líneas en miis.tsv y en el CharInfo
+        // salía el ID a cero.
+        if mii.createID.count != 32
+            || !mii.createID.allSatisfy({ $0.isHexDigit }) {
+            mii.createID = createIDNuevo()
+        } else {
+            mii.createID = mii.createID.lowercased()
+        }
+        mii.altura = min(1, max(0,
+            mii.altura.isFinite ? mii.altura : 0.5))
+        mii.complexion = min(1, max(0,
+            mii.complexion.isFinite ? mii.complexion : 0.5))
         if mii.campos.isEmpty {
             let d = porDefecto[0]
             for (i, campo) in campos.enumerated() {
@@ -161,8 +183,11 @@ enum MiiCharInfo {
             if mii.gafas != "Sin gafas" { mii.campos["glass_type"] = 1 }
             if mii.barba != "Sin barba" { mii.campos["beard_type"] = 1 }
         }
-        for campo in campos {
-            let v = mii.campos[campo.clave] ?? campo.minimo
+        // Campos que falten en datos parciales: el defecto de
+        // consola, no el mínimo (una cara a cero no es la suya).
+        let defecto = porDefecto[0]
+        for (i, campo) in campos.enumerated() {
+            let v = mii.campos[campo.clave] ?? defecto[i]
             mii.campos[campo.clave] = max(campo.minimo, min(campo.maximo, v))
         }
     }
@@ -179,10 +204,20 @@ enum MiiCharInfo {
         if let complexion = mii.campos["build"] {
             mii.complexion = Double(complexion) / 127
         }
-        mii.gafas = (mii.campos["glass_type"] ?? 0) == 0
-            ? "Sin gafas" : "Redondas"
-        mii.barba = (mii.campos["beard_type"] ?? 0) == 0
-            ? "Sin barba" : "Barba corta"
+        switch mii.campos["glass_type"] ?? 0 {
+        case 0: mii.gafas = "Sin gafas"
+        case 2: mii.gafas = "Cuadradas"
+        case 3: mii.gafas = "De sol"
+        default: mii.gafas = "Redondas"
+        }
+        if (mii.campos["beard_type"] ?? 0) != 0 {
+            mii.barba = (mii.campos["beard_type"] ?? 0) >= 2
+                ? "Barba larga" : "Barba corta"
+        } else if (mii.campos["mustache_type"] ?? 0) != 0 {
+            mii.barba = "Bigote"
+        } else {
+            mii.barba = "Sin barba"
+        }
     }
 
     /// El CharInfo de consola (0x58 bytes, little-endian).
@@ -233,15 +268,29 @@ enum MiiCharInfo {
         }
         var mejor: Data?
         var mejorEnPartida = false
+        var ambiguo = false
         for entrada in entradas {
             let nombre = entrada.nombre.replacingOccurrences(
                 of: "\\", with: "/").lowercased()
-            guard nombre.hasSuffix("miidatabase.dat") else { continue }
-            let enPartida = nombre.contains("8000000000000030")
+            // Nombre exacto: «fakemiidatabase.dat» no es la base.
+            guard nombre == "miidatabase.dat"
+                    || nombre.hasSuffix("/miidatabase.dat"),
+                  entrada.datos.count <= 1 << 20 else { continue }
+            let enPartida = nombre.contains("/8000000000000030/")
+                || nombre.hasPrefix("8000000000000030/")
             if mejor == nil || (enPartida && !mejorEnPartida) {
                 mejor = entrada.datos
                 mejorEnPartida = enPartida
+                ambiguo = false
+            } else if enPartida == mejorEnPartida,
+                      entrada.datos != mejor {
+                ambiguo = true
             }
+        }
+        if ambiguo {
+            return Encontrados(
+                miis: [],
+                queEs: "un zip con dos bases de Miis distintas")
         }
         guard let mejor else {
             return Encontrados(miis: [], queEs: "un zip sin MiiDatabase.dat")
@@ -383,21 +432,37 @@ enum MiiCharInfo {
         let cuenta = UInt32(min(miis.count, maxMiis))
         base.append(Data([UInt8(cuenta & 0xFF), UInt8(cuenta >> 8),
                           UInt8(cuenta >> 16), UInt8(cuenta >> 24)]))
+        var createIDs: Set<String> = []
         for mii in miis.prefix(maxMiis) {
             var copia = mii
             asegurarCharInfo(&copia)
+            guard createIDs.insert(copia.createID).inserted
+            else { continue }
             let valores = campos.map {
                 "\($0.clave)=\(copia.campos[$0.clave] ?? $0.minimo)"
             }.joined(separator: ",")
             lineas.append("\(copia.createID)\t\(nombreLimpio(copia.nombre))\t\(valores)")
             base.append(Data(charInfo(de: copia)))
         }
-        try? (lineas.joined(separator: "\n") + (lineas.isEmpty ? "" : "\n"))
-            .write(to: carpeta.appendingPathComponent("miis.tsv"),
-                   atomically: true, encoding: .utf8)
-        let destino = carpeta.appendingPathComponent("database.bin")
-        try? base.write(to: destino, options: .atomic)
-        return destino
+        // La cuenta de la cabecera es la de las líneas que
+        // salen (sin duplicados), no la de la lista.
+        let cuentaReal = UInt32(lineas.count)
+        base.replaceSubrange(8..<12, with: Data([
+            UInt8(cuentaReal & 0xFF), UInt8(cuentaReal >> 8),
+            UInt8(cuentaReal >> 16), UInt8(cuentaReal >> 24)]))
+        // Sin fingir: si una escritura falla, nil y la base
+        // vieja no se presenta como la nueva.
+        do {
+            try (lineas.joined(separator: "\n")
+                 + (lineas.isEmpty ? "" : "\n"))
+                .write(to: carpeta.appendingPathComponent("miis.tsv"),
+                       atomically: true, encoding: .utf8)
+            let destino = carpeta.appendingPathComponent("database.bin")
+            try base.write(to: destino, options: .atomic)
+            return destino
+        } catch {
+            return nil
+        }
     }
 
     /// La línea de entorno del arranque, como `OwnEnv` del original.
@@ -493,10 +558,15 @@ enum MiiCharInfo {
                      minimo: Int) -> String? {
             for nombre in nombres {
                 let url = carpeta.appendingPathComponent(nombre)
-                guard let datos = try? Data(contentsOf: url),
-                      datos.count <= 64 << 20, datos.count >= minimo,
-                      [UInt8](datos.prefix(4)) == magia
+                let tamano = (try? url.resourceValues(
+                    forKeys: [.fileSizeKey]))?.fileSize ?? 0
+                guard tamano >= minimo, tamano <= 64 << 20,
+                      let lector = try? FileHandle(
+                          forReadingFrom: url),
+                      let cabecera = try? lector.read(upToCount: 4),
+                      [UInt8](cabecera) == magia
                 else { continue }
+                try? lector.close()
                 return nombre
             }
             return nil

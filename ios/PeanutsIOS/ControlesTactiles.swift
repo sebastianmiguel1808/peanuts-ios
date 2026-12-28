@@ -76,10 +76,10 @@ struct EditorTactilView: View {
                      + "los dejes, y los toques fuera de los controles "
                      + "van a la pantalla táctil del juego. Con un mando "
                      + "físico conectado se esconde entero y vuelve al "
-                     + "desconectarlo. Home abre el menú de sesión y "
-                     + "Capture hace la captura: son del launcher y no "
+                     + "desconectarlo. Inicio abre el menú de sesión y "
+                     + "Captura hace la captura: son de la app y no "
                      + "llegan al juego, como en el original. Aún no "
-                     + "llega: la skin de imágenes (solo Plano/Negrita), "
+                     + "llega: el aspecto con imágenes (solo Plano/Negrita), "
                      + "turbo/macro/interruptor de un .pnc (se avisa al "
                      + "importar), deslizar el dedo entre botones de la "
                      + "cara sin levantar (cada botón queda bloqueado al "
@@ -115,14 +115,27 @@ struct EditorTactilView: View {
             let destino = selector
             selector = nil
             if destino == .fondo {
-                guard case .success(let urls) = resultado, let url = urls.first
-                else { return }
+                let urls: [URL]
+                switch resultado {
+                case .success(let elegidas): urls = elegidas
+                case .failure(let error):
+                    // Cancelar no avisa; un fallo real del selector, sí.
+                    aviso = mensajeErrorSelector(error, que: "la foto de fondo")
+                    return
+                }
+                guard let url = urls.first else { return }
                 let accediendo = url.startAccessingSecurityScopedResource()
                 defer { if accediendo { url.stopAccessingSecurityScopedResource() } }
-                if let datos = try? Data(contentsOf: url),
-                   datos.count <= 5 * 1024 * 1024 {
-                    tienda.guardarFotoFondoEditor(datos: datos)
-                    disposicion.wrappedValue.fondoEditor = "Foto propia"
+                if let datos = url.datosSiNoPasaDe(5 * 1024 * 1024) {
+                    if tienda.guardarFotoFondoEditor(datos: datos) {
+                        disposicion.wrappedValue.fondoEditor =
+                            "Foto propia"
+                    } else {
+                        aviso = "La foto se ve ahora, pero no se "
+                            + "pudo guardar en el iPhone: al reabrir "
+                            + "la app no estará. Comprueba que queda "
+                            + "espacio libre."
+                    }
                 } else {
                     aviso = "Esa imagen no se pudo leer o pesa más de 5 MB."
                 }
@@ -356,8 +369,8 @@ struct EditorTactilView: View {
                            : elemento.id == "stickL" ? "Stick izquierdo"
                            : elemento.id == "stickR" ? "Stick derecho"
                            : elemento.id == "cruceta" ? "Cruceta"
-                           : elemento.id == "home" ? "Home"
-                           : elemento.id == "capture" ? "Capture"
+                           : elemento.id == "home" ? "Inicio"
+                           : elemento.id == "capture" ? "Captura"
                            : "Botón \(elemento.etiqueta)",
                            isOn: Binding(
                             get: { disposicion.wrappedValue.elementos
@@ -388,13 +401,14 @@ struct EditorTactilView: View {
                     Text("Opacidad general")
                     Slider(value: disposicion.opacidadGlobal, in: 0.2...1.0)
                 }
-                Picker("Aspecto (skin)", selection: disposicion.skin) {
+                Picker("Aspecto", selection: disposicion.skin) {
                     ForEach(["Plano", "Negrita"], id: \.self) { Text($0).tag($0) }
                 }
-                Text("Skin de imágenes (zip o dentro de un .pnc, como en "
-                     + "el original): aún no se instala ni se dibuja aquí; "
-                     + "si importas un .pnc con skin, se te avisa y la "
-                     + "skin no se guarda. Plano/Negrita sí mandan ya.")
+                Text("Aspecto con imágenes (zip o dentro de un .pnc, "
+                     + "como en el original): aún no se instala ni se "
+                     + "dibuja aquí; si importas un .pnc con imágenes, "
+                     + "se te avisa y no se guardan. Plano/Negrita sí "
+                     + "mandan ya.")
                     .font(.caption).foregroundStyle(.secondary)
                 Toggle("Vibración al pulsar", isOn: disposicion.vibracion)
                 if disposicion.wrappedValue.vibracion {
@@ -467,7 +481,7 @@ struct EditorTactilView: View {
                 Text("El .pnc es el del original: zip v2 con controls.json, "
                      + "el mismo que exporta e importa Peanuts Native en Android. "
                      + "También se lee el .pnc de texto de la versión 1, un "
-                     + "overlay de RetroArch (.cfg normalizado) y un perfil "
+                     + "capa de RetroArch (.cfg normalizado) y un perfil "
                      + "de ARMSX2 (.touch.json), convertidos a nuestra "
                      + "disposición como en el original.")
                     .font(.caption).foregroundStyle(.secondary)
@@ -493,7 +507,15 @@ struct EditorTactilView: View {
     }
 
     private func importar(_ resultado: Result<[URL], Error>) {
-        guard case .success(let urls) = resultado, let url = urls.first else { return }
+        let urls: [URL]
+        switch resultado {
+        case .success(let elegidas): urls = elegidas
+        case .failure(let error):
+            // Cancelar no avisa; un fallo real del selector, sí.
+            aviso = mensajeErrorSelector(error, que: "la disposición")
+            return
+        }
+        guard let url = urls.first else { return }
         let accediendo = url.startAccessingSecurityScopedResource()
         defer { if accediendo { url.stopAccessingSecurityScopedResource() } }
         let tamano = (try? url.resourceValues(

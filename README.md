@@ -28,8 +28,11 @@ su licencia.
 
 ## Compilar
 
-GitHub Actions (`workflow_dispatch` o push): clona upstream fijado,
-reúne el motor, regenera `schema_stamp.h` y `host_msl_gen.h`, pasa los
-tests Rust de kits `.pnk`, compila `libpeanuts_kits.a` y la app sin
-firmar en macOS, y sube `PeanutsNative-iOS.ipa` y `build.log` como
-artefactos.
+GitHub Actions (`workflow_dispatch` o push): el job dmsh compila el
+traductor NativeAOT y el job build clona upstream fijado, reúne el
+motor, comprueba `schema_stamp.h`, regenera `host_msl_gen.h`, pasa
+los tests Rust de kits `.pnk`, compila `libpeanuts_kits.a`, el
+packer (CPython/capstone/lz4) y la app en macOS, firma ad-hoc el
+ejecutable con Increased Memory Limit para LiveContainer, verifica
+el Mach-O y el contenido de la IPA, y sube `PeanutsNative-iOS.ipa`
+(con su `.sha256`) y `build.log` como artefactos.

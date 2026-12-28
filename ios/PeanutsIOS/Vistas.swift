@@ -1383,27 +1383,52 @@ func mensajeErrorSelector(_ error: Error, que: String) -> String? {
         + "Inténtalo de nuevo; si se repite, cierra y vuelve a abrir la app."
 }
 
-/// Un fallo de archivo, en español y con qué hacer; nunca el
-/// `localizedDescription` crudo del sistema.
-func mensajeErrorArchivo(_ error: Error, accion: String,
-                         consejo: String) -> String {
+/// El motivo de un fallo, en español y en minúscula para
+/// meterlo tras «No se pudo…:». Nunca el
+/// `localizedDescription` crudo del sistema (en inglés en
+/// muchos iPhone); los errores propios de Partidas ya traen
+/// su motivo en español y se conserva.
+func motivoErrorArchivo(_ error: Error) -> String {
     let ns = error as NSError
-    let motivo: String
+    if ns.domain == "Partidas" {
+        return ns.localizedDescription
+    }
+    if ns.domain == NSURLErrorDomain {
+        switch ns.code {
+        case NSURLErrorNotConnectedToInternet,
+             NSURLErrorNetworkConnectionLost,
+             NSURLErrorCannotConnectToHost,
+             NSURLErrorCannotFindHost, NSURLErrorDNSLookupFailed:
+            return "no hay conexión o el servidor no responde"
+        case NSURLErrorTimedOut:
+            return "la conexión tardó demasiado"
+        case NSURLErrorCancelled:
+            return "se canceló"
+        default:
+            return "la conexión falló"
+        }
+    }
     if ns.domain == NSCocoaErrorDomain {
         switch ns.code {
         case NSFileWriteOutOfSpaceError:
-            motivo = "no queda espacio libre en el iPhone"
+            return "no queda espacio libre en el iPhone"
         case NSFileReadNoSuchFileError, NSFileNoSuchFileError:
-            motivo = "el archivo ya no está donde estaba"
+            return "el archivo ya no está donde estaba"
         case NSFileReadNoPermissionError, NSFileWriteNoPermissionError:
-            motivo = "iOS no dio permiso para leerlo o escribirlo"
+            return "iOS no dio permiso para leerlo o escribirlo"
         case NSFileWriteFileExistsError:
-            motivo = "ya existe un archivo con ese nombre"
+            return "ya existe un archivo con ese nombre"
+        case NSUserCancelledError:
+            return "se canceló"
         default:
-            motivo = "iOS lo rechazó"
+            return "iOS lo rechazó"
         }
-    } else {
-        motivo = "iOS lo rechazó"
     }
-    return "No se pudo \(accion): \(motivo). \(consejo)"
+    return "iOS lo rechazó"
+}
+
+/// Un fallo de archivo, en español y con qué hacer.
+func mensajeErrorArchivo(_ error: Error, accion: String,
+                         consejo: String) -> String {
+    "No se pudo \(accion): \(motivoErrorArchivo(error)). \(consejo)"
 }

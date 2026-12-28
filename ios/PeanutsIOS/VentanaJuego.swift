@@ -82,38 +82,62 @@ enum RutasJuego {
     /// que hubiera en la carpeta antigua `saves/<titleID>/` (antes de
     /// separar por usuario), sin pisar nada que ya exista en destino
     /// y sin tocar el origen: si algo sale mal, la partida vieja
-    /// sigue donde estaba. Las subcarpetas de otros usuarios y
-    /// `importadas/` no se copian. También se copia el save de
-    /// dispositivo hermano (`<DM_SAVE>_device`, hle_fs) si existe.
+    /// sigue donde estaba. Las subcarpetas de los usuarios y
+    /// `importadas/` no se copian. La de dispositivo común
+    /// (`<DM_SAVE>_device`, hle_fs) se queda donde el motor
+    /// la lee, sin copia por usuario.
     static func prepararSaves(titleID: String, usuarioID: String?,
                               otrosUsuarios: [String]) -> URL? {
         guard let destino = saves(titleID: titleID, usuarioID: usuarioID)
         else { return nil }
         let fm = FileManager.default
-        // Migración una sola vez: si la carpeta del usuario ya
-        // existía, no se vuelve a copiar (una partida borrada a
-        // propósito no debe resucitar en cada arranque).
+        // Migración una sola vez, con marca hermana al
+        // completarla: si la carpeta del usuario ya existía
+        // pero la copia quedó a medias (corte, disco lleno),
+        // sin marca se reintenta lo que falte; con marca, una
+        // partida borrada a propósito no resucita. Antes la
+        // carpeta creada marcaba la migración como hecha
+        // aunque cada copia hubiera fallado en silencio.
+        let marca = URL(fileURLWithPath: destino.path + ".migracion-ok")
         let destinoExistia = fm.fileExists(atPath: destino.path)
         try? fm.createDirectory(at: destino, withIntermediateDirectories: true)
-        guard !destinoExistia,
-              let usuarioID, !usuarioID.isEmpty,
+        guard let usuarioID, !usuarioID.isEmpty,
               let antigua = saves(titleID: titleID),
-              antigua.path != destino.path else { return destino }
-        let noCopiar: Set<String> = ["importadas"]
+              antigua.path != destino.path,
+              fm.fileExists(atPath: antigua.path) else { return destino }
+        if destinoExistia, fm.fileExists(atPath: marca.path) {
+            return destino
+        }
+        // Las subcarpetas de los usuarios y las importadas no
+        // son la partida antigua: copiarlas metía partidas
+        // ajenas dentro de la de este usuario.
+        let noCopiar = Set(otrosUsuarios + ["importadas"])
+        var completa = true
         if let hijos = try? fm.contentsOfDirectory(
             at: antigua, includingPropertiesForKeys: nil) {
             for hijo in hijos where !noCopiar.contains(hijo.lastPathComponent) {
                 let copia = destino.appendingPathComponent(hijo.lastPathComponent)
-                if !fm.fileExists(atPath: copia.path) {
-                    try? fm.copyItem(at: hijo, to: copia)
+                if fm.fileExists(atPath: copia.path) { continue }
+                // Escenificado y renombrado: un corte no deja
+                // un archivo a medias con nombre bueno.
+                let parcial = destino.appendingPathComponent(
+                    ".parcial-\(UUID().uuidString)")
+                do {
+                    try fm.copyItem(at: hijo, to: parcial)
+                    try fm.moveItem(at: parcial, to: copia)
+                } catch {
+                    try? fm.removeItem(at: parcial)
+                    completa = false
                 }
             }
+        } else {
+            completa = false
         }
-        let dispositivoViejo = URL(fileURLWithPath: antigua.path + "_device")
-        let dispositivoNuevo = URL(fileURLWithPath: destino.path + "_device")
-        if fm.fileExists(atPath: dispositivoViejo.path),
-           !fm.fileExists(atPath: dispositivoNuevo.path) {
-            try? fm.copyItem(at: dispositivoViejo, to: dispositivoNuevo)
+        // La de dispositivo es común (`<DM_SAVE>_device`): no
+        // se copia una por usuario, que divergía de la que el
+        // motor lee y de la que copia Partidas.
+        if completa {
+            try? Data().write(to: marca, options: .atomic)
         }
         return destino
     }
@@ -170,7 +194,7 @@ enum RutasJuego {
                     catch {
                         avisos.append(
                             "No se pudo mover \(nombre)/\(hijo.lastPathComponent) "
-                            + "a Archivos: \(error.localizedDescription)")
+                            + "a Archivos: \(motivoErrorArchivo(error))")
                     }
                 }
             }
@@ -706,7 +730,7 @@ enum RutasJuego {
             } catch {
                 resultado.saltados.append(
                     "DLC \(indice): no se pudo enlazar "
-                    + "(\(error.localizedDescription)); "
+                    + "(\(motivoErrorArchivo(error))); "
                     + "el juego arrancará sin él.")
             }
         }

@@ -18,6 +18,8 @@ if not games.is_dir():
 
 catalogo = []
 for carpeta in sorted(games.iterdir()):
+    if carpeta.is_symlink():
+        continue
     tsv = carpeta / "game.tsv"
     if not tsv.is_file():
         continue
@@ -54,5 +56,6 @@ if len(catalogo) < 100:
     sys.exit(f"solo {len(catalogo)} juegos: ¿upstream incompleto?")
 catalogo.sort(key=lambda j: (j["nombre"].lower(), j["titleID"]))
 salida = raiz / "ios" / "PeanutsIOS" / "catalogo.json"
-salida.write_text(json.dumps(catalogo, ensure_ascii=False, indent=1) + "\n")
+salida.write_text(json.dumps(catalogo, ensure_ascii=False, indent=1) + "\n",
+                  encoding="utf-8", newline="\n")
 print(f"{len(catalogo)} juegos -> {salida}")

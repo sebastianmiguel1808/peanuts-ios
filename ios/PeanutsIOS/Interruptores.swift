@@ -357,11 +357,11 @@ enum CatalogoInterruptores {
     /// nil = se aplica al arrancar sin más que decir.
     static func motivoNoHonrado(_ nombre: String) -> String? {
         if protegidas.contains(nombre) {
-            return "La pone el launcher (ruta del pack/contenedor): "
+            return "La pone la app (ruta del pack/contenedor): "
                 + "tu línea no la pisa, se salta al arrancar."
         }
         if nombre.hasPrefix("PN_ONLINE") || nombre.hasPrefix("PN_NEXTENDO_") {
-            return "Clave online: solo la pone el launcher con una "
+            return "Clave en línea: solo la pone la app con una "
                 + "cuenta Nextendo; de un archivo no se toma."
         }
         if conLector.contains(nombre) { return nil }
@@ -394,7 +394,7 @@ enum CatalogoInterruptores {
         }
         if nombre.hasPrefix("DM_MEM_FILEBACK") {
             return "Ahorro de RAM de Android (pools en archivo, "
-                + "vka_mem.c): en iOS esa pieza es un stub vacío."
+                + "vka_mem.c): en iOS esa pieza está vacía."
         }
         if nombre == "DM_RES_SCALE" || nombre == "DM_RES_SCALE_POT" {
             return "Escala de resolución de Android (vka_resscale): "
@@ -403,9 +403,9 @@ enum CatalogoInterruptores {
         }
         if nombre == "DM_OVERLAY" {
             return "La lee esta app, no el motor: 0 esconde el "
-                + "overlay sobre el juego y 1 lo muestra, por "
-                + "encima del ajuste «Overlay» (también con el "
-                + "preset Personalizado)."
+                + "superposición sobre el juego y 1 lo muestra, "
+                + "por encima del ajuste «Superposición» "
+                + "(también con el ajuste Personalizado)."
         }
         if nombre == "PN_SHADERWATCH" {
             return "Aprender shaders de Android: en iOS la caché "

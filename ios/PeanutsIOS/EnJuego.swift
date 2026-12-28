@@ -200,7 +200,7 @@ struct PildoraOverlay: View {
         let huella = PuenteMotor.huellaFisica()
         guard huella > 0 else { return nil }
         let gb = Double(huella) / 1_073_741_824
-        return String(format: "%.1f GB", gb)
+        return String(format: "%.1f GB", locale: Locale(identifier: "es_ES"), gb)
     }
 }
 
@@ -257,12 +257,20 @@ struct VistaPreviaEnJuegoView: View {
             if tienda.ajustes.empezarPausado { pausado = true }
             if !tienda.ajustes.panelEnJuego { panelAbierto = false }
         }
-        .task(id: panelAbierto) {
-            // El panel lee el frame del runtime mientras está abierto;
-            // sin paquete cargado no hay frame y quedan estadísticas.
-            CompanionRuntime.presente(panelAbierto)
-            guard panelAbierto else { return }
+        .task(id: panelAbierto && tienda.ajustes.panelEnJuego) {
+            // El panel lee el frame del runtime mientras está
+            // abierto de verdad (con «Panel en el juego»
+            // apagado no se presenta nada al runtime); sin
+            // paquete cargado no hay frame y quedan estadísticas.
+            let visible = panelAbierto && tienda.ajustes.panelEnJuego
+            CompanionRuntime.presente(visible)
+            guard visible else { return }
             while !Task.isCancelled {
+                guard UIApplication.shared.applicationState == .active
+                else {
+                    try? await Task.sleep(for: .seconds(1))
+                    continue
+                }
                 if let nuevo = CompanionRuntime.frame() {
                     frameCompanion = nuevo
                 }
@@ -349,7 +357,11 @@ struct VistaPreviaEnJuegoView: View {
                         .foregroundStyle(.white)
                 }
                 .accessibilityLabel("Menú rápido")
-                if juego?.ajustes.panelCompanion == true {
+                // Sin «Panel en el juego» el botón no abría nada
+                // y en el juego real además escondía el mando
+                // táctil (activo = !panelAbierto).
+                if juego?.ajustes.panelCompanion == true,
+                   tienda.ajustes.panelEnJuego {
                     Button { panelAbierto.toggle() } label: {
                         Image(systemName: "rectangle.on.rectangle")
                             .padding(10).background(.black.opacity(0.5), in: Circle())
@@ -486,6 +498,8 @@ struct VistaPreviaEnJuegoView: View {
                     Spacer()
                     Button { panelAbierto = false } label: {
                         Image(systemName: "xmark.circle.fill")
+                            .accessibilityLabel(
+                                "Cerrar panel de pantalla compañera")
                     }
                 }
                 if let frameCompanion {
@@ -595,8 +609,8 @@ struct VistaPreviaEnJuegoView: View {
 /// ver VentanaJuegoView): píldora con datos del motor, menú de
 /// sesión a la izquierda (pausa real y parada limpia del host),
 /// menú rápido a la derecha con aplicación en vivo de lo que el
-/// motor relee. El panel companion sigue en la vista previa: su
-/// contenido en vivo es de otro frente y aquí no se finge.
+/// motor relee. El panel companion va también sobre el
+/// juego real (PanelCompanionRealView), con su tamaño.
 /// Un juego por proceso: parar termina el proceso con la salida
 /// limpia del host, como en Android; no hay vuelta a la
 /// biblioteca en el mismo proceso.
@@ -686,6 +700,9 @@ struct EnJuegoRealView: View {
             }
         }
         .onDisappear { medidor.parar() }
+        .onChange(of: tienda.ajustes.panelEnJuego) { _, encendido in
+            if !encendido { panelAbierto = false }
+        }
         .alert("En el juego", isPresented: Binding(
                     get: { aviso != nil }, set: { if !$0 { aviso = nil } })) {
             Button("Vale", role: .cancel) {}
@@ -730,7 +747,11 @@ struct EnJuegoRealView: View {
                         .foregroundStyle(.white)
                 }
                 .accessibilityLabel("Menú rápido")
-                if juego?.ajustes.panelCompanion == true {
+                // Sin «Panel en el juego» el botón no abría nada
+                // y en el juego real además escondía el mando
+                // táctil (activo = !panelAbierto).
+                if juego?.ajustes.panelCompanion == true,
+                   tienda.ajustes.panelEnJuego {
                     Button { panelAbierto.toggle() } label: {
                         Image(systemName: "rectangle.on.rectangle")
                             .padding(10).background(.black.opacity(0.5), in: Circle())
@@ -782,7 +803,7 @@ struct EnJuegoRealView: View {
                 Button(role: .destructive) { confirmarParar = true } label: {
                     Label("Parar el juego", systemImage: "stop.circle")
                 }
-                Text("Pausa real: foco fuera, audio/gráficos suspendidos, reloj e hilos guest parados, como el panel del original. Parar es la salida limpia del host y cierra la app.")
+                Text("Pausa real: foco fuera, audio/gráficos suspendidos, reloj e hilos del juego parados, como el panel del original. Parar es la salida limpia del motor y cierra la app.")
                     .font(.caption2).foregroundStyle(.secondary)
             }
             .padding(16)
@@ -855,6 +876,8 @@ struct PanelCompanionRealView: View {
                     Spacer()
                     Button { cerrar() } label: {
                         Image(systemName: "xmark.circle.fill")
+                            .accessibilityLabel(
+                                "Cerrar panel de pantalla compañera")
                     }
                 }
                 if let frame {
@@ -893,6 +916,11 @@ struct PanelCompanionRealView: View {
         .task {
             CompanionRuntime.presente(true)
             while !Task.isCancelled {
+                guard UIApplication.shared.applicationState == .active
+                else {
+                    try? await Task.sleep(for: .seconds(1))
+                    continue
+                }
                 if let nuevo = CompanionRuntime.frame() { frame = nuevo }
                 if CompanionRuntime.hapticoPendiente() != nil {
                     UIImpactFeedbackGenerator(style: .light)
@@ -944,8 +972,15 @@ struct MenuRapidoView: View {
         }
         let hayMods = tienda.ajustes.pestanaMods
             && tienda.superficie.mods.contains { $0.juegoID == juegoID }
+        // «unirse» guardado de una sesión anterior no basta:
+        // la unión armada caduca a los 2 minutos y es por
+        // título; sin vigencia no hay pestaña Jugadores.
         let hayJugadores = tienda.superficie.local.salaPreparada
-            || tienda.superficie.local.rol == "unirse"
+            || (tienda.superficie.local.rol == "unirse"
+                && LocalRed.hayUnionArmada(
+                    titleID: juegoID,
+                    endpointTexto:
+                        tienda.superficie.local.endpointUnion))
             || LocalRed.salaDelMotor() != nil
             || (tienda.biblioteca.first { $0.id == juegoID }?
                 .ajustes.linkPlay ?? false)
@@ -1096,9 +1131,12 @@ struct MenuRapidoView: View {
             if enMarcha {
                 LabeledContent("fps", value: medidor.fps.map {
                     "\(Int($0.rounded()))" } ?? "—")
-                LabeledContent("Frametime", value: medidor.frametimeMs.map {
-                    String(format: "%.1f ms", $0) } ?? "—")
-                LabeledContent("1% low", value: medidor.bajo1.map {
+                LabeledContent("Tiempo por fotograma",
+                               value: medidor.frametimeMs.map {
+                    String(format: "%.1f ms",
+                           locale: Locale(identifier: "es_ES"), $0)
+                } ?? "—")
+                LabeledContent("1 % más bajo", value: medidor.bajo1.map {
                     "\(Int($0.rounded()))" } ?? "—")
                 LabeledContent("Estado térmico",
                                value: textoTermicoOverlay())
@@ -1106,7 +1144,7 @@ struct MenuRapidoView: View {
                     .font(.caption).foregroundStyle(.secondary)
             } else {
                 LabeledContent("fps", value: "—")
-                LabeledContent("Frametime", value: "—")
+                LabeledContent("Tiempo por fotograma", value: "—")
                 Text("Vista previa sin motor: no hay cifras que mostrar; no se inventan.")
                     .font(.caption).foregroundStyle(.secondary)
             }
@@ -1175,7 +1213,7 @@ struct MenuRapidoView: View {
                 Toggle("Ahorro de RAM", isOn: ajustes.ahorroRAM)
                 Toggle("Usar núcleos rápidos", isOn: ajustes.nucleosRapidos)
                 Text(enMarcha
-                     ? "En vivo: límite de fps (90/120 necesitan reiniciar para el ritmo de pantalla), mantener 60, velocidad completa y modo consola. Escala, reescalador, resolución dinámica y generación de fotogramas mandan en el próximo arranque. Escala mayor de 1× y vecino más cercano no tienen lector en iOS; ahorro de RAM tampoco (stub de Android) y los núcleos rápidos ya van por QoS del host."
+                     ? "En vivo: límite de fps (90/120 necesitan reiniciar para el ritmo de pantalla), mantener 60, velocidad completa y modo consola. Escala, reescalador, resolución dinámica y generación de fotogramas mandan en el próximo arranque. Escala mayor de 1× y vecino más cercano no tienen lector en iOS; ahorro de RAM tampoco (sin lector en iOS) y los núcleos rápidos ya van por la prioridad del motor."
                      : "Al jugar: límite de fps, mantener 60, velocidad completa y modo consola aplican en vivo; escala (solo bajar de 1×), reescalador MetalFX, resolución dinámica y generación de fotogramas se escriben en el env de arranque. Escala mayor de 1×, vecino más cercano y ahorro de RAM no tienen lector en iOS.")
                     .font(.caption).foregroundStyle(.secondary)
             }
@@ -1189,7 +1227,7 @@ struct MenuRapidoView: View {
                         id: \.self) { Text($0).tag($0) }
             }
             Toggle("Mostrar fps", isOn: $tienda.ajustes.mostrarFps)
-            Text("Píldora sobre el juego real: Mínimo fps; Normal añade estado térmico; Completo añade gráfico, 1% low, batería y RAM (el frametime va en Rendimiento, no en la píldora). «Mostrar fps» apaga solo la línea de fps. Personalizado aún no tiene interruptores por línea: muestra lo de Completo. DM_OVERLAY=0 en el catálogo la esconde. iOS no da grados del SoC ni carga de GPU.")
+            Text("Píldora sobre el juego real: Mínimo fps; Normal añade estado térmico; Completo añade gráfico, 1 % más bajo, batería y RAM (el tiempo por fotograma va en Rendimiento, no en la píldora). «Mostrar fps» apaga solo la línea de fps. Personalizado aún no tiene interruptores por línea: muestra lo de Completo. DM_OVERLAY=0 en el catálogo la esconde. iOS no da grados del procesador ni carga de GPU.")
                 .font(.caption).foregroundStyle(.secondary)
         }
         Section("Imagen") {
@@ -1289,7 +1327,7 @@ struct MenuRapidoView: View {
                    + "intenta aplicar en vivo por el puente del motor "
                    + "(nxhost_cheat_set); si el motor no tiene ese "
                    + "truco cargado, manda desde el próximo arranque. "
-                   + "Los master van siempre con «Trucos activados»."
+                   + "Los principales van siempre con «Trucos activados»."
                  : "Vista previa: al tocar, el archivo de trucos se "
                    + "sincroniza y manda desde el próximo arranque; "
                    + "aquí no hay motor al que aplicarlos en vivo.")
@@ -1350,7 +1388,7 @@ struct MenuRapidoView: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
             Text("El orden y los interruptores mandan desde el "
-                 + "próximo arranque (el overlay se lee al montar el "
+                 + "próximo arranque (la superposición se lee al montar el "
                  + "romfs); el juego en marcha no cambia. El código "
                  + "exefs necesita construcción con mods.")
                 .font(.caption).foregroundStyle(.secondary)

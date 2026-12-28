@@ -37,7 +37,7 @@ fn error_answer(code: &str, error: &str) -> String {
 fn entregar(json: String) -> *mut c_char {
     match CString::new(json) {
         Ok(s) => s.into_raw(),
-        Err(_) => CString::new(error_answer("json", "answer is not valid text"))
+        Err(_) => CString::new(error_answer("json", "la respuesta no es texto válido"))
             .expect("fixed text has no NUL")
             .into_raw(),
     }
@@ -48,7 +48,7 @@ fn json_call(call: impl FnOnce() -> Result<String, PnkError>) -> *mut c_char {
     let json = catch_unwind(AssertUnwindSafe(|| {
         call().unwrap_or_else(|e| error_json(&e))
     }))
-    .unwrap_or_else(|_| error_answer("panic", "internal panic"));
+    .unwrap_or_else(|_| error_answer("panic", "fallo interno de la librería de kits"));
     entregar(json)
 }
 
@@ -61,13 +61,13 @@ unsafe fn texto(s: *const c_char, nombre: &str) -> Result<String, PnkError> {
     if s.is_null() {
         return Err(PnkError::new(
             "argumento",
-            format!("{nombre} is null"),
+            format!("falta el argumento {nombre}"),
         ));
     }
     unsafe { CStr::from_ptr(s) }
         .to_str()
         .map(str::to_string)
-        .map_err(|e| PnkError::new("argumento", format!("{nombre} is not valid UTF-8: {e}")))
+        .map_err(|e| PnkError::new("argumento", format!("{nombre} no es texto UTF-8 válido: {e}")))
 }
 
 /// Copia un documento de confianza opcional (NULL = ausente), con el mismo
@@ -86,11 +86,11 @@ unsafe fn documento(
         }
         return Err(PnkError::new(
             "argumento",
-            format!("{nombre} is null with a length"),
+            format!("{nombre} viene vacío pero con longitud"),
         ));
     }
     if len > MAX_TRUST_FILE_BYTES {
-        return Err(PnkError::new("size", "trust document exceeds 4 MiB limit"));
+        return Err(PnkError::new("size", "el documento de confianza pasa de 4 MiB"));
     }
     Ok(Some(unsafe { std::slice::from_raw_parts(datos, len) }.to_vec()))
 }
@@ -217,12 +217,20 @@ pub unsafe extern "C" fn pnk_fijar_confianza(
         let root = unsafe { documento(claves_raiz, claves_raiz_len, "claves_raiz")? };
         let del = unsafe { documento(delegaciones, delegaciones_len, "delegaciones")? };
         let rev = unsafe { documento(revocaciones, revocaciones_len, "revocaciones")? };
+        // Un serial negativo no es 0: recortarlo desactivaba la
+        // protección anti-rollback sin decir nada.
+        if min_serial_delegaciones < 0 || min_serial_revocaciones < 0 {
+            return Err(PnkError::new(
+                "argumento",
+                "el serial mínimo de confianza no puede ser negativo",
+            ));
+        }
         trust::set_trust(
             root.as_deref(),
             del.as_deref(),
             rev.as_deref(),
-            min_serial_delegaciones.max(0) as u64,
-            min_serial_revocaciones.max(0) as u64,
+            min_serial_delegaciones as u64,
+            min_serial_revocaciones as u64,
         )
     })
 }

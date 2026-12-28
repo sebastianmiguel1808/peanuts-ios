@@ -957,6 +957,7 @@ targets:
         MARKETING_VERSION: "0.2.3"
         CURRENT_PROJECT_VERSION: "1"
         INFOPLIST_FILE: PeanutsIOS/Info.plist
+        CODE_SIGN_ENTITLEMENTS: PeanutsIOS/PeanutsIOS.entitlements
         CODE_SIGNING_ALLOWED: NO
         TARGETED_DEVICE_FAMILY: "1,2"
         SWIFT_VERSION: "5.0"

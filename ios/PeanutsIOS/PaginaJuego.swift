@@ -273,7 +273,8 @@ struct JuegoView: View {
             Area(titulo: "Construir", icono: "hammer",
                  subtitulo: juego.textoEstado),
             Area(titulo: "Archivos", icono: "folder",
-                 subtitulo: "\(juego.archivos.count) archivos"),
+                 subtitulo: textoCantidad(juego.archivos.count,
+                                             "archivo", "archivos")),
             Area(titulo: "Ayuda", icono: "questionmark.circle",
                  subtitulo: "Tiempo, registros, informar"),
             Area(titulo: "Peanuts Online", icono: "globe",
@@ -327,7 +328,8 @@ struct JuegoView: View {
             .buttonStyle(.plain)
             NavigationLink { AreaArchivos(juegoID: juego.id) } label: {
                 tarjetaArea(Area(titulo: "Almacenamiento", icono: "internaldrive",
-                                 subtitulo: "\(juego.archivos.count) archivos"))
+                                 subtitulo: textoCantidad(juego.archivos.count,
+                                             "archivo", "archivos")))
             }
             .buttonStyle(.plain)
         }
@@ -549,7 +551,7 @@ struct AreaGraficos: View {
                 Toggle("Generación de fotogramas", isOn: ajustes.generacionFotogramas)
                 Text("Sin Lossless.dll en iOS: la generación de fotogramas se "
                      + "aplicará con el método de Metal cuando llegue el motor. "
-                     + "El resto de esta área se guarda por juego; el host "
+                     + "El resto de esta área se guarda por juego; el motor "
                      + "aún no lo lee al jugar, así que todavía no cambia "
                      + "la imagen.")
                     .font(.caption).foregroundStyle(.secondary)
@@ -612,7 +614,7 @@ struct AreaOpciones: View {
                 Text("Los interruptores propios del perfil de este juego "
                      + "aparecerán aquí con el motor, como en el original. "
                      + "Idioma, trucos, amiibo y juego enlazado se guardan "
-                     + "por juego; salvo amiibo (env.txt), el host aún no "
+                     + "por juego; salvo amiibo (env.txt), el motor aún no "
                      + "los lee al jugar.")
                     .font(.caption).foregroundStyle(.secondary)
             }
@@ -786,7 +788,7 @@ struct AreaCompanion: View {
                 }
             }
             Section("En el juego") {
-                NavigationLink("Vista previa: menús, panel y overlay") {
+                NavigationLink("Vista previa: menús, panel y superposición") {
                     VistaPreviaEnJuegoView(juegoID: juegoID)
                 }
             }
@@ -1129,8 +1131,13 @@ struct AreaArchivos: View {
     private func elegirCaratula(_ url: URL) {
         let accediendo = url.startAccessingSecurityScopedResource()
         defer { if accediendo { url.stopAccessingSecurityScopedResource() } }
-        if let datos = try? Data(contentsOf: url), datos.count <= 5 * 1024 * 1024 {
-            tienda.guardarCaratulaPropia(id: juegoID, datos: datos)
+        if let datos = url.datosSiNoPasaDe(5 * 1024 * 1024) {
+            if !tienda.guardarCaratulaPropia(id: juegoID, datos: datos) {
+                aviso = "La carátula se ve ahora, pero no se pudo "
+                    + "guardar en el iPhone: al reabrir la app "
+                    + "volverá la de la carpeta. Comprueba que "
+                    + "queda espacio libre."
+            }
         } else {
             aviso = "Esa imagen no se pudo leer o pesa más de 5 MB."
         }
@@ -1267,8 +1274,10 @@ struct AreaAvanzado: View {
                           axis: .vertical)
                     .autocorrectionDisabled()
                     .font(.caption.monospaced())
-                Text("Lo que escribas aquí gana sobre el catálogo, como en "
-                     + "el original.")
+                Text("Lo que escribas aquí gana sobre el catálogo, como "
+                     + "en el original. Una línea CLAVE=valor por línea: "
+                     + "las líneas sin «=» y las claves que pone la app "
+                     + "(rutas, claves, partida…) no se aplican.")
                     .font(.caption).foregroundStyle(.secondary)
             }
         }

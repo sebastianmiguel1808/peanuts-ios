@@ -17,9 +17,31 @@ extern int thread_selfcounts(int type, void *buf, size_t nbytes);   // This thre
 static uint64_t now_ns(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec; }
 static void thr_counts(uint64_t *instr, uint64_t *cyc) { uint64_t c[2] = {0, 0}; thread_selfcounts(1, c, sizeof c); *instr = c[0]; *cyc = c[1]; }
 static double g_rt_comp_ms;   // The computation the acquire thread declares (ms; 0 = not declared)
-static int rt_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_RT"); v = !(e && !strcmp(e, "0")); if (!v) LOG("[nvn] DM_RT=0: no thread gets a time-constraint policy (QoS only)"); } return v; }
-static int rt_frame_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_RT_FRAME"); v = !(e && !strcmp(e, "0")); if (!v && rt_on()) LOG("[nvn] DM_RT_FRAME=0: only the acquire thread declares a time-constraint policy"); } return v; }
-static int rt_comp_fixed_ms(void) { static int v = -2; if (v == -2) { const char *e = getenv("DM_RT_COMP"); v = e && *e && strcmp(e, "auto") ? atoi(e) : -1; } return v; }   // −1 = auto
+/* Atómicos: acquire y encode pueden llamar a la vez la primera vez y
+ * el static pelado era una carrera (mismo valor, pero UB y LOG doble). */
+static int rt_env_flag(_Atomic int *slot, const char *name) {
+    int v = atomic_load_explicit(slot, memory_order_acquire);
+    if (v < 0) {
+        const char *e = getenv(name);
+        int nv = !(e && !strcmp(e, "0"));
+        if (atomic_compare_exchange_strong_explicit(slot, &v, nv,
+                memory_order_acq_rel, memory_order_acquire)) v = nv;
+    }
+    return v;
+}
+static int rt_on(void) { static _Atomic int v = -1; int r = rt_env_flag(&v, "DM_RT"); if (!r) { static _Atomic int said; if (!atomic_exchange(&said, 1)) LOG("[nvn] DM_RT=0: no thread gets a time-constraint policy (QoS only)"); } return r; }
+static int rt_frame_on(void) { static _Atomic int v = -1; int r = rt_env_flag(&v, "DM_RT_FRAME"); if (!r && rt_on()) { static _Atomic int said; if (!atomic_exchange(&said, 1)) LOG("[nvn] DM_RT_FRAME=0: only the acquire thread declares a time-constraint policy"); } return r; }
+static int rt_comp_fixed_ms(void) {   // −1 = auto
+    static _Atomic int v = -2;
+    int cur = atomic_load_explicit(&v, memory_order_acquire);
+    if (cur == -2) {
+        const char *e = getenv("DM_RT_COMP");
+        int nv = e && *e && strcmp(e, "auto") ? atoi(e) : -1;
+        if (atomic_compare_exchange_strong_explicit(&v, &cur, nv,
+                memory_order_acq_rel, memory_order_acquire)) cur = nv;
+    }
+    return cur;
+}
 #define RT_THREADS 8
 typedef struct {
     const char *name; mach_port_t port; uint64_t tid; int acq;   // tid: the thread's ID (pthread_threadid_np), which the port is checked against before another thread acts on it; acq: an acquire thread

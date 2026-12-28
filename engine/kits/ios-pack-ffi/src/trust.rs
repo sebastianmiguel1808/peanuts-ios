@@ -63,7 +63,7 @@ impl TrustStore {
         {
             return Err(PnkError::new(
                 "revoked",
-                "revocations.toml is signed only by root keys it revokes",
+                "revocations.toml solo lo firman claves raíz que él mismo revoca",
             ));
         }
 
@@ -282,15 +282,32 @@ fn civil_date(days: i64) -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
-fn read_kit(path: &Path) -> Result<Vec<u8>, PnkError> {
-    let io = |e: std::io::Error| PnkError::new("io", format!("read kit ({}): {e}", path.display()));
+pub(crate) fn read_kit(path: &Path) -> Result<Vec<u8>, PnkError> {
+    use std::io::Read;
+    let io = |e: std::io::Error| {
+        PnkError::new("io", format!("no se pudo leer el kit ({}): {e}", path.display()))
+    };
     if fs::metadata(path).map_err(io)?.len() > MAX_ARCHIVE_BYTES as u64 {
         return Err(PnkError::new(
             "size",
-            format!("kit ({}) exceeds {MAX_ARCHIVE_BYTES} bytes", path.display()),
+            format!("el kit ({}) pasa de {MAX_ARCHIVE_BYTES} bytes", path.display()),
         ));
     }
-    fs::read(path).map_err(io)
+    // Acotado al leer, no solo al medir: si el archivo crece entre
+    // el stat y la lectura, fs::read se lo comía entero.
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .map_err(io)?
+        .take(MAX_ARCHIVE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(io)?;
+    if bytes.len() > MAX_ARCHIVE_BYTES {
+        return Err(PnkError::new(
+            "size",
+            format!("el kit ({}) pasa de {MAX_ARCHIVE_BYTES} bytes", path.display()),
+        ));
+    }
+    Ok(bytes)
 }
 
 fn kit_title_id(bytes: &[u8]) -> String {

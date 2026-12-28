@@ -89,9 +89,22 @@ static void guardar_env(const char *title_id, const char *env_txt) {
         *p = calloc(1, sizeof **p);
         if (!*p) { pthread_mutex_unlock(&g_mu); return; }
         (*p)->title_id = clave ? strdup(clave) : NULL;
+        if (clave && !(*p)->title_id) {
+            /* Sin duplicar la clave el nodo parecería el ámbito global
+             * y pisaría su env: mejor no guardar nada. */
+            free(*p); *p = NULL;
+            pthread_mutex_unlock(&g_mu); return;
+        }
     }
-    free((*p)->env);
-    (*p)->env = env_txt ? strdup(env_txt) : NULL;
+    if (env_txt) {
+        char *copia = strdup(env_txt);
+        if (!copia) { pthread_mutex_unlock(&g_mu); return; }  /* el anterior queda */
+        free((*p)->env);
+        (*p)->env = copia;
+    } else {
+        free((*p)->env);
+        (*p)->env = NULL;
+    }
     pthread_mutex_unlock(&g_mu);
 }
 
@@ -236,11 +249,34 @@ size_t pn_motor_registro(char *buffer, size_t capacidad) {
 static pthread_mutex_t g_sonda_mu = PTHREAD_MUTEX_INITIALIZER;
 static sigjmp_buf g_sonda_salto;
 static volatile sig_atomic_t g_sonda_armada;
+/* Hilo dueño y manejadores previos: la ventana de la sonda sustituye
+ * SIGBUS/SIGSEGV de todo el proceso, y un fallo de OTRO hilo en esa
+ * ventana no debe saltar al sigjmp_buf de la sonda (UB: saltaría en el
+ * hilo ajeno con la pila de este) ni morir en _exit tapando la cadena
+ * crash/dirty del host. Solo el hilo sonda salta; el resto se entrega
+ * al manejador previo como si la sonda no estuviera. */
+static pthread_t g_sonda_hilo;
+static struct sigaction g_sonda_previa_bus, g_sonda_previa_segv;
 
-static void sonda_manejador(int sig) {
-    (void)sig;
-    if (g_sonda_armada) siglongjmp(g_sonda_salto, 1);
-    _exit(128 + sig);   /* fuera de la sonda no debería llegar aquí */
+static void sonda_manejador(int sig, siginfo_t *info, void *ctx) {
+    if (g_sonda_armada && pthread_equal(pthread_self(), g_sonda_hilo))
+        siglongjmp(g_sonda_salto, 1);
+    const struct sigaction *previa =
+        sig == SIGBUS ? &g_sonda_previa_bus : &g_sonda_previa_segv;
+    if (previa->sa_flags & SA_SIGINFO) {
+        if (previa->sa_sigaction) previa->sa_sigaction(sig, info, ctx);
+        return;
+    }
+    if (previa->sa_handler == SIG_IGN) return;
+    if (previa->sa_handler && previa->sa_handler != SIG_DFL) {
+        previa->sa_handler(sig);
+        return;
+    }
+    /* Sin manejador previo: restaurar el defecto y re-disparar, para
+     * que el fallo ajeno muera como habría muerto sin sonda. */
+    signal(sig, SIG_DFL);
+    raise(sig);
+    _exit(128 + sig);
 }
 
 static void sonda_detalle(pn_motor_sonda_t *s, const char *motivo) {
@@ -315,10 +351,14 @@ pn_motor_resultado_t pn_motor_sonda(pn_motor_sonda_t *salida) {
 #endif
             struct sigaction sa, vieja_bus, vieja_segv;
             memset(&sa, 0, sizeof sa);
-            sa.sa_handler = sonda_manejador;
+            sa.sa_sigaction = sonda_manejador;
+            sa.sa_flags = SA_SIGINFO;
             sigemptyset(&sa.sa_mask);
+            g_sonda_hilo = pthread_self();
             sigaction(SIGBUS, &sa, &vieja_bus);
+            g_sonda_previa_bus = vieja_bus;
             sigaction(SIGSEGV, &sa, &vieja_segv);
+            g_sonda_previa_segv = vieja_segv;
             g_sonda_armada = 1;
             if (sigsetjmp(g_sonda_salto, 1) == 0) {
                 int valor = ((int (*)(void))(void *)p)();
@@ -365,9 +405,21 @@ pn_motor_resultado_t pn_motor_sonda(pn_motor_sonda_t *salida) {
         snprintf(motivo, sizeof motivo, "alias vm_remap RW no disponible");
 #endif
 
-    g_sonda_cache = *salida;
-    snprintf(g_sonda_cache_motivo, sizeof g_sonda_cache_motivo, "%s", motivo);
-    g_sonda_cache_ok = 1;
+    /* Solo se cachea el éxito (o el fallo con el juego ya en marcha,
+     * cuando repetir pisaría la cadena de señales del host): un fallo
+     * antes de arrancar puede ser JIT aún no adjunto por LiveContainer,
+     * y cachearlo condenaba el proceso a «sin JIT» para siempre aunque
+     * el JIT llegara después. */
+    if (salida->ejecutar && salida->alias_rw) {
+        g_sonda_cache = *salida;
+        snprintf(g_sonda_cache_motivo, sizeof g_sonda_cache_motivo, "%s", motivo);
+        g_sonda_cache_ok = 1;
+    } else if (pn_arranque_estado() == PN_ARRANQUE_EN_MARCHA ||
+               pn_arranque_estado() == PN_ARRANQUE_PREPARADO) {
+        g_sonda_cache = *salida;
+        snprintf(g_sonda_cache_motivo, sizeof g_sonda_cache_motivo, "%s", motivo);
+        g_sonda_cache_ok = 1;
+    }
 
 memoria:
     /* 3) Memoria: disponible antes de que el sistema mate el proceso

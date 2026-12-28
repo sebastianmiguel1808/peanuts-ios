@@ -69,12 +69,16 @@ enum AmiiboBase {
             case "T": tipos[f[1]] = f[2]
             case "N": juegos[f[1]] = f[2]
             case "W":
-                if let n = Int(f[1]) {
+                // Un índice negativo crasheaba y uno enorme
+                // colgaba rellenando palabras: la tabla real
+                // trae unos cientos.
+                if let n = Int(f[1]), n >= 0, n <= 100_000 {
                     while palabras.count <= n { palabras.append("") }
                     palabras[n] = f[2]
                 }
             case "U":
-                guard f.count >= 5, let w = Int(f[2]) else { continue }
+                guard f.count >= 5, let w = Int(f[2]), w >= 0
+                else { continue }
                 let titulo = f[1].uppercased()
                 for id in f[4].split(separator: ",").map(String.init) {
                     usos[titulo, default: [:]][id, default: []]
@@ -131,7 +135,7 @@ enum AmiiboBase {
               let lista = usos[titleID.uppercased()]?[id.lowercased()]
         else { return [] }
         var salida: [String] = []
-        for (w, _) in lista where w < palabras.count {
+        for (w, _) in lista where w >= 0 && w < palabras.count {
             if !salida.contains(palabras[w]) { salida.append(palabras[w]) }
         }
         return salida
@@ -254,7 +258,8 @@ enum AmiiboBase {
             for: .applicationSupportDirectory, in: .userDomainMask).first
         else { return nil }
         let carpeta = base.appendingPathComponent(
-            "amiibo/own/\(id)-\(uid)", isDirectory: true)
+            "amiibo/own/\(id.lowercased())-\(uid.lowercased())",
+            isDirectory: true)
         try? FileManager.default.createDirectory(
             at: carpeta, withIntermediateDirectories: true)
         return carpeta
@@ -265,9 +270,14 @@ enum AmiiboBase {
     /// `miiHex` es el CharInfo del dueño (0x58 bytes en hex).
     static func descripcion(amiibo: AmiiboVirtual, titleID: String?,
                             miiHex: String) -> String? {
-        guard let id = amiibo.amiiboID, esHex(id, 16),
-              let uid = amiibo.uid, esHex(uid, 14),
-              let carpeta = carpetaPropia(id: id, uid: uid)
+        guard let idCrudo = amiibo.amiiboID, esHex(idCrudo, 16),
+              let uidCrudo = amiibo.uid, esHex(uidCrudo, 14),
+              titleID == nil || esHex(titleID ?? "", 16),
+              esHex(miiHex, 0x58 * 2)
+        else { return nil }
+        let id = idCrudo.lowercased()
+        let uid = uidCrudo.lowercased()
+        guard let carpeta = carpetaPropia(id: id, uid: uid)
         else { return nil }
         var lineas = [
             "key=\(id)-\(uid)",
@@ -292,17 +302,20 @@ enum AmiiboBase {
         for archivo in archivos.sorted()
         where archivo.hasPrefix("area-") && archivo.hasSuffix(".bin") {
             let access = String(archivo.dropFirst(5).dropLast(4))
+                .lowercased()
             guard esHex(access, 8),
+                  !vistas.contains(access),
                   let datos = try? Data(contentsOf:
                       carpeta.appendingPathComponent(archivo)),
                   datos.count == 0xD8 else { continue }
             lineas.append("area=\(access):\(hex([UInt8](datos)))")
-            vistas.insert(access.lowercased())
+            vistas.insert(access)
         }
         if let access = amiibo.areaAccess, let area = amiibo.areaHex,
            esHex(access, 8), esHex(area, 0xD8 * 2),
            !vistas.contains(access.lowercased()) {
-            lineas.append("area=\(access):\(area)")
+            lineas.append(
+                "area=\(access.lowercased()):\(area.lowercased())")
         }
         return lineas.joined(separator: "\n") + "\n"
     }
@@ -398,21 +411,33 @@ enum AmiiboBase {
         return carpeta
     }
 
+    private static func esPNG(_ datos: Data) -> Bool {
+        datos.count > 8
+            && [UInt8](datos.prefix(8))
+                == [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+    }
+
     /// La foto guardada, o la baja si hay permiso y amiibo está
     /// encendido en algún sitio. Sin respuesta de red se pausa todo
     /// 5 minutos; una foto que AmiiboAPI no tiene se anota un día.
     static func foto(id: String, amiiboEncendido: Bool) async -> Data? {
         guard fotosPermitidas, amiiboEncendido, esHex(id, 16),
               let carpeta = carpetaFotos() else { return nil }
+        let id = id.lowercased()
         let archivo = carpeta.appendingPathComponent("\(id).png")
-        if let datos = try? Data(contentsOf: archivo) { return datos }
+        if let datos = try? Data(contentsOf: archivo) {
+            if esPNG(datos) { return datos }
+            try? FileManager.default.removeItem(at: archivo)
+        }
         let sinFoto = carpeta.appendingPathComponent("\(id).sin-foto")
         if let fecha = (try? FileManager.default.attributesOfItem(
                 atPath: sinFoto.path))?[.modificationDate] as? Date,
+           fecha <= Date(),
            Date().timeIntervalSince(fecha) < 24 * 3600 { return nil }
         let pausa = carpeta.appendingPathComponent(".offline")
         if let fecha = (try? FileManager.default.attributesOfItem(
                 atPath: pausa.path))?[.modificationDate] as? Date,
+           fecha <= Date(),
            Date().timeIntervalSince(fecha) < 5 * 60 { return nil }
         let urlTexto = "https://raw.githubusercontent.com/N3evin/AmiiboAPI"
             + "/master/images/icon_\(id.prefix(8))-\(id.dropFirst(8)).png"
@@ -420,14 +445,20 @@ enum AmiiboBase {
         do {
             var peticion = URLRequest(url: url)
             peticion.timeoutInterval = 15
-            let (datos, respuesta) = try await URLSession.shared
-                .data(for: peticion)
+            let (descargado, respuesta) = try await URLSession.shared
+                .download(for: peticion)
+            defer { try? FileManager.default.removeItem(at: descargado) }
+            let tamanoDescarga = (try? descargado.resourceValues(
+                forKeys: [.fileSizeKey]))?.fileSize ?? Int.max
+            guard tamanoDescarga <= 4 * 1024 * 1024,
+                  let datos = try? Data(contentsOf: descargado)
+            else { return nil }
             if let http = respuesta as? HTTPURLResponse,
                http.statusCode == 404 {
                 try? Data().write(to: sinFoto)
                 return nil
             }
-            guard datos.count <= 4 * 1024 * 1024,
+            guard esPNG(datos),
                   (respuesta as? HTTPURLResponse)?.statusCode == 200
             else { return nil }
             try? datos.write(to: archivo, options: .atomic)

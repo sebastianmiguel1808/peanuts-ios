@@ -148,29 +148,55 @@ pub fn instalar_kit(
     dest_dir: &Path,
     allow_tier2: bool,
 ) -> Result<String, PnkError> {
-    let probe_json = verificar_kit(pnk_path)?;
-    let probe: serde_json::Value =
-        serde_json::from_str(&probe_json).map_err(|e| PnkError::new("json", e.to_string()))?;
-    let missing: Vec<String> = probe
-        .get("missing")
-        .and_then(|m| m.as_array())
-        .map(|a| {
-            a.iter()
-                .filter_map(|v| v.as_str().map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default();
-    if !missing.is_empty() {
-        return Err(PnkError::new(
-            "needs_newer_app",
-            format!(
-                "this kit needs app features this app does not have: {}",
-                missing.join(", ")
-            ),
-        ));
-    }
-    let policy = trust::policy_for_kit_file(pnk_path)?;
-    install_kit_file(pnk_path, dest_dir, &policy, allow_tier2)
+    // Una sola lectura y una copia de trabajo junto al destino:
+    // verificar el archivo y luego instalarlo por ruta dejaba una
+    // ventana para que cambiara entre medias (otro kit, con otras
+    // funciones pedidas, instalado con el visto bueno del primero).
+    let bytes = trust::read_kit(pnk_path)?;
+    let padre = dest_dir
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(padre).map_err(|e| {
+        PnkError::new("io", format!("no se pudo preparar la instalación: {e}"))
+    })?;
+    static SECUENCIA: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+    let copia = padre.join(format!(
+        ".pnk-copia-{}-{}",
+        std::process::id(),
+        SECUENCIA.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let resultado = (|| {
+        std::fs::write(&copia, &bytes).map_err(|e| {
+            PnkError::new("io", format!("no se pudo preparar la instalación: {e}"))
+        })?;
+        let probe_json = verificar_kit(&copia)?;
+        let probe: serde_json::Value = serde_json::from_str(&probe_json)
+            .map_err(|e| PnkError::new("json", e.to_string()))?;
+        let missing: Vec<String> = probe
+            .get("missing")
+            .and_then(|m| m.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !missing.is_empty() {
+            return Err(PnkError::new(
+                "needs_newer_app",
+                format!(
+                    "este kit necesita funciones que esta app no tiene: {}",
+                    missing.join(", ")
+                ),
+            ));
+        }
+        let policy = trust::policy_for_kit_bytes(&bytes);
+        install_kit_file(&copia, dest_dir, &policy, allow_tier2)
+    })();
+    let _ = std::fs::remove_file(&copia);
+    resultado
 }
 
 /// La instalación del original, con la política ya cortada para el kit.
@@ -262,7 +288,7 @@ fn verify_and_filter_feed_with_keys(
     if keys.is_empty() {
         return serde_json::json!({
             "ok": false,
-            "error": "no trusted feed signing keys are loaded",
+            "error": "no hay claves de confianza del feed cargadas",
             "signature_verified": false,
             "channel": "",
             "generated_at": "",
@@ -270,7 +296,8 @@ fn verify_and_filter_feed_with_keys(
         })
         .to_string();
     }
-    let mut last_err = "feed signature did not verify against any active trusted key".to_string();
+    let mut last_err =
+        "la firma del feed no verifica con ninguna clave de confianza activa".to_string();
     for key in keys {
         let res =
             feed::verify_and_evaluate_feed(feed_json, sig_hex, key, installed_json, &app_support());
@@ -278,7 +305,7 @@ fn verify_and_filter_feed_with_keys(
             return serde_json::to_string(&res).unwrap_or_else(|e| {
                 serde_json::json!({
                     "ok": false,
-                    "error": format!("serialization failed: {e}"),
+                    "error": format!("no se pudo escribir la respuesta: {e}"),
                     "signature_verified": false,
                     "channel": "",
                     "generated_at": "",

@@ -532,7 +532,7 @@ enum FeedKits {
             do { try fm.moveItem(at: destino, to: respaldo) } catch {
                 try? fm.removeItem(at: temporal)
                 throw ErrorFeed.mensaje(
-                    "No se pudo dejar el kit en su sitio: \(error.localizedDescription)")
+                    "No se pudo dejar el kit en su sitio: \(motivoErrorArchivo(error))")
             }
         }
         do {
@@ -541,7 +541,7 @@ enum FeedKits {
             if habiaAnterior { try? fm.moveItem(at: respaldo, to: destino) }
             try? fm.removeItem(at: temporal)
             throw ErrorFeed.mensaje(
-                "No se pudo dejar el kit en su sitio: \(error.localizedDescription)")
+                "No se pudo dejar el kit en su sitio: \(motivoErrorArchivo(error))")
         }
         try? fm.removeItem(at: respaldo)
         // El .pnk, junto a los importados a mano: es el que el
@@ -563,7 +563,7 @@ enum FeedKits {
         } catch {
             try? fm.removeItem(at: copiaTemporal)
             throw ErrorFeed.mensaje(
-                "No se pudo guardar el kit en la app: \(error.localizedDescription)")
+                "No se pudo guardar el kit en la app: \(motivoErrorArchivo(error))")
         }
         try? fm.removeItem(at: preparado.archivo)
         return archivoFinal
@@ -608,7 +608,7 @@ enum FeedKits {
         switch error {
         case ErrorFeed.mensaje(let mensaje): return mensaje
         case ErrorFeed.http(let codigo): return "El servidor respondió \(codigo)."
-        default: return (error as NSError).localizedDescription
+        default: return motivoErrorArchivo(error)
         }
     }
 

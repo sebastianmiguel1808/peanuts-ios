@@ -26,17 +26,28 @@ struct ElementoTactil: Codable, Equatable, Identifiable {
     // por un campo nuevo que aún no traía.
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        let idDecodificado = try c.decodeIfPresent(String.self, forKey: .id)
+        let idDecodificado = c.decodeTolerante(String.self, forKey: .id)
             ?? UUID().uuidString
         id = idDecodificado
-        etiqueta = try c.decodeIfPresent(String.self, forKey: .etiqueta)
+        etiqueta = c.decodeTolerante(String.self, forKey: .etiqueta)
             ?? idDecodificado
-        x = try c.decodeIfPresent(Double.self, forKey: .x) ?? 0.5
-        y = try c.decodeIfPresent(Double.self, forKey: .y) ?? 0.5
-        escala = try c.decodeIfPresent(Double.self, forKey: .escala) ?? 1.0
-        visible = try c.decodeIfPresent(Bool.self, forKey: .visible) ?? true
-        opacidad = try c.decodeIfPresent(Double.self, forKey: .opacidad) ?? 1.0
-        color = try c.decodeIfPresent(String.self, forKey: .color) ?? "Blanco"
+        // En los rangos del editor: un valor guardado fuera
+        // (importado o de otra versión) dejaba el botón
+        // fuera de pantalla o con tamaño imposible.
+        x = min(0.98, max(0.02,
+            c.decodeTolerante(Double.self, forKey: .x) ?? 0.5))
+        y = min(0.96, max(0.04,
+            c.decodeTolerante(Double.self, forKey: .y) ?? 0.5))
+        escala = min(4, max(0.5,
+            c.decodeTolerante(Double.self, forKey: .escala) ?? 1.0))
+        visible = c.decodeTolerante(Bool.self, forKey: .visible) ?? true
+        opacidad = min(1, max(0.2,
+            c.decodeTolerante(Double.self, forKey: .opacidad) ?? 1.0))
+        color = opcionValida(
+            c.decodeTolerante(String.self, forKey: .color)
+                ?? "Blanco",
+            en: ["Blanco", "Amarillo", "Verde", "Azul", "Rosa"],
+            defecto: "Blanco")
     }
 }
 
@@ -92,31 +103,56 @@ struct DisposicionTactil: Codable, Equatable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         var elementosDecodificados =
-            try c.decodeIfPresent([ElementoTactil].self, forKey: .elementos)
+            c.decodeTolerante([ElementoTactil].self, forKey: .elementos)
             ?? DisposicionTactil.elementosPorDefecto
         for defecto in DisposicionTactil.elementosPorDefecto
         where !elementosDecodificados.contains(where: { $0.id == defecto.id }) {
             elementosDecodificados.append(defecto)
         }
-        elementos = elementosDecodificados
-        opacidadGlobal = try c.decodeIfPresent(Double.self, forKey: .opacidadGlobal) ?? 0.85
-        vibracion = try c.decodeIfPresent(Bool.self, forKey: .vibracion) ?? true
-        fuerzaVibracion = try c.decodeIfPresent(Double.self, forKey: .fuerzaVibracion) ?? 0.6
-        crucetaSeparada = try c.decodeIfPresent(Bool.self, forKey: .crucetaSeparada) ?? false
-        sticksNacenBajoPulgar = try c.decodeIfPresent(Bool.self, forKey: .sticksNacenBajoPulgar) ?? false
-        stickDerechoCamara = try c.decodeIfPresent(Bool.self, forKey: .stickDerechoCamara) ?? false
-        invertirStickDerecho = try c.decodeIfPresent(Bool.self, forKey: .invertirStickDerecho) ?? false
-        sensibilidadDeslizar = try c.decodeIfPresent(Double.self, forKey: .sensibilidadDeslizar) ?? 1.0
-        ocultarTrasSegundos = try c.decodeIfPresent(Int.self, forKey: .ocultarTrasSegundos) ?? 0
-        botonMostrarOcultar = try c.decodeIfPresent(Bool.self, forKey: .botonMostrarOcultar) ?? true
-        rejilla = try c.decodeIfPresent(Bool.self, forKey: .rejilla) ?? true
-        snap = try c.decodeIfPresent(Bool.self, forKey: .snap) ?? true
-        espaciado = try c.decodeIfPresent(Double.self, forKey: .espaciado) ?? 1.0
-        desplazamientoX = try c.decodeIfPresent(Double.self, forKey: .desplazamientoX) ?? 0
-        desplazamientoY = try c.decodeIfPresent(Double.self, forKey: .desplazamientoY) ?? 0
-        skin = try c.decodeIfPresent(String.self, forKey: .skin) ?? "Plano"
-        fondoEditor = try c.decodeIfPresent(String.self, forKey: .fondoEditor) ?? "Oscuro"
-        botonesCombinados = try c.decodeIfPresent([String].self, forKey: .botonesCombinados) ?? []
+        elementos = sinDuplicados(elementosDecodificados)
+        opacidadGlobal = min(1, max(0.2,
+            c.decodeTolerante(Double.self, forKey: .opacidadGlobal)
+                ?? 0.85))
+        vibracion = c.decodeTolerante(Bool.self, forKey: .vibracion) ?? true
+        fuerzaVibracion = min(1, max(0,
+            c.decodeTolerante(Double.self, forKey: .fuerzaVibracion)
+                ?? 0.6))
+        crucetaSeparada = c.decodeTolerante(Bool.self, forKey: .crucetaSeparada) ?? false
+        sticksNacenBajoPulgar = c.decodeTolerante(Bool.self, forKey: .sticksNacenBajoPulgar) ?? false
+        stickDerechoCamara = c.decodeTolerante(Bool.self, forKey: .stickDerechoCamara) ?? false
+        invertirStickDerecho = c.decodeTolerante(Bool.self, forKey: .invertirStickDerecho) ?? false
+        // Sin clamp, una sensibilidad enorme importada daba
+        // un eje NaN en modo cámara y Int32(NaN) crasheaba.
+        sensibilidadDeslizar = min(2, max(0.25,
+            c.decodeTolerante(Double.self,
+                              forKey: .sensibilidadDeslizar) ?? 1.0))
+        let ocultarGuardado = c.decodeTolerante(
+            Int.self, forKey: .ocultarTrasSegundos) ?? 0
+        ocultarTrasSegundos = [0, 3, 5, 10].contains(ocultarGuardado)
+            ? ocultarGuardado : 0
+        botonMostrarOcultar = c.decodeTolerante(Bool.self, forKey: .botonMostrarOcultar) ?? true
+        rejilla = c.decodeTolerante(Bool.self, forKey: .rejilla) ?? true
+        snap = c.decodeTolerante(Bool.self, forKey: .snap) ?? true
+        espaciado = min(1.4, max(0.7,
+            c.decodeTolerante(Double.self, forKey: .espaciado)
+                ?? 1.0))
+        desplazamientoX = min(1, max(-1,
+            c.decodeTolerante(Double.self, forKey: .desplazamientoX)
+                ?? 0))
+        desplazamientoY = min(1, max(-1,
+            c.decodeTolerante(Double.self, forKey: .desplazamientoY)
+                ?? 0))
+        skin = opcionValida(
+            c.decodeTolerante(String.self, forKey: .skin) ?? "Plano",
+            en: ["Plano", "Negrita"], defecto: "Plano")
+        fondoEditor = opcionValida(
+            c.decodeTolerante(String.self, forKey: .fondoEditor)
+                ?? "Oscuro",
+            en: ["Oscuro", "Último juego", "Foto propia"],
+            defecto: "Oscuro")
+        botonesCombinados = sinDuplicados(
+            c.decodeTolerante([String].self,
+                              forKey: .botonesCombinados) ?? [])
     }
 
     /// Nombre visible de un elemento, en español: los id
@@ -159,11 +195,11 @@ struct Usuario: Codable, Equatable, Identifiable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
-        nombre = try c.decodeIfPresent(String.self, forKey: .nombre) ?? "Jugador 1"
-        color = try c.decodeIfPresent(String.self, forKey: .color) ?? "Ámbar"
-        miiID = try c.decodeIfPresent(String.self, forKey: .miiID)
-        tieneFoto = try c.decodeIfPresent(Bool.self, forKey: .tieneFoto) ?? false
+        id = c.decodeTolerante(String.self, forKey: .id) ?? UUID().uuidString
+        nombre = c.decodeTolerante(String.self, forKey: .nombre) ?? "Jugador 1"
+        color = c.decodeTolerante(String.self, forKey: .color) ?? "Ámbar"
+        miiID = c.decodeTolerante(String.self, forKey: .miiID)
+        tieneFoto = c.decodeTolerante(Bool.self, forKey: .tieneFoto) ?? false
     }
 }
 
@@ -202,10 +238,10 @@ extension Usuario {
     /// 32 bytes UTF-8 como mucho, cortado por carácter.
     /// Vacío queda vacío: quien crea o renombra lo rechaza.
     static func nombreLimpio(_ texto: String) -> String {
-        var limpio = texto
-            .replacingOccurrences(of: "\n", with: " ")
-            .replacingOccurrences(of: "\t", with: " ")
-            .trimmingCharacters(in: .whitespaces)
+        var limpio = texto.unicodeScalars.map {
+            CharacterSet.controlCharacters.contains($0)
+                ? " " : String($0)
+        }.joined().trimmingCharacters(in: .whitespaces)
         while limpio.utf8.count > 32, !limpio.isEmpty {
             limpio.removeLast()
         }
@@ -267,23 +303,26 @@ struct Mii: Codable, Equatable, Identifiable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
-        nombre = try c.decodeIfPresent(String.self, forKey: .nombre) ?? "Mii"
-        piel = try c.decodeIfPresent(String.self, forKey: .piel) ?? "Clara"
-        peloEstilo = try c.decodeIfPresent(String.self, forKey: .peloEstilo) ?? "Corto"
-        peloColor = try c.decodeIfPresent(String.self, forKey: .peloColor) ?? "Negro"
-        ojos = try c.decodeIfPresent(String.self, forKey: .ojos) ?? "Normales"
-        cejas = try c.decodeIfPresent(String.self, forKey: .cejas) ?? "Normales"
-        nariz = try c.decodeIfPresent(String.self, forKey: .nariz) ?? "Normal"
-        boca = try c.decodeIfPresent(String.self, forKey: .boca) ?? "Sonrisa"
-        gafas = try c.decodeIfPresent(String.self, forKey: .gafas) ?? "Sin gafas"
-        barba = try c.decodeIfPresent(String.self, forKey: .barba) ?? "Sin barba"
-        altura = try c.decodeIfPresent(Double.self, forKey: .altura) ?? 0.5
-        complexion = try c.decodeIfPresent(Double.self, forKey: .complexion) ?? 0.5
-        colorFavorito = Usuario.colorValido(try c.decodeIfPresent(String.self, forKey: .colorFavorito) ?? "Ámbar")
-        origen = try c.decodeIfPresent(String.self, forKey: .origen) ?? "Creado aquí"
-        createID = try c.decodeIfPresent(String.self, forKey: .createID) ?? ""
-        campos = try c.decodeIfPresent([String: Int].self, forKey: .campos) ?? [:]
+        id = c.decodeTolerante(String.self, forKey: .id) ?? UUID().uuidString
+        nombre = c.decodeTolerante(String.self, forKey: .nombre) ?? "Mii"
+        piel = c.decodeTolerante(String.self, forKey: .piel) ?? "Clara"
+        peloEstilo = c.decodeTolerante(String.self, forKey: .peloEstilo) ?? "Corto"
+        peloColor = c.decodeTolerante(String.self, forKey: .peloColor) ?? "Negro"
+        ojos = c.decodeTolerante(String.self, forKey: .ojos) ?? "Normales"
+        cejas = c.decodeTolerante(String.self, forKey: .cejas) ?? "Normales"
+        nariz = c.decodeTolerante(String.self, forKey: .nariz) ?? "Normal"
+        boca = c.decodeTolerante(String.self, forKey: .boca) ?? "Sonrisa"
+        gafas = c.decodeTolerante(String.self, forKey: .gafas) ?? "Sin gafas"
+        barba = c.decodeTolerante(String.self, forKey: .barba) ?? "Sin barba"
+        altura = min(1, max(0,
+            c.decodeTolerante(Double.self, forKey: .altura) ?? 0.5))
+        complexion = min(1, max(0,
+            c.decodeTolerante(Double.self, forKey: .complexion)
+                ?? 0.5))
+        colorFavorito = Usuario.colorValido(c.decodeTolerante(String.self, forKey: .colorFavorito) ?? "Ámbar")
+        origen = c.decodeTolerante(String.self, forKey: .origen) ?? "Creado aquí"
+        createID = c.decodeTolerante(String.self, forKey: .createID) ?? ""
+        campos = c.decodeTolerante([String: Int].self, forKey: .campos) ?? [:]
     }
 }
 
@@ -319,17 +358,17 @@ struct AmiiboVirtual: Codable, Equatable, Identifiable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
-        nombre = try c.decodeIfPresent(String.self, forKey: .nombre) ?? "amiibo"
-        serie = try c.decodeIfPresent(String.self, forKey: .serie) ?? ""
-        origen = try c.decodeIfPresent(String.self, forKey: .origen) ?? "Por nombre"
-        nombreArchivo = try c.decodeIfPresent(String.self, forKey: .nombreArchivo)
-        bookmark = try c.decodeIfPresent(Data.self, forKey: .bookmark)
-        tieneFoto = try c.decodeIfPresent(Bool.self, forKey: .tieneFoto) ?? false
-        amiiboID = try c.decodeIfPresent(String.self, forKey: .amiiboID)
-        uid = try c.decodeIfPresent(String.self, forKey: .uid)
-        areaAccess = try c.decodeIfPresent(String.self, forKey: .areaAccess)
-        areaHex = try c.decodeIfPresent(String.self, forKey: .areaHex)
+        id = c.decodeTolerante(String.self, forKey: .id) ?? UUID().uuidString
+        nombre = c.decodeTolerante(String.self, forKey: .nombre) ?? "amiibo"
+        serie = c.decodeTolerante(String.self, forKey: .serie) ?? ""
+        origen = c.decodeTolerante(String.self, forKey: .origen) ?? "Por nombre"
+        nombreArchivo = c.decodeTolerante(String.self, forKey: .nombreArchivo)
+        bookmark = c.decodeTolerante(Data.self, forKey: .bookmark)
+        tieneFoto = c.decodeTolerante(Bool.self, forKey: .tieneFoto) ?? false
+        amiiboID = c.decodeTolerante(String.self, forKey: .amiiboID)
+        uid = c.decodeTolerante(String.self, forKey: .uid)
+        areaAccess = c.decodeTolerante(String.self, forKey: .areaAccess)
+        areaHex = c.decodeTolerante(String.self, forKey: .areaHex)
     }
 }
 
@@ -363,16 +402,17 @@ struct CopiaPartida: Codable, Equatable, Identifiable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
-        juegoID = try c.decodeIfPresent(String.self, forKey: .juegoID) ?? ""
-        usuarioID = try c.decodeIfPresent(String.self, forKey: .usuarioID) ?? ""
-        fecha = try c.decodeIfPresent(Date.self, forKey: .fecha) ?? Date()
-        nombre = try c.decodeIfPresent(String.self, forKey: .nombre) ?? "Copia"
-        origen = try c.decodeIfPresent(String.self, forKey: .origen) ?? "Importada"
-        nombreArchivo = try c.decodeIfPresent(String.self, forKey: .nombreArchivo)
-        bookmark = try c.decodeIfPresent(Data.self, forKey: .bookmark)
-        tamanoBytes = try c.decodeIfPresent(Int.self, forKey: .tamanoBytes)
-        restauradaEl = try c.decodeIfPresent(Date.self, forKey: .restauradaEl)
+        id = c.decodeTolerante(String.self, forKey: .id) ?? UUID().uuidString
+        juegoID = c.decodeTolerante(String.self, forKey: .juegoID) ?? ""
+        usuarioID = c.decodeTolerante(String.self, forKey: .usuarioID) ?? ""
+        fecha = c.decodeTolerante(Date.self, forKey: .fecha) ?? Date()
+        nombre = c.decodeTolerante(String.self, forKey: .nombre) ?? "Copia"
+        origen = c.decodeTolerante(String.self, forKey: .origen) ?? "Importada"
+        nombreArchivo = c.decodeTolerante(String.self, forKey: .nombreArchivo)
+        bookmark = c.decodeTolerante(Data.self, forKey: .bookmark)
+        tamanoBytes = c.decodeTolerante(Int.self, forKey: .tamanoBytes)
+            .map { max(0, $0) }
+        restauradaEl = c.decodeTolerante(Date.self, forKey: .restauradaEl)
     }
 }
 
@@ -405,17 +445,17 @@ struct ModJuego: Codable, Equatable, Identifiable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
-        juegoID = try c.decodeIfPresent(String.self, forKey: .juegoID) ?? ""
-        nombre = try c.decodeIfPresent(String.self, forKey: .nombre) ?? "Mod"
-        tipo = try c.decodeIfPresent(String.self, forKey: .tipo) ?? "Carpeta"
-        activado = try c.decodeIfPresent(Bool.self, forKey: .activado) ?? true
-        nombreArchivo = try c.decodeIfPresent(String.self, forKey: .nombreArchivo)
-        bookmark = try c.decodeIfPresent(Data.self, forKey: .bookmark)
-        disposicion = try c.decodeIfPresent(String.self, forKey: .disposicion)
-        kitPort = try c.decodeIfPresent(String.self, forKey: .kitPort)
-        kitVersion = try c.decodeIfPresent(String.self, forKey: .kitVersion)
-        catalogoID = try c.decodeIfPresent(String.self, forKey: .catalogoID)
+        id = c.decodeTolerante(String.self, forKey: .id) ?? UUID().uuidString
+        juegoID = c.decodeTolerante(String.self, forKey: .juegoID) ?? ""
+        nombre = c.decodeTolerante(String.self, forKey: .nombre) ?? "Mod"
+        tipo = c.decodeTolerante(String.self, forKey: .tipo) ?? "Carpeta"
+        activado = c.decodeTolerante(Bool.self, forKey: .activado) ?? true
+        nombreArchivo = c.decodeTolerante(String.self, forKey: .nombreArchivo)
+        bookmark = c.decodeTolerante(Data.self, forKey: .bookmark)
+        disposicion = c.decodeTolerante(String.self, forKey: .disposicion)
+        kitPort = c.decodeTolerante(String.self, forKey: .kitPort)
+        kitVersion = c.decodeTolerante(String.self, forKey: .kitVersion)
+        catalogoID = c.decodeTolerante(String.self, forKey: .catalogoID)
     }
 }
 
@@ -439,13 +479,13 @@ struct TrucoJuego: Codable, Equatable, Identifiable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
-        juegoID = try c.decodeIfPresent(String.self, forKey: .juegoID) ?? ""
-        nombre = try c.decodeIfPresent(String.self, forKey: .nombre) ?? "Truco"
-        activado = try c.decodeIfPresent(Bool.self, forKey: .activado) ?? false
-        valorNumerico = try c.decodeIfPresent(String.self, forKey: .valorNumerico) ?? ""
-        nombreArchivo = try c.decodeIfPresent(String.self, forKey: .nombreArchivo)
-        codigo = try c.decodeIfPresent(String.self, forKey: .codigo)
+        id = c.decodeTolerante(String.self, forKey: .id) ?? UUID().uuidString
+        juegoID = c.decodeTolerante(String.self, forKey: .juegoID) ?? ""
+        nombre = c.decodeTolerante(String.self, forKey: .nombre) ?? "Truco"
+        activado = c.decodeTolerante(Bool.self, forKey: .activado) ?? false
+        valorNumerico = c.decodeTolerante(String.self, forKey: .valorNumerico) ?? ""
+        nombreArchivo = c.decodeTolerante(String.self, forKey: .nombreArchivo)
+        codigo = c.decodeTolerante(String.self, forKey: .codigo)
     }
 }
 
@@ -478,15 +518,15 @@ struct AjustesLocal: Codable, Equatable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        nombreSala = try c.decodeIfPresent(String.self, forKey: .nombreSala) ?? "Sala de Peanuts"
-        idJugador = try c.decodeIfPresent(String.self, forKey: .idJugador) ?? ""
-        maxJugadores = try c.decodeIfPresent(Int.self, forKey: .maxJugadores) ?? 8
-        relojDelAnfitrion = try c.decodeIfPresent(Bool.self, forKey: .relojDelAnfitrion) ?? true
-        paquetesGrandesPorSala = try c.decodeIfPresent(Bool.self, forKey: .paquetesGrandesPorSala) ?? true
+        nombreSala = c.decodeTolerante(String.self, forKey: .nombreSala) ?? "Sala de Peanuts"
+        idJugador = c.decodeTolerante(String.self, forKey: .idJugador) ?? ""
+        maxJugadores = c.decodeTolerante(Int.self, forKey: .maxJugadores) ?? 8
+        relojDelAnfitrion = c.decodeTolerante(Bool.self, forKey: .relojDelAnfitrion) ?? true
+        paquetesGrandesPorSala = c.decodeTolerante(Bool.self, forKey: .paquetesGrandesPorSala) ?? true
         salaPreparada = false
-        codigoUnion = try c.decodeIfPresent(String.self, forKey: .codigoUnion) ?? ""
-        rol = try c.decodeIfPresent(String.self, forKey: .rol) ?? "anfitrion"
-        endpointUnion = try c.decodeIfPresent(String.self, forKey: .endpointUnion) ?? ""
+        codigoUnion = c.decodeTolerante(String.self, forKey: .codigoUnion) ?? ""
+        rol = c.decodeTolerante(String.self, forKey: .rol) ?? "anfitrion"
+        endpointUnion = c.decodeTolerante(String.self, forKey: .endpointUnion) ?? ""
     }
 }
 
@@ -517,21 +557,71 @@ struct EstadoSuperficie: Codable, Equatable {
     // Tolerante a campos nuevos, como el resto del estado guardado.
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        disposicionGlobal = try c.decodeIfPresent(DisposicionTactil.self, forKey: .disposicionGlobal) ?? DisposicionTactil()
-        disposicionesPorJuego = try c.decodeIfPresent([String: DisposicionTactil].self, forKey: .disposicionesPorJuego) ?? [:]
-        usuarios = try c.decodeIfPresent([Usuario].self, forKey: .usuarios) ?? [Usuario(nombre: "Jugador 1")]
-        usuarioActivoID = try c.decodeIfPresent(String.self, forKey: .usuarioActivoID)
-        usuarioPorJuego = try c.decodeIfPresent([String: String].self, forKey: .usuarioPorJuego) ?? [:]
-        preguntarQuienJuega = try c.decodeIfPresent(Bool.self, forKey: .preguntarQuienJuega) ?? false
-        miis = try c.decodeIfPresent([Mii].self, forKey: .miis) ?? []
-        amiibos = try c.decodeIfPresent([AmiiboVirtual].self, forKey: .amiibos) ?? []
-        amiiboPorJuego = try c.decodeIfPresent([String: String].self, forKey: .amiiboPorJuego) ?? [:]
+        disposicionGlobal = c.decodeTolerante(DisposicionTactil.self, forKey: .disposicionGlobal) ?? DisposicionTactil()
+        disposicionesPorJuego = c.decodeTolerante([String: DisposicionTactil].self, forKey: .disposicionesPorJuego) ?? [:]
+        // Máximo 8 y nunca cero: sin primer usuario no hay
+        // partida ni «¿Quién juega?» que valga.
+        let usuariosGuardados = sinDuplicados(
+            c.decodeTolerante([Usuario].self, forKey: .usuarios)
+                ?? [Usuario(nombre: "Jugador 1")])
+        usuarios = usuariosGuardados.isEmpty
+            ? [Usuario(nombre: "Jugador 1")]
+            : Array(usuariosGuardados.prefix(8))
+        usuarioActivoID = c.decodeTolerante(String.self, forKey: .usuarioActivoID)
+        usuarioPorJuego = c.decodeTolerante([String: String].self, forKey: .usuarioPorJuego) ?? [:]
+        preguntarQuienJuega = c.decodeTolerante(Bool.self, forKey: .preguntarQuienJuega) ?? false
+        miis = Array(sinDuplicados(
+            c.decodeTolerante([Mii].self, forKey: .miis) ?? [])
+            .prefix(100))
+        amiibos = sinDuplicados(
+            c.decodeTolerante([AmiiboVirtual].self, forKey: .amiibos) ?? [])
+        amiiboPorJuego = c.decodeTolerante([String: String].self, forKey: .amiiboPorJuego) ?? [:]
         amiiboCuando = min(2, max(0,
-            try c.decodeIfPresent(Int.self, forKey: .amiiboCuando) ?? 0))
-        copiasPartida = try c.decodeIfPresent([CopiaPartida].self, forKey: .copiasPartida) ?? []
-        mods = try c.decodeIfPresent([ModJuego].self, forKey: .mods) ?? []
-        trucos = try c.decodeIfPresent([TrucoJuego].self, forKey: .trucos) ?? []
-        local = try c.decodeIfPresent(AjustesLocal.self, forKey: .local) ?? AjustesLocal()
+            c.decodeTolerante(Int.self, forKey: .amiiboCuando) ?? 0))
+        copiasPartida = sinDuplicados(
+            c.decodeTolerante([CopiaPartida].self, forKey: .copiasPartida) ?? [])
+        mods = sinDuplicados(
+            c.decodeTolerante([ModJuego].self, forKey: .mods) ?? [])
+        trucos = sinDuplicados(
+            c.decodeTolerante([TrucoJuego].self, forKey: .trucos) ?? [])
+        local = c.decodeTolerante(AjustesLocal.self, forKey: .local) ?? AjustesLocal()
+        // Saneado de datos viejos que sinDuplicados no cubre:
+        // nombres con controles, referencias a usuarios o
+        // amiibo que ya no están, create ID de Mii repetido
+        // (la base del motor lo listaba dos veces) y hex de
+        // amiibo en mayúsculas (su carpeta propia es la
+        // misma y la colección lo duplicaba al reimportar).
+        for i in usuarios.indices {
+            let limpio = Usuario.nombreLimpio(usuarios[i].nombre)
+            usuarios[i].nombre = limpio.isEmpty
+                ? "Jugador \(i + 1)" : limpio
+            usuarios[i].color = Usuario.colorValido(usuarios[i].color)
+        }
+        let idsUsuarios = Set(usuarios.map(\.id))
+        usuarioPorJuego = usuarioPorJuego.filter {
+            idsUsuarios.contains($0.value)
+        }
+        var createIDs: Set<String> = []
+        miis = miis.filter { mii in
+            let create = mii.createID.lowercased()
+            return create.isEmpty || createIDs.insert(create).inserted
+        }
+        for i in miis.indices {
+            miis[i].altura = min(1, max(0,
+                miis[i].altura.isFinite ? miis[i].altura : 0.5))
+            miis[i].complexion = min(1, max(0,
+                miis[i].complexion.isFinite ? miis[i].complexion : 0.5))
+        }
+        for i in amiibos.indices {
+            amiibos[i].amiiboID = amiibos[i].amiiboID?.lowercased()
+            amiibos[i].uid = amiibos[i].uid?.lowercased()
+            amiibos[i].areaAccess = amiibos[i].areaAccess?.lowercased()
+            amiibos[i].areaHex = amiibos[i].areaHex?.lowercased()
+        }
+        let idsAmiibos = Set(amiibos.map(\.id))
+        amiiboPorJuego = amiiboPorJuego.filter {
+            idsAmiibos.contains($0.value)
+        }
     }
 
     func usuarioActivo(paraJuego juegoID: String? = nil) -> Usuario? {
@@ -605,9 +695,8 @@ enum TamanoImagen {
 }
 
 /// Panel companion sobre el juego: fracción de alto que
-/// ocupa (0,25–0,7; 0,38 por defecto). La vista previa la
-/// aplica; el panel sobre el juego real aún no la lee y la
-/// fila de Pantallas lo declara.
+/// ocupa (0,25–0,7; 0,38 por defecto). La aplican la vista
+/// previa y el panel sobre el juego real.
 enum PanelCompanionSuperficie {
     static func fraccionValida(_ valor: Double) -> Double {
         min(0.7, max(0.25, valor))

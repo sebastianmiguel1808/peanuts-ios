@@ -94,9 +94,18 @@ int plat_mem_read(uint64_t addr, void *out, size_t len) {
     return (kr == KERN_SUCCESS && got == len) ? 0 : -1;
 }
 int plat_mem_write(uint64_t addr, const void *src, size_t len) {
-    kern_return_t kr = vm_write(mach_task_self(), (vm_address_t)addr,
-                                (vm_offset_t)src, (mach_msg_type_number_t)len);
-    return kr == KERN_SUCCESS ? 0 : -1;
+    /* mach_msg_type_number_t es de 32 bits: un len > 4 GiB se truncaba
+     * y escribía solo el resto módulo 2^32 diciendo éxito. Por trozos. */
+    const uint8_t *p = src;
+    while (len) {
+        mach_msg_type_number_t trozo =
+            len > 0x40000000u ? 0x40000000u : (mach_msg_type_number_t)len;
+        kern_return_t kr = vm_write(mach_task_self(), (vm_address_t)addr,
+                                    (vm_offset_t)p, trozo);
+        if (kr != KERN_SUCCESS) return -1;
+        addr += trozo; p += trozo; len -= trozo;
+    }
+    return 0;
 }
 int plat_mem_region(uint64_t addr, uint64_t *start, uint64_t *size, int *prot) {
     vm_address_t a = (vm_address_t)addr; vm_size_t n = 0;
@@ -136,8 +145,17 @@ int plat_mem_alias_at(void *at, void *addr, size_t len) {
                                      (vm_address_t)addr, FALSE, &cur, &max,
                                      VM_INHERIT_NONE);
     if (kr != KERN_SUCCESS) return -1;
-    return vm_protect(mach_task_self(), dst, (vm_size_t)len, FALSE,
-                           VM_PROT_READ | VM_PROT_WRITE) == KERN_SUCCESS ? 0 : -1;
+    if (vm_protect(mach_task_self(), dst, (vm_size_t)len, FALSE,
+                   VM_PROT_READ | VM_PROT_WRITE) != KERN_SUCCESS) {
+        /* El remap con OVERWRITE ya destruyó el mapeo anterior: dejar
+         * el alias puesto tras decir «falló» hacía que el llamante
+         * (que suelta el rango al fallar, hle_svc process_view)
+         * creyera el destino libre mientras seguía aliasando el
+         * módulo. Se desmapea: hueco que faulta, no alias silencioso. */
+        vm_deallocate(mach_task_self(), dst, (vm_size_t)len);
+        return -1;
+    }
+    return 0;
 }
 void *plat_mem_reserve_shared(size_t size) {
     void *p = mmap(NULL, size, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
@@ -151,7 +169,13 @@ void *plat_mem_reserve(size_t size) {
     vm_address_t a = 0;
     if (vm_allocate(mach_task_self(), &a, (vm_size_t)size,
                          VM_FLAGS_ANYWHERE) != KERN_SUCCESS) return NULL;
-    vm_protect(mach_task_self(), a, (vm_size_t)size, FALSE, VM_PROT_NONE);
+    /* Sin comprobar, un vm_protect denegado devolvía memoria RW donde
+     * el llamante espera una reserva inaccesible (guardia): mejor NULL. */
+    if (vm_protect(mach_task_self(), a, (vm_size_t)size, FALSE,
+                   VM_PROT_NONE) != KERN_SUCCESS) {
+        vm_deallocate(mach_task_self(), a, (vm_size_t)size);
+        return NULL;
+    }
     return (void *)a;
 }
 int64_t plat_footprint_bytes(void) {
@@ -171,7 +195,12 @@ plat_zone_t *plat_zone_create(const char *name) {
 }
 void *plat_zone_malloc(plat_zone_t *z, size_t n) { return z && z->z ? malloc_zone_malloc(z->z, n) : malloc(n); }
 void *plat_zone_memalign(plat_zone_t *z, size_t align, size_t n) {
-    return z && z->z ? malloc_zone_memalign(z->z, align, n) : aligned_alloc(align, n);
+    if (z && z->z) return malloc_zone_memalign(z->z, align, n);
+    /* aligned_alloc exige n múltiplo de align (UB si no, y la zona no
+     * lo exige): redondear el tamaño en la caída a malloc. */
+    if (align < sizeof(void *)) align = sizeof(void *);
+    size_t redondo = (n + align - 1) & ~(align - 1);
+    return aligned_alloc(align, redondo ? redondo : align);
 }
 void *plat_zone_realloc(plat_zone_t *z, void *p, size_t n) {
     return z && z->z ? malloc_zone_realloc(z->z, p, n) : realloc(p, n);
@@ -207,7 +236,14 @@ void plat_ptrmap_set(plat_ptrmap_t *m, const void *k, void *v) {
             free(m->k); free(m->v); m->k = nk; m->v = nv; m->cap = ncap; } else { free(nk); free(nv); }
     }
     size_t i = ptr_hash(k, m->cap);
-    while (m->k[i] && m->k[i] != k) i = (i + 1) & (m->cap - 1);
+    size_t vueltas = 0;
+    while (m->k[i] && m->k[i] != k && vueltas < m->cap) {
+        i = (i + 1) & (m->cap - 1);
+        vueltas++;
+    }
+    /* Tabla llena (el crecimiento falló por OOM y se siguió insertando):
+     * sin este tope el sondeo giraba para siempre con el mutex tomado. */
+    if (m->k[i] && m->k[i] != k) { pthread_mutex_unlock(&m->mu); return; }
     if (!m->k[i]) m->n++;
     m->k[i] = k; m->v[i] = v;
     pthread_mutex_unlock(&m->mu);
@@ -237,9 +273,11 @@ void plat_ptrmap_remove(plat_ptrmap_t *m, const void *k) {
  * del guest/host (TLS y TLR los libera thread.c por su propia clave). */
 static pthread_key_t g_slot_keys[PLAT_SLOT_N];
 static pthread_once_t g_slot_once = PTHREAD_ONCE_INIT;
+static _Atomic int g_slot_listos;
 static void slot_keys_make(void) {
     for (unsigned i = 0; i < PLAT_SLOT_N; i++)
         if (pthread_key_create(&g_slot_keys[i], NULL)) abort();
+    atomic_store_explicit(&g_slot_listos, 1, memory_order_release);
 }
 void plat_slots_init(void) { pthread_once(&g_slot_once, slot_keys_make); }
 uint64_t plat_slot_key_entry(unsigned slot) {
@@ -248,7 +286,9 @@ uint64_t plat_slot_key_entry(unsigned slot) {
 }
 void *plat_slot_value(unsigned slot) {
     if (slot >= PLAT_SLOT_N) return NULL;
-    plat_slots_init();
+    /* Sin pthread_once aquí: se anuncia segura en manejador de señal y
+     * pthread_once no lo es. Si nadie inicializó aún, no hay valor. */
+    if (!atomic_load_explicit(&g_slot_listos, memory_order_acquire)) return NULL;
     /* Lectura directa del array TSD, la misma que hace el código
      * reescrito: sin asignar y segura en manejador de señal. El bit bajo
      * de tpidrro_el0 es de la biblioteca (tsd_check de nxnative). */
@@ -267,11 +307,14 @@ void plat_slot_check(uint64_t k18_entry) {
      * La comprobación anterior solo comparaba el número consigo mismo. */
     plat_slots_init();
     if (!k18_entry || k18_entry != plat_slot_key_entry(PLAT_SLOT_K18)) abort();
+    /* Guardar y restaurar el valor previo: poner NULL al salir borraba
+     * el x18 que el hilo ya tuviera si el chequeo corría tras fijarlo. */
+    void *previo = pthread_getspecific(g_slot_keys[PLAT_SLOT_K18]);
     pthread_setspecific(g_slot_keys[PLAT_SLOT_K18], (void *)0x1234);
     uint64_t base;
     __asm__ volatile("mrs %0, tpidrro_el0" : "=r"(base));
     if (((uint64_t *)(uintptr_t)(base & ~7ull))[k18_entry / 8] != 0x1234) abort();
-    pthread_setspecific(g_slot_keys[PLAT_SLOT_K18], NULL);
+    pthread_setspecific(g_slot_keys[PLAT_SLOT_K18], previo);
 }
 
 /* ---- Hilos ---- */
@@ -367,7 +410,17 @@ plat_queue_t *plat_queue_create(const char *name) {
 void plat_queue_async(plat_queue_t *q, void (*fn)(void *), void *ctx) {
     if (q) dispatch_async_f(q->q, ctx, fn);
 }
-void plat_queue_drain(plat_queue_t *q) { if (q) dispatch_sync_f(q->q, NULL, (dispatch_function_t)plat_queue_drain); }
+void plat_queue_drain(plat_queue_t *q) {
+    if (!q) return;
+    /* dispatch_sync sobre la cola serial desde un trabajo de esa misma
+     * cola es deadlock seguro; dispatch_get_current_queue está
+     * deprecado pero sigue siendo la única forma de detectarlo. */
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    if (dispatch_get_current_queue() == q->q) return;
+#pragma clang diagnostic pop
+    dispatch_sync_f(q->q, NULL, (dispatch_function_t)plat_queue_drain);
+}
 void plat_after_ns(uint64_t ns, void (*fn)(void *), void *ctx) {
     dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, (int64_t)ns),
                      dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ctx, fn);
@@ -422,10 +475,21 @@ void plat_build_commit(char *out, size_t n) { (void)out; (void)n; }
 /* ---- SHA-256 ---- */
 void plat_sha256_init(plat_sha256_t *c) { CC_SHA256_Init((CC_SHA256_CTX *)c); }
 void plat_sha256_update(plat_sha256_t *c, const void *p, size_t n) {
-    CC_SHA256_Update((CC_SHA256_CTX *)c, p, (CC_LONG)n);
+    /* CC_LONG es de 32 bits: trocear para no hashear solo n mod 2^32. */
+    const uint8_t *b = p;
+    while (n) {
+        CC_LONG trozo = n > 0x40000000u ? 0x40000000u : (CC_LONG)n;
+        CC_SHA256_Update((CC_SHA256_CTX *)c, b, trozo);
+        b += trozo; n -= trozo;
+    }
 }
 void plat_sha256_final(uint8_t out[32], plat_sha256_t *c) { CC_SHA256_Final(out, (CC_SHA256_CTX *)c); }
-void plat_sha256(const void *p, size_t n, uint8_t out[32]) { CC_SHA256(p, (CC_LONG)n, out); }
+void plat_sha256(const void *p, size_t n, uint8_t out[32]) {
+    plat_sha256_t c;
+    plat_sha256_init(&c);
+    plat_sha256_update(&c, p, n);
+    plat_sha256_final(out, &c);
+}
 
 int plat_sort_stable(void *base, size_t n, size_t size, int (*cmp)(const void *, const void *)) {
     return mergesort(base, n, size, cmp);

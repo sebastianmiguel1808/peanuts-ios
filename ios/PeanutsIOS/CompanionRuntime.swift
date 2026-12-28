@@ -74,7 +74,17 @@ enum CompanionRuntime {
         for entrada in entradas where !entrada.nombre.hasSuffix("/") {
             // Duplicada: la huella comprobada sería la de una
             // y la instalada la otra (la última al extraer).
-            guard huellas[entrada.nombre] == nil else {
+            // También por mayúsculas, normalización Unicode
+            // y barra invertida: al extraer son la misma ruta.
+            let claveEntrada = entrada.nombre
+                .replacingOccurrences(of: "\\", with: "/")
+                .lowercased().precomposedStringWithCanonicalMapping
+            guard !huellas.keys.contains(where: {
+                $0.replacingOccurrences(of: "\\", with: "/")
+                    .lowercased()
+                    .precomposedStringWithCanonicalMapping
+                    == claveEntrada
+            }) else {
                 throw Rechazo.danado(
                     "trae \(entrada.nombre) dos veces")
             }
@@ -102,9 +112,26 @@ enum CompanionRuntime {
                            options: .regularExpression) != nil
                 ? t.uppercased() : nil
         }
-        let tituloPaquete = tituloValido(campo(packageJson, "title_id"))
+        // JSON de verdad para los campos: la regex cogía la
+        // primera clave que apareciera, también dentro de
+        // otro objeto o de una cadena, y el runtime lee otra.
+        guard let paqueteObj = objetoJSON(packageJson),
+              let manifiestoObj = objetoJSON(manifiesto) else {
+            throw Rechazo.danado("su package.json o su manifiesto "
+                + "no es JSON válido")
+        }
+        let tituloPaquete = tituloValido(
+            paqueteObj["title_id"] as? String)
         let tituloManifiesto = tituloValido(
             campo(String(manifiesto.prefix(4095)), "title_id"))
+        let tituloManifiestoEntero = tituloValido(
+            manifiestoObj["title_id"] as? String)
+        if let entero = tituloManifiestoEntero,
+           tituloManifiesto != entero {
+            throw Rechazo.danado(
+                "el title_id del manifiesto no está en sus "
+                + "primeros 4 KiB, donde lo busca el runtime")
+        }
         guard tituloPaquete != nil || tituloManifiesto != nil else {
             throw Rechazo.danado("no nombra ningún juego")
         }
@@ -135,7 +162,8 @@ enum CompanionRuntime {
                 }
             }
         }
-        let version = campo(packageJson, "version") ?? versionArchivo
+        let version = (paqueteObj["version"] as? String)
+            ?? versionArchivo
         guard let version,
               version.range(of: "^[0-9A-Za-z.\\-]{1,32}$",
                             options: .regularExpression) != nil,
@@ -146,26 +174,35 @@ enum CompanionRuntime {
         // carga (ver cabecera), pero un paquete dañado se rechaza
         // igual antes de guardarlo.
         var traeModulo = false
-        if let rango = manifiesto.range(
-                of: "\"android-arm64-v8a\"\\s*:\\s*\\{([^{}]*)\\}",
-                options: .regularExpression) {
+        if let bloque = buscarModuloAndroid(manifiestoObj) {
             traeModulo = true
-            let bloque = String(manifiesto[rango])
-            if let ruta = campo(bloque, "path"),
-               let quiere = campo(bloque, "sha256") {
-                guard let tiene = huellas["dualscreen/" + ruta] else {
-                    throw Rechazo.danado("falta \(ruta)")
-                }
-                guard tiene.lowercased() == quiere.lowercased() else {
-                    throw Rechazo.danado(
-                        "\(ruta) no coincide con su huella")
-                }
+            guard let ruta = bloque["path"] as? String,
+                  let quiere = bloque["sha256"] as? String,
+                  !ruta.hasPrefix("/"), !ruta.contains("\\"),
+                  !ruta.split(separator: "/").contains(".."),
+                  quiere.range(of: "^[0-9A-Fa-f]{64}$",
+                               options: .regularExpression) != nil
+            else {
+                throw Rechazo.danado(
+                    "su módulo Android no nombra ruta y huella")
+            }
+            guard let tiene = huellas["dualscreen/" + ruta] else {
+                throw Rechazo.danado("falta \(ruta)")
+            }
+            guard tiene.lowercased() == quiere.lowercased() else {
+                throw Rechazo.danado(
+                    "\(ruta) no coincide con su huella")
             }
         }
-        let minimo = max(numero(packageJson, "min_runtime"),
-                         numero(manifiesto, "min_runtime"))
+        guard let minimoPaquete = numeroJSON(
+                paqueteObj, "min_runtime"),
+              let minimoManifiesto = numeroJSON(
+                manifiestoObj, "min_runtime") else {
+            throw Rechazo.danado("su min_runtime no es un entero")
+        }
+        let minimo = max(minimoPaquete, minimoManifiesto)
         return Info(titleID: titleID, version: version,
-                    nombre: campo(packageJson, "name") ?? "",
+                    nombre: paqueteObj["name"] as? String ?? "",
                     paqueteArchivo: paqueteArchivo,
                     runtimeMinimo: minimo,
                     traeModuloAndroid: traeModulo)
@@ -206,6 +243,42 @@ enum CompanionRuntime {
               let r = Range(m.range(at: 1), in: json)
         else { return 0 }
         return Int(json[r]) ?? 0
+    }
+
+    private static func objetoJSON(_ texto: String)
+        -> [String: Any]? {
+        (try? JSONSerialization.jsonObject(
+            with: Data(texto.utf8))) as? [String: Any]
+    }
+
+    /// min_runtime entero o ausente (0); negativo, decimal,
+    /// cadena o booleano es paquete dañado, no «0».
+    private static func numeroJSON(_ objeto: [String: Any],
+                                   _ clave: String) -> Int? {
+        guard let valor = objeto[clave] else { return 0 }
+        guard let numero = valor as? NSNumber,
+              String(cString: numero.objCType) != "c" else {
+            return nil
+        }
+        let doble = numero.doubleValue
+        guard doble >= 0, doble <= 1_000_000,
+              doble == doble.rounded() else { return nil }
+        return Int(doble)
+    }
+
+    private static func buscarModuloAndroid(
+        _ objeto: [String: Any]) -> [String: Any]? {
+        if let bloque = objeto["android-arm64-v8a"]
+            as? [String: Any] {
+            return bloque
+        }
+        for valor in objeto.values {
+            if let hijo = valor as? [String: Any],
+               let bloque = buscarModuloAndroid(hijo) {
+                return bloque
+            }
+        }
+        return nil
     }
 
     // MARK: Catálogo (solo cuando el jugador lo pide)
@@ -354,6 +427,10 @@ enum CompanionRuntime {
         }
         let fm = FileManager.default
         let paquete = nombrePaquete(info)
+        guard PartidasJuegoView.componenteSeguro(paquete),
+              !paquete.hasPrefix(".") else {
+            throw Rechazo.danado("la carpeta del paquete no es válida")
+        }
         let activo = raiz.appendingPathComponent(paquete, isDirectory: true)
         let nuevo = raiz.appendingPathComponent(paquete + ".new",
                                                isDirectory: true)
@@ -404,10 +481,14 @@ enum CompanionRuntime {
                     try entrada.datos.write(to: destino, options: .atomic)
                 }
             }
-            let marca = "{\"version\": \"\(info.version)\", "
-                + "\"tag\": \"\(origen)\", \"verified\": "
-                + "\(verificado ? "true" : "false")}\n"
-            try Data(marca.utf8).write(
+            // JSON serializado: el origen (una URL del
+            // catálogo) con comillas inyectaba claves.
+            let marcaObj: [String: Any] = [
+                "version": info.version, "tag": origen,
+                "verified": verificado]
+            let marca = try JSONSerialization.data(
+                withJSONObject: marcaObj, options: [.sortedKeys])
+            try marca.write(
                 to: nuevo.appendingPathComponent("installed.json"),
                 options: .atomic)
         } catch {
@@ -429,7 +510,14 @@ enum CompanionRuntime {
             throw Rechazo.danado("no se pudo activar el paquete")
         }
         if fm.fileExists(atPath: viejo.path) {
-            let versionVieja = versionInstalada(en: viejo) ?? "anterior"
+            // La versión archivada nombra una carpeta: una
+            // guardada con «../../» borraba fuera del archivo
+            // al hacer removeItem del destino.
+            let cruda = versionInstalada(en: viejo) ?? "anterior"
+            let versionVieja = cruda.range(
+                of: "^[0-9A-Za-z.\\-]{1,32}$",
+                options: .regularExpression) != nil
+                && !cruda.contains("..") ? cruda : "anterior"
             let archivo = raiz
                 .appendingPathComponent(".peanuts-versions/\(paquete)",
                                         isDirectory: true)
@@ -458,8 +546,43 @@ enum CompanionRuntime {
     /// instaló fuera de esta pantalla, esto lo dice tal cual.
     static func instaladoEnDisco(titleID: String)
         -> InstaladoEnDisco? {
-        guard let raiz = raizInstalacion,
-              let hijos = try? FileManager.default.contentsOfDirectory(
+        guard let raiz = raizInstalacion else { return nil }
+        // Intercambio interrumpido entre los dos renombrados:
+        // sin activo de este juego, su .old vuelve antes de
+        // decir «sin companion» (la reparación solo corría
+        // al instalar otro).
+        let fm = FileManager.default
+        if let hijos = try? fm.contentsOfDirectory(
+            at: raiz, includingPropertiesForKeys: nil) {
+            func esDeEste(_ carpeta: URL) -> Bool {
+                guard let texto = try? String(
+                    contentsOf: carpeta.appendingPathComponent(
+                        "dualscreen/manifest.json"),
+                    encoding: .utf8) else { return false }
+                return campo(String(texto.prefix(4095)), "title_id")?
+                    .uppercased() == titleID.uppercased()
+            }
+            let hayActivo = hijos.contains {
+                !$0.lastPathComponent.hasPrefix(".")
+                    && !$0.lastPathComponent.hasSuffix(".new")
+                    && !$0.lastPathComponent.hasSuffix(".old")
+                    && esDeEste($0)
+            }
+            if !hayActivo {
+                for hijo in hijos
+                where hijo.lastPathComponent.hasSuffix(".old")
+                    && esDeEste(hijo) {
+                    let activo = raiz.appendingPathComponent(
+                        String(hijo.lastPathComponent.dropLast(4)),
+                        isDirectory: true)
+                    if !fm.fileExists(atPath: activo.path) {
+                        try? fm.moveItem(at: hijo, to: activo)
+                    }
+                    break
+                }
+            }
+        }
+        guard let hijos = try? FileManager.default.contentsOfDirectory(
                   at: raiz, includingPropertiesForKeys: nil)
         else { return nil }
         for hijo in hijos.sorted(by: {
@@ -577,15 +700,34 @@ enum CompanionRuntime {
     /// zip en Application Support/companion/<title ID>/ y lo
     /// instala activo donde el runtime lo busca.
     static func descargar(_ entrada: EntradaCatalogo) async throws -> Info {
-        guard let url = URL(string: entrada.url) else {
+        // La entrada nombra carpetas y el archivo: sin
+        // validar, un title/paquete/versión con «../» salía
+        // de companion/<title ID>/ al guardar el zip.
+        guard entrada.titleID.range(
+                of: "^[0-9A-Fa-f]{16}$",
+                options: .regularExpression) != nil,
+              entrada.paquete.range(
+                of: "^[A-Za-z0-9-]{1,64}$",
+                options: .regularExpression) != nil,
+              entrada.version.range(
+                of: "^[0-9A-Za-z.\\-]{1,32}$",
+                options: .regularExpression) != nil,
+              !entrada.version.contains(".."),
+              let url = URL(string: entrada.url),
+              url.scheme == "https",
+              url.host == "github.com" else {
             throw Rechazo.danado("dirección no válida")
         }
         var peticion = URLRequest(url: url)
         peticion.timeoutInterval = 60
-        let (datos, respuesta) = try await URLSession.shared
-            .data(for: peticion)
+        let (descargado, respuesta) = try await URLSession.shared
+            .download(for: peticion)
+        defer { try? FileManager.default.removeItem(at: descargado) }
+        let tamanoDescarga = (try? descargado.resourceValues(
+            forKeys: [.fileSizeKey]))?.fileSize ?? Int.max
         guard (respuesta as? HTTPURLResponse)?.statusCode == 200,
-              datos.count <= 256 << 20 else {
+              tamanoDescarga <= 256 << 20,
+              let datos = try? Data(contentsOf: descargado) else {
             throw Rechazo.danado("la descarga no llegó entera")
         }
         // Sin huella publicada no se instala, como

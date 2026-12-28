@@ -85,6 +85,10 @@ final class ConstructorJuego: ObservableObject {
     var esperandoPermiso: Bool { estado == .esperandoPermisoKit }
 
     private var sondeo: Task<Void, Never>?
+    /// Refrescos seguidos sin un JSON válido del puente: si
+    /// el puente se rompe a mitad, el sondeo no gira para
+    /// siempre enseñando un estado viejo como si fuera vivo.
+    private var fallosSeguidos = 0
     /// URLs con acceso de seguridad abierto por trabajo (title ID):
     /// en «Construir todo» cada juego encolado conserva los suyos
     /// hasta que SU build termina; antes un solo array se pisaba al
@@ -188,19 +192,34 @@ final class ConstructorJuego: ObservableObject {
             return
         }
         let necesarios = funcion(nil, 0)
-        guard necesarios > 0 else { return }
+        // Un tamaño absurdo del puente no debe intentar
+        // reservar gigabytes para un JSON de estado.
+        guard necesarios > 0, necesarios <= 1 << 20 else {
+            registrarFalloDeEstado()
+            return
+        }
         var buffer = [CChar](repeating: 0, count: necesarios + 1)
         _ = funcion(&buffer, buffer.count)
         let json = String(cString: buffer)
         guard let datos = json.data(using: .utf8),
               let objeto = try? JSONSerialization.jsonObject(with: datos),
-              let diccionario = objeto as? [String: Any] else { return }
+              let diccionario = objeto as? [String: Any] else {
+            registrarFalloDeEstado()
+            return
+        }
+        fallosSeguidos = 0
         estado = Estado(rawValue: diccionario["estado"] as? String ?? "") ?? .error
         etapaTexto = diccionario["etapa_texto"] as? String ?? ""
-        porcentaje = diccionario["porcentaje"] as? Int ?? 0
+        // NSNumber: un 45.5 del puente no debe leerse como 0.
+        porcentaje = min(100, max(0,
+            (diccionario["porcentaje"] as? NSNumber)?.intValue ?? 0))
         detalle = diccionario["detalle"] as? String ?? ""
-        enCola = diccionario["en_cola"] as? Int ?? 0
-        capacidades = UInt32(diccionario["capacidades"] as? Int ?? 0)
+        enCola = max(0,
+            (diccionario["en_cola"] as? NSNumber)?.intValue ?? 0)
+        // UInt32(negativo) crashea: un JSON dañado no debe
+        // tumbar la app al refrescar el constructor.
+        capacidades = UInt32(clamping:
+            (diccionario["capacidades"] as? NSNumber)?.intValue ?? 0)
         if let nombre = diccionario["nombre"] as? String, !nombre.isEmpty {
             nombreJuego = nombre
         }
@@ -208,10 +227,17 @@ final class ConstructorJuego: ObservableObject {
             titleIDActual = titleID
         }
         if let lista = diccionario["etapas"] as? [[String: Any]], !lista.isEmpty {
-            etapas = lista.map {
-                Etapa(clave: $0["clave"] as? String ?? "",
-                      texto: $0["texto"] as? String ?? "",
-                      estado: $0["estado"] as? String ?? "pendiente")
+            // Claves repetidas o vacías romperían la identidad
+            // del ForEach: la primera gana, como en el original.
+            var claves: Set<String> = []
+            etapas = lista.compactMap { fila in
+                let clave = fila["clave"] as? String ?? ""
+                guard !clave.isEmpty, claves.insert(clave).inserted
+                else { return nil }
+                return Etapa(clave: clave,
+                             texto: fila["texto"] as? String ?? "",
+                             estado: fila["estado"] as? String
+                                 ?? "pendiente")
             }
         }
         // La biblioteca refleja el trabajo actual (construyendo /
@@ -234,6 +260,22 @@ final class ConstructorJuego: ObservableObject {
                 sondeo = nil
             }
         }
+    }
+
+    /// A los 40 fallos seguidos (~20 s de sondeo) se para de
+    /// sondear y se declara: el trabajo puede seguir en el
+    /// motor, pero esta pantalla ya no recibe su estado y no
+    /// debe fingir el último porcentaje como vivo. No se
+    /// marca error en la biblioteca ni se cierran accesos.
+    private func registrarFalloDeEstado() {
+        fallosSeguidos += 1
+        guard fallosSeguidos >= 40 else { return }
+        sondeo?.cancel()
+        sondeo = nil
+        detalle = "El constructor dejó de responder a la app: "
+            + "el porcentaje de arriba puede estar viejo. "
+            + "El trabajo puede seguir en el motor; reabre "
+            + "esta pantalla para volver a comprobarlo."
     }
 
     private func arrancarSondeo() {

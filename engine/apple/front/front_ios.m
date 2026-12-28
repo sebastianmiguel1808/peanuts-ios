@@ -503,7 +503,11 @@ static void hdr_screen_for(UIScreen *s) {   // main thread: the screen's headroo
 }
 static void hdr_screen(void) { hdr_screen_for((g_root.game ?: g_root.view).window.windowScene.screen); }
 void front_layer_hdr(int mode) {
-    if (atomic_exchange(&g_hdr_want, mode) == mode) return;
+    /* Sin el retorno temprano por «mismo modo»: si el primer aviso llegó
+     * antes de existir la capa, el bloque async salía sin aplicar y
+     * ningún aviso posterior con el mismo modo lo reintentaba (HDR
+     * pedido y nunca puesto). El bloque ya descarta si está aplicado. */
+    atomic_store(&g_hdr_want, mode);
     dispatch_async(dispatch_get_main_queue(), ^{
         int m = g_hdr_want;
         if (m == g_hdr_mode || !g_layer) return;
@@ -642,7 +646,9 @@ static void front_ios_present_alert(bool reset_pad, UIAlertController *(^build)(
 // the choice with the player, including creation, skip and cancellation.
 /* Peanuts iOS: renombrada; la firma de Peanuts (names/offered) la adapta front_adaptador.m */
 int front_user_select_ios(const front_user *users, int count, int allow_create, int allow_skip) {
-    if (!g_layer) return FRONT_USER_CANCEL;
+    /* Desde el hilo principal sería deadlock: la alerta se presenta en
+     * la cola principal y este hilo esperaría el semáforo para siempre. */
+    if (!g_layer || [NSThread isMainThread]) return FRONT_USER_CANCEL;
     __block int result = FRONT_USER_CANCEL;
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
     front_ios_present_alert(true, ^UIAlertController *{
@@ -676,7 +682,7 @@ int front_user_select_ios(const front_user *users, int count, int allow_create, 
 // Software keyboard: show a UIAlertController on the main thread, the calling thread waits for the result
 int front_text_input(const char *title, const char *sub, const char *guide, const char *initial, int max_chars, char *out, int out_cap) {
     (void)max_chars;
-    if (!g_layer) return -1;
+    if (!g_layer || [NSThread isMainThread]) return -1;   /* main: deadlock (ver front_user_select_ios) */
     __block int r = 0; __block NSString *text = nil;
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
     NSString *t = title && *title ? @(title) : @"", *m = [NSString stringWithFormat:@"%s%s%s", sub ? sub : "", sub && *sub && guide && *guide ? "\n" : "", guide ? guide : ""];
@@ -702,7 +708,7 @@ int front_text_input(const char *title, const char *sub, const char *guide, cons
 // Error applet dialog (front.h): a UIAlertController on the main thread while the guest thread waits until dismissed. OK only: an iOS app does not terminate itself, and the
 // player can leave a game repeating an error from the app switcher. Resets gamepad/touch inputs and guards presentation transitions/refusals via front_ios_present_alert so it never deadlocks.
 int front_message(const char *title, const char *text) {
-    if (!g_layer) return -1;
+    if (!g_layer || [NSThread isMainThread]) return -1;   /* main: deadlock (ver front_user_select_ios) */
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
     // stringWithUTF8String: both texts are UTF-8 (hle_err.c validates guest text) and taken as literal data; nil only on invalid UTF-8, shown empty.
     NSString *t = (title ? [NSString stringWithUTF8String:title] : nil) ?: @"", *m = (text ? [NSString stringWithUTF8String:text] : nil) ?: @"";

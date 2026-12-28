@@ -45,6 +45,7 @@
 #include <string.h>
 #include <stdatomic.h>
 #include <pthread.h>
+#include <sched.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -57,7 +58,15 @@ _Static_assert(sizeof(view_t) == 16, "view_t != 16");
 _Static_assert(sizeof(samp_par) == 40, "samp_par != 40");
 _Static_assert(offsetof(prog_t, sd) == 8, "prog_t.sd no está en offset 8 como en nxnative");
 
+/* weak_import en Apple: plain weak en una declaración externa no es
+ * referencia débil en Mach-O (el propio ConstructorJuego lo documenta);
+ * con weak a secas, un mtl_* ausente tumbaba el enlace en vez de valer
+ * NULL como promete el comentario de cabecera. En ELF, weak. */
+#if defined(__APPLE__)
+#define DEBIL __attribute__((weak_import))
+#else
 #define DEBIL __attribute__((weak))
+#endif
 DEBIL void mtl_set_depth_zero(int);
 DEBIL void mtl_set_origin_lower_left(int);
 DEBIL void mtl_set_queue_origin_lower_left(int);
@@ -123,7 +132,7 @@ static void hueco(const char *que) {
     static const char *dichos[64];
     static int n_dichos;
     static _Atomic int cerrojo;
-    while (atomic_exchange_explicit(&cerrojo, 1, memory_order_acquire)) { }
+    while (atomic_exchange_explicit(&cerrojo, 1, memory_order_acquire)) sched_yield();
     int ya = 0;
     for (int i = 0; i < n_dichos; i++)
         if (!strcmp(dichos[i], que)) { ya = 1; break; }
@@ -542,6 +551,18 @@ static void traducir(struct trad *t, const uint8_t *p, int profundidad,
         op_hdr h; memcpy(&h, p, sizeof h);
         if (h.size < 8 || (h.size & 7)) { hueco("exec: record corrupto"); return; }
         const uint8_t *a = p + 8;
+        /* Payload mínimo de cada op que se lee aquí: un record corto
+         * (corrupto o de otra versión) leía más allá del buffer. */
+        {
+            unsigned minimo = 8;
+            switch (h.op) {
+            case P_OP_JUMP: case P_OP_CALL: case P_OP_FENCE_SYNC: minimo = 16; break;
+            case P_OP_WAIT_EVENT: case P_OP_WAIT_SYNC:
+            case P_OP_SIGNAL_EVENT: case P_OP_BIND_TEX1: minimo = 24; break;
+            default: break;
+            }
+            if (h.size < minimo) { hueco("exec: record corto para su op"); return; }
+        }
         switch (h.op) {
         case P_OP_END: return;
         case P_OP_JUMP: {

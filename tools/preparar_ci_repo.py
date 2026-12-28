@@ -5,7 +5,9 @@ La subida por conector admite máx. 2000 archivos y 16 MiB UTF-8, y
 engine/ entero pesa 66 MB. El repo lleva solo código nuestro: ios/,
 tools/, audit/, .github/, los archivos «propio» de engine/ según
 tools/motor-origenes.tsv y las licencias (GPL, MIT de nxnative y
-NOTICE). El único binario admitido es el PNG del icono de la app.
+NOTICE). Los únicos binarios admitidos son el PNG del icono de la app y
+standard.ttf (la fuente compartida del original, con su sha256
+fijado abajo: cualquier otro binario, o esa fuente cambiada, cae).
 El workflow clona Peanuts
 v0.2.3-1 y nxnative en commits fijados y reconstruye engine/ con
 tools/ci_reunir_motor.py verificando hashes.
@@ -54,34 +56,71 @@ su licencia.
 
 ## Compilar
 
-GitHub Actions (`workflow_dispatch` o push): clona upstream fijado,
-reúne el motor, regenera `schema_stamp.h` y `host_msl_gen.h`, pasa los
-tests Rust de kits `.pnk`, compila `libpeanuts_kits.a` y la app sin
-firmar en macOS, y sube `PeanutsNative-iOS.ipa` y `build.log` como
-artefactos.
+GitHub Actions (`workflow_dispatch` o push): el job dmsh compila el
+traductor NativeAOT y el job build clona upstream fijado, reúne el
+motor, comprueba `schema_stamp.h`, regenera `host_msl_gen.h`, pasa
+los tests Rust de kits `.pnk`, compila `libpeanuts_kits.a`, el
+packer (CPython/capstone/lz4) y la app en macOS, firma ad-hoc el
+ejecutable con Increased Memory Limit para LiveContainer, verifica
+el Mach-O y el contenido de la IPA, y sube `PeanutsNative-iOS.ipa`
+(con su `.sha256`) y `build.log` como artefactos.
 """
 
 SECRETOS = re.compile(
-    r"BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY|ghp_[A-Za-z0-9]{20,}"
+    r"BEGIN (RSA |EC |OPENSSH |ENCRYPTED |PGP )?PRIVATE KEY"
+    r"|ghp_[A-Za-z0-9]{20,}"
     r"|gh[ousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}"
-    r"|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}")
+    r"|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}"
+    r"|sk-(ant-)?[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{35}"
+    r"|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}")
 # .keys: prod.keys y cualquier archivo de claves (root_keys.toml
 # es la lista pública de raíces de kits y no lleva esta extensión).
 PROHIBIDOS = (".nsp", ".xci", ".nsz", ".xcz", ".ipa", ".nup", ".pnk",
-              ".keys", ".p12", ".mobileprovision", ".keystore")
+              ".keys", ".p12", ".mobileprovision", ".keystore",
+              ".pem", ".key", ".cer", ".der", ".p8", ".jks")
+NOMBRES_PROHIBIDOS = {"prod.keys", ".env", ".netrc", "credentials.json",
+                      "id_rsa", "id_ed25519", "id_ecdsa"}
+# Únicos binarios que suben, por ruta exacta (antes: cualquier
+# .png en cualquier carpeta pasaba con solo la cabecera, y
+# standard.ttf —que ya viaja en ci-repo— hacía fallar la
+# verificación por no ser UTF-8: el script salía 1 tras copiar).
+ICONO = "ios/PeanutsIOS/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png"
+FUENTE = "ios/PeanutsIOS/standard.ttf"
+FUENTE_SHA256 = ("5d9684f477933f00bf42bd8d6a0c3fba4609f9c052db285820dfdb"
+                 "377c310f9d")  # = third_party/fonts/NotoSans-Regular-subset.ttf del upstream fijado
 
 
 def propios():
-    """{destino: sha256} de los archivos propios según el manifiesto."""
+    """{destino: sha256} de los archivos propios según el manifiesto.
+
+    Validado como en ci_reunir_motor.py: una fila dañada con destino
+    absoluto o con «..» copiaría/escribiría fuera de ci-repo (antes
+    no se comprobaba nada y un duplicado se pisaba en silencio).
+    """
     out = {}
     with open(os.path.join(RAIZ, "tools", "motor-origenes.tsv"),
               encoding="utf-8") as f:
-        for linea in f:
+        for numero, linea in enumerate(f, 1):
             if linea.startswith("#") or not linea.strip():
                 continue
-            destino, repo, _origen, digest = linea.rstrip("\n").split("\t")
-            if repo == "propio":
-                out[destino] = digest
+            campos = linea.rstrip("\n").split("\t")
+            if len(campos) != 4:
+                raise SystemExit(f"manifiesto línea {numero}: "
+                                 "se esperaban 4 campos")
+            destino, repo, origen, digest = campos
+            if repo != "propio":
+                continue
+            partes = destino.split("/")
+            if (not destino.startswith("engine/") or "\\" in destino
+                    or any(x in ("", ".", "..") for x in partes)
+                    or origen != "-"
+                    or not re.fullmatch(r"[0-9a-f]{64}", digest)):
+                raise SystemExit(f"manifiesto línea {numero}: "
+                                 f"propio inseguro {destino!r}")
+            if destino in out:
+                raise SystemExit(f"manifiesto línea {numero}: "
+                                 f"propio duplicado {destino}")
+            out[destino] = digest
     return out
 
 
@@ -102,6 +141,7 @@ def gitignore(lista_propios):
         "linkmap.txt",
         "ios/build/",
         "ios/Payload/",
+        "ios/PeanutsIOS/pack/",
         "ios/*.xcodeproj/",
         ".DS_Store",
         "*.ipa",
@@ -135,13 +175,16 @@ def main():
     # archivo viejo y el manifiesto nuevo. Aquí se exige que cada
     # propio local case byte a byte con el manifiesto antes de copiar,
     # y la copia en ci-repo/ se verifica igual al final.
-    deriva = [f"propio local != manifiesto: {ruta} "
-              f"(local {sha256(os.path.join(RAIZ, ruta))[:12]}…, "
-              f"manifiesto {digest[:12]}…); regenera el manifiesto y "
-              f"sube también este archivo"
-              for ruta, digest in mapa_propios.items()
-              if not os.path.isfile(os.path.join(RAIZ, ruta))
-              or sha256(os.path.join(RAIZ, ruta)) != digest]
+    deriva = []
+    for ruta, digest in mapa_propios.items():
+        local = os.path.join(RAIZ, ruta)
+        if not os.path.isfile(local):
+            deriva.append(f"propio ausente en local: {ruta}")
+        elif sha256(local) != digest:
+            deriva.append(f"propio local != manifiesto: {ruta} "
+                          f"(local {sha256(local)[:12]}…, "
+                          f"manifiesto {digest[:12]}…); regenera el "
+                          "manifiesto y sube también este archivo")
     if deriva:
         for e in deriva:
             print("ERROR:", e)
@@ -150,9 +193,15 @@ def main():
     for base in ("ios", "tools", "audit", ".github"):
         for dp, dn, fn in os.walk(base):
             # Artefactos locales de build (ver .gitignore): no se suben.
+            for d in dn:
+                if os.path.islink(os.path.join(dp, d)):
+                    print(f"ERROR: symlink de carpeta no admitido en "
+                          f"la subida: {os.path.join(dp, d)}")
+                    return 1
             dn[:] = [d for d in dn if d != "__pycache__"
                      and not d.endswith(".xcodeproj")
-                     and d not in ("build", "Payload")]
+                     and d not in ("build", "Payload")
+                     and os.path.join(dp, d) != "ios/PeanutsIOS/pack"]
             for nombre in fn:
                 ruta = os.path.join(dp, nombre)
                 # Un symlink se copiaría siguiendo su destino,
@@ -164,7 +213,20 @@ def main():
                 if nombre != ".DS_Store":
                     copiar.append(os.path.relpath(ruta, RAIZ))
     copiar += lista_propios
+    # Sin duplicados y sin colisión de mayúsculas (el checkout en
+    # macOS/Windows es case-insensitive: dos rutas que solo difieren
+    # en caja se pisan al clonar).
+    vistos, copiar_unico = {}, []
     for rel in sorted(copiar):
+        if rel in vistos.values():
+            continue
+        if rel.lower() in vistos:
+            print(f"ERROR: colisión de mayúsculas: {rel} y "
+                  f"{vistos[rel.lower()]}")
+            return 1
+        vistos[rel.lower()] = rel
+        copiar_unico.append(rel)
+    for rel in copiar_unico:
         destino = os.path.join(DESTINO, rel)
         os.makedirs(os.path.dirname(destino), exist_ok=True)
         shutil.copyfile(os.path.join(RAIZ, rel), destino)
@@ -177,9 +239,11 @@ def main():
              "LICENSE-MIT-nxnative")):
         shutil.copyfile(os.path.join(RAIZ, origen),
                         os.path.join(DESTINO, nombre))
-    with open(os.path.join(DESTINO, "README.md"), "w", encoding="utf-8") as f:
+    with open(os.path.join(DESTINO, "README.md"), "w", encoding="utf-8",
+              newline="\n") as f:
         f.write(README)
-    with open(os.path.join(DESTINO, ".gitignore"), "w", encoding="utf-8") as f:
+    with open(os.path.join(DESTINO, ".gitignore"), "w", encoding="utf-8",
+              newline="\n") as f:
         f.write(gitignore(lista_propios))
 
     # Verificación: conteo, tamaño, UTF-8, binarios, secretos, juegos.
@@ -191,10 +255,24 @@ def main():
             datos = open(ruta, "rb").read()
             archivos.append(rel)
             total += len(datos)
-            if rel.lower().endswith(".png"):
-                # Único binario admitido: el icono de la app.
-                if not datos.startswith(b"\x89PNG\r\n\x1a\n"):
-                    errores.append(f"PNG sin cabecera PNG: {rel}")
+            if rel.lower().endswith(PROHIBIDOS) \
+                    or nombre in NOMBRES_PROHIBIDOS \
+                    or nombre.startswith(".env."):
+                errores.append(f"juego/clave prohibido: {rel}")
+                continue
+            if rel == ICONO:
+                # Icono 1024 RGB sin alfa (IHDR), no solo la cabecera.
+                import struct
+                if not datos.startswith(b"\x89PNG\r\n\x1a\n") \
+                        or len(datos) < 29 \
+                        or struct.unpack(">IIBBBBB", datos[16:29]) \
+                        != (1024, 1024, 8, 2, 0, 0, 0):
+                    errores.append(f"icono no es PNG 1024x1024 RGB: {rel}")
+                continue
+            if rel == FUENTE:
+                if hashlib.sha256(datos).hexdigest() != FUENTE_SHA256:
+                    errores.append("standard.ttf != fuente del upstream "
+                                   f"fijado (sha256): {rel}")
                 continue
             try:
                 texto = datos.decode("utf-8")
@@ -205,8 +283,6 @@ def main():
                 errores.append(f"binario (NUL): {rel}")
             if SECRETOS.search(texto):
                 errores.append(f"posible secreto: {rel}")
-            if rel.lower().endswith(PROHIBIDOS) or nombre == "prod.keys":
-                errores.append(f"juego/clave prohibido: {rel}")
     for ruta, digest in mapa_propios.items():
         copia = os.path.join(DESTINO, ruta)
         if not os.path.isfile(copia) or sha256(copia) != digest:

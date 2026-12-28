@@ -73,6 +73,11 @@ def leer_tablas(fuente):
     arbol = ast.parse(fuente.read_text(encoding='utf-8'), filename=str(fuente))
     tablas = {}
     for nodo in arbol.body:
+        if isinstance(nodo, ast.Assign) and len(nodo.targets) == 1 \
+                and isinstance(nodo.targets[0], ast.Name) \
+                and nodo.targets[0].id in tablas:
+            raise SystemExit(f'regenerar_schema_stamp: tabla repetida '
+                             f'{nodo.targets[0].id} en {fuente}')
         if isinstance(nodo, ast.Assign) and len(nodo.targets) == 1 and isinstance(nodo.targets[0], ast.Name):
             nombre = nodo.targets[0].id
             if nombre in ('SCALAR', 'PRESENCE', 'ARRAY_NAMES', 'LAYOUT'):
@@ -169,7 +174,9 @@ def main():
         print(f'schema_stamp.h sin cambios: DM_PROFILE_SCHEMA_VERSION {schema_version(tablas)}u, '
               f'DM_PROFILE_LAYOUT_SIZE {layout_size(tablas)} ({args.salida})')
     else:
-        args.salida.write_text(texto, encoding='utf-8')
+        parcial = args.salida.with_name(args.salida.name + '.parcial')
+        parcial.write_text(texto, encoding='utf-8', newline='\n')
+        parcial.replace(args.salida)
         print(f'schema_stamp.h generado: DM_PROFILE_SCHEMA_VERSION {schema_version(tablas)}u, '
               f'DM_PROFILE_LAYOUT_SIZE {layout_size(tablas)} ({args.salida})')
     return 0

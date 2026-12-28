@@ -69,16 +69,42 @@ def _ruta_segura(ruta, prefijo=""):
     partes = ruta.split("/")
     return (bool(ruta) and not ruta.startswith("/")
             and "\\" not in ruta
-            and all(p not in ("", ".", "..") for p in partes)
+            and all(p not in ("", ".", "..", ".git") for p in partes)
             and (not prefijo or ruta.startswith(prefijo)))
 
 
+def _componente_symlink(base, ruta_rel):
+    """Primer componente de base/ruta_rel que es symlink, o None.
+
+    islink() del archivo final no basta: un directorio intermedio
+    symlink (en el clon o en engine/) haría leer/escribir fuera del
+    árbol siguiendo su destino.
+    """
+    actual = base
+    for parte in ruta_rel.split("/"):
+        actual = os.path.join(actual, parte)
+        if os.path.islink(actual):
+            return actual
+    return None
+
+
 def leer_manifiesto():
-    filas = []
+    filas, vistos = [], set()
     with open(MANIFIESTO, encoding="utf-8") as f:
         for numero, linea in enumerate(f, 1):
             linea = linea.rstrip("\n")
-            if not linea or linea.startswith("#"):
+            if linea.startswith("#"):
+                # La cabecera declara repo+commit: debe casar con
+                # REPOS (antes se ignoraba y podía mentir).
+                m = re.match(r"# (peanuts-native|nxnative) \S+ commit "
+                             r"([0-9a-f]{40})\b", linea)
+                if m and REPOS[m.group(1)]["commit"] != m.group(2):
+                    raise SystemExit(
+                        f"manifiesto línea {numero}: cabecera "
+                        f"{m.group(1)} commit {m.group(2)} != REPOS "
+                        f"{REPOS[m.group(1)]['commit']}")
+                continue
+            if not linea:
                 continue
             campos = linea.split("\t")
             if len(campos) != 4:
@@ -94,6 +120,15 @@ def leer_manifiesto():
             if repo != "propio" and not _ruta_segura(origen):
                 raise SystemExit(
                     f"manifiesto línea {numero}: origen inseguro {origen!r}")
+            if repo == "propio" and origen != "-":
+                raise SystemExit(
+                    f"manifiesto línea {numero}: propio con origen "
+                    f"{origen!r} != '-'")
+            if destino in vistos:
+                raise SystemExit(
+                    f"manifiesto línea {numero}: destino duplicado "
+                    f"{destino}")
+            vistos.add(destino)
             if not re.fullmatch(r"[0-9a-f]{64}", digest):
                 raise SystemExit(
                     f"manifiesto línea {numero}: sha256 no válido")
@@ -127,19 +162,34 @@ def comprobar(upstream_dir=None):
             errores.append(f"hash distinto en engine/: {destino}")
         if upstream_dir and repo != "propio":
             fuente = os.path.join(RAIZ, upstream_dir, repo, origen)
-            if not os.path.isfile(fuente):
+            if _componente_symlink(os.path.join(RAIZ, upstream_dir, repo),
+                                   origen):
+                errores.append(f"symlink en upstream (no se sigue): {repo}:{origen}")
+            elif not os.path.isfile(fuente):
                 errores.append(f"falta origen upstream: {repo}:{origen} -> {destino}")
             elif sha256(fuente) != digest:
                 errores.append(f"hash distinto en upstream: {repo}:{origen} -> {destino}")
+    for dp, dn, _fn in os.walk(os.path.join(RAIZ, "engine")):
+        for nombre in dn:
+            if os.path.islink(os.path.join(dp, nombre)):
+                rel = os.path.relpath(os.path.join(dp, nombre), RAIZ)
+                if rel != "engine/peanuts/peanuts/rt/include/core/mods":
+                    errores.append(f"symlink de carpeta en engine/: {rel}")
     for rel in archivos_engine():
         if rel not in destinos:
             errores.append(f"en engine/ pero no en manifiesto: {rel}")
     # fuentes-motor.txt (lo que compila el target) debe estar cubierto.
     if os.path.isfile(FUENTES):
+        vistas = set()
         with open(FUENTES, encoding="utf-8") as f:
             for linea in f:
                 linea = linea.strip()
-                if linea and not linea.startswith("#") and linea not in destinos:
+                if not linea or linea.startswith("#"):
+                    continue
+                if linea in vistas:
+                    errores.append(f"fuentes-motor.txt duplicada: {linea}")
+                vistas.add(linea)
+                if linea not in destinos:
                     errores.append(f"fuentes-motor.txt sin origen: {linea}")
     else:
         errores.append("falta engine/manifests/fuentes-motor.txt")
@@ -169,7 +219,9 @@ def reunir(upstream_dir):
             propios += 1
             continue
         fuente = os.path.join(RAIZ, upstream_dir, repo, origen)
-        if os.path.islink(fuente) or os.path.islink(ruta):
+        if (_componente_symlink(os.path.join(RAIZ, upstream_dir, repo),
+                                origen)
+                or _componente_symlink(RAIZ, destino)):
             print(f"ERROR: symlink no admitido: {repo}:{origen} -> {destino}")
             return 1
         if not os.path.isfile(fuente):
@@ -218,13 +270,21 @@ def generar_manifiesto(upstream_dir):
             print(f"ERROR: no existe {base}")
             return 1
         for dp, dn, fn in os.walk(base):
-            dn[:] = [d for d in dn if d != ".git"]
+            dn[:] = [d for d in dn if d != ".git"
+                     and not os.path.islink(os.path.join(dp, d))]
             for nombre in fn:
                 ruta = os.path.join(dp, nombre)
+                # Un symlink upstream indexado generaría una fila
+                # que reunir rechaza después: no entra al índice.
+                if os.path.islink(ruta):
+                    continue
                 indice.setdefault(sha256(ruta), []).append(
                     (repo, os.path.relpath(ruta, base)))
     filas = []
     for rel in archivos_engine():
+        if os.path.islink(os.path.join(RAIZ, rel)):
+            print(f"ERROR: symlink en engine/ al generar: {rel}")
+            return 1
         digest = sha256(os.path.join(RAIZ, rel))
         candidatos = indice.get(digest, [])
         if not candidatos:
@@ -249,7 +309,9 @@ def generar_manifiesto(upstream_dir):
                 anteriores[destino] = digest
     cambiados = [rel for rel, repo, _o, digest in filas
                  if repo == "propio" and anteriores.get(rel) != digest]
-    with open(MANIFIESTO, "w", encoding="utf-8") as f:
+    # Atómico: interrumpir a mitad no deja el manifiesto truncado.
+    temporal = MANIFIESTO + ".tmp"
+    with open(temporal, "w", encoding="utf-8", newline="\n") as f:
         f.write("# destino\trepo\torigen\tsha256 — generado por "
                 "tools/ci_reunir_motor.py --generar-manifiesto\n")
         for repo, info in REPOS.items():
@@ -258,6 +320,7 @@ def generar_manifiesto(upstream_dir):
         f.write("# propio = código nuestro/modificado, vive en el repo\n")
         for fila in filas:
             f.write("\t".join(fila) + "\n")
+    os.replace(temporal, MANIFIESTO)
     propios = sum(1 for f in filas if f[1] == "propio")
     print(f"manifiesto: {len(filas)} archivos ({propios} propios, "
           f"{len(filas) - propios} de upstream)")

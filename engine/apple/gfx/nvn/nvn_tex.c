@@ -54,7 +54,7 @@ static inline fmt_t fmt_of(int f) {
     return (unsigned)f < 256u ? g_nvn_fmt_lut[(unsigned)f] : (fmt_t){0, 1, 1};
 }
 
-static uint32_t mip(uint32_t s, unsigned l) { s >>= l; return s ? s : 1; }
+static uint32_t mip(uint32_t s, unsigned l) { if (l >= 32) return 1; s >>= l; return s ? s : 1; }   /* l>=32: shift UB con levels/level del guest sin validar */
 static uint32_t blk(uint32_t s, uint32_t b) { return (s + b - 1) / b; }
 static unsigned pick_tile(uint32_t gobs) { return gobs >= 16 ? 4 : gobs >= 8 ? 3 : gobs >= 4 ? 2 : gobs >= 2 ? 1 : 0; }
 // A packaged layout's width alignment (byte 1's low nibble, log2 GOBs; 0 = none). It pads the tiled levels in level_walk whether or not the texture is SPARSE, and a layered texture's

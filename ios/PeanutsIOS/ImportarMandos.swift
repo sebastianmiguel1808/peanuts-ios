@@ -182,7 +182,7 @@ enum ImportarMandos {
                                     max(ancho, alto) / 0.13, true)
                 tomados += 1
             }
-            if mejor == nil || tomados > mejor!.tomados {
+            if tomados > (mejor?.tomados ?? -1) {
                 mejor = (colocados, combinados, fuera, tomados)
             }
         }

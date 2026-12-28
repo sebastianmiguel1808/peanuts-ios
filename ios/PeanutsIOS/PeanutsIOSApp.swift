@@ -71,7 +71,13 @@ struct PeanutsIOSApp: App {
                     preguntandoQuienJuega = true
                 }
             }
-            .sheet(isPresented: $preguntandoQuienJuega) {
+            // Sheet y alerta cuelgan del mismo Group: si el
+            // aviso global llega con «¿Quién juega?» abierto,
+            // SwiftUI puede no presentar la alerta. El sheet
+            // espera a que no haya aviso y aparece al cerrarlo.
+            .sheet(isPresented: Binding(
+                get: { preguntandoQuienJuega && tienda.aviso == nil },
+                set: { if !$0 { preguntandoQuienJuega = false } })) {
                 QuienJuegaView().environmentObject(tienda)
             }
             // Un solo aviso para toda la app: un fallo al registrar
@@ -120,10 +126,10 @@ private struct EstadoGuardado: Codable {
     // Tolerante: un JSON de una tanda anterior no debe perder la biblioteca.
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        biblioteca = try c.decodeIfPresent([JuegoBiblioteca].self, forKey: .biblioteca) ?? []
-        ajustes = try c.decodeIfPresent(AjustesApp.self, forKey: .ajustes) ?? AjustesApp()
-        superficie = try c.decodeIfPresent(EstadoSuperficie.self, forKey: .superficie) ?? EstadoSuperficie()
-        huerfanos = try c.decodeIfPresent([String].self, forKey: .huerfanos) ?? []
+        biblioteca = c.decodeTolerante([JuegoBiblioteca].self, forKey: .biblioteca) ?? []
+        ajustes = c.decodeTolerante(AjustesApp.self, forKey: .ajustes) ?? AjustesApp()
+        superficie = c.decodeTolerante(EstadoSuperficie.self, forKey: .superficie) ?? EstadoSuperficie()
+        huerfanos = c.decodeTolerante([String].self, forKey: .huerfanos) ?? []
     }
 }
 
@@ -204,7 +210,9 @@ final class Tienda: ObservableObject {
         clavesImportadas = configuracion.clavesImportadas
         firmwareImportado = configuracion.firmwareImportado
         if let estado = Self.cargarEstado() {
-            biblioteca = estado.biblioteca
+            // Ids repetidos romperían la identidad de las
+            // tarjetas y los ajustes por juego.
+            biblioteca = sinDuplicados(estado.biblioteca)
             ajustes = estado.ajustes
             superficie = estado.superficie
             idsHuerfanos = Set(estado.huerfanos)
@@ -314,13 +322,23 @@ final class Tienda: ObservableObject {
         escribirEstado()
     }
 
+    /// Aviso de guardado fallido ya mostrado: no se repite en
+    /// cada tick de un deslizador; se rearma al guardar bien.
+    private var avisoGuardadoMostrado = false
+
     private func escribirEstado() {
-        guard let url = Self.urlEstado else { return }
+        guard let url = Self.urlEstado else {
+            avisarGuardadoFallido()
+            return
+        }
         let estado = EstadoGuardado(biblioteca: biblioteca,
                                     ajustes: ajustes,
                                     superficie: superficie,
                                     huerfanos: idsHuerfanos.sorted())
-        guard let datos = try? JSONEncoder().encode(estado) else { return }
+        guard let datos = try? JSONEncoder().encode(estado) else {
+            avisarGuardadoFallido()
+            return
+        }
         try? FileManager.default.createDirectory(
             at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         // Copia .bak de lo anterior antes de escribir encima, solo
@@ -333,7 +351,23 @@ final class Tienda: ObservableObject {
             try? FileManager.default.removeItem(at: copia)
             try? FileManager.default.copyItem(at: url, to: copia)
         }
-        try? datos.write(to: url, options: .atomic)
+        do {
+            try datos.write(to: url, options: .atomic)
+            avisoGuardadoMostrado = false
+        } catch {
+            // Sin esto la UI enseñaba ajustes «guardados» que
+            // al reabrir no estaban (disco lleno, contenedor
+            // de LiveContainer sin permiso…).
+            avisarGuardadoFallido()
+        }
+    }
+
+    private func avisarGuardadoFallido() {
+        guard !avisoGuardadoMostrado, aviso == nil else { return }
+        avisoGuardadoMostrado = true
+        aviso = "No se pudieron guardar tus ajustes y tu biblioteca "
+            + "en el iPhone. Comprueba que queda espacio libre; "
+            + "lo que cambies ahora puede no estar al reabrir la app."
     }
 
     private func guardarConfiguracion() {
@@ -419,10 +453,11 @@ final class Tienda: ObservableObject {
         return resultado
     }
 
-    func guardarCaratulaPropia(id: String, datos: Data) {
+    @discardableResult
+    func guardarCaratulaPropia(id: String, datos: Data) -> Bool {
         caratulasPropias[id] = datos
         caratulas[id] = datos
-        guard let carpeta = Self.carpetaCaratulas else { return }
+        guard let carpeta = Self.carpetaCaratulas else { return false }
         try? FileManager.default.createDirectory(
             at: carpeta, withIntermediateDirectories: true)
         // Nombre de archivo = id en base64 seguro para URL, reversible
@@ -431,8 +466,12 @@ final class Tienda: ObservableObject {
             .replacingOccurrences(of: "+", with: "-")
             .replacingOccurrences(of: "/", with: "_")
             .replacingOccurrences(of: "=", with: "")
-        try? datos.write(to: carpeta.appendingPathComponent(
-            nombreSeguro + ".img"), options: .atomic)
+        let archivo = carpeta.appendingPathComponent(
+            nombreSeguro + ".img")
+        do {
+            try datos.write(to: archivo, options: .atomic)
+            return (try? Data(contentsOf: archivo)) == datos
+        } catch { return false }
     }
 
     // MARK: Fotos de usuario
@@ -450,20 +489,64 @@ final class Tienda: ObservableObject {
         else { return [:] }
         var resultado: [String: Data] = [:]
         for archivo in archivos where archivo.pathExtension == "img" {
-            if let datos = try? Data(contentsOf: archivo) {
-                resultado[archivo.deletingPathExtension().lastPathComponent] = datos
+            // Nombre nuevo: «b64-<id en base64 seguro>» (un id
+            // con «../» no sale de la carpeta). El nombre viejo
+            // tal cual se sigue leyendo como clave.
+            let nombre = archivo.deletingPathExtension()
+                .lastPathComponent
+            var clave = nombre
+            if nombre.hasPrefix("b64-") {
+                var base64 = String(nombre.dropFirst(4))
+                    .replacingOccurrences(of: "-", with: "+")
+                    .replacingOccurrences(of: "_", with: "/")
+                while base64.count % 4 != 0 { base64 += "=" }
+                if let idDatos = Data(base64Encoded: base64),
+                   let id = String(data: idDatos, encoding: .utf8) {
+                    clave = id
+                }
+            }
+            if clave != "fondo-editor",
+               let datos = try? Data(contentsOf: archivo) {
+                resultado[clave] = datos
             }
         }
         return resultado
     }
 
-    func guardarFotoUsuario(id: String, datos: Data) {
+    /// Nombre de archivo de una foto: el id en base64 seguro,
+    /// como las carátulas. Antes el id iba tal cual a la ruta
+    /// y un id guardado con «../» escribía fuera de la carpeta.
+    private static func archivoFoto(id: String) -> URL? {
+        guard let carpeta = carpetaFotos else { return nil }
+        let nombreSeguro = "b64-" + Data(id.utf8)
+            .base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+        return carpeta.appendingPathComponent(nombreSeguro + ".img")
+    }
+
+    /// Guarda y verifica byte a byte; false = no quedó en
+    /// disco (quien llama no marca tieneFoto).
+    @discardableResult
+    func guardarFotoUsuario(id: String, datos: Data) -> Bool {
         fotosUsuarios[id] = datos
-        guard let carpeta = Self.carpetaFotos else { return }
+        guard let archivo = Self.archivoFoto(id: id) else {
+            return false
+        }
         try? FileManager.default.createDirectory(
-            at: carpeta, withIntermediateDirectories: true)
-        try? datos.write(to: carpeta.appendingPathComponent(id + ".img"),
-                         options: .atomic)
+            at: archivo.deletingLastPathComponent(),
+            withIntermediateDirectories: true)
+        do {
+            try datos.write(to: archivo, options: .atomic)
+        } catch { return false }
+        // La foto vieja con el nombre tal cual ya no manda.
+        if let carpeta = Self.carpetaFotos,
+           !id.contains("/"), !id.contains("..") {
+            try? FileManager.default.removeItem(
+                at: carpeta.appendingPathComponent(id + ".img"))
+        }
+        return (try? Data(contentsOf: archivo)) == datos
     }
 
     private static func cargarFotoFondoEditor() -> Data? {
@@ -471,20 +554,32 @@ final class Tienda: ObservableObject {
         return try? Data(contentsOf: carpeta.appendingPathComponent("fondo-editor.img"))
     }
 
-    func guardarFotoFondoEditor(datos: Data) {
+    @discardableResult
+    func guardarFotoFondoEditor(datos: Data) -> Bool {
         fotoFondoEditor = datos
-        guard let carpeta = Self.carpetaFotos else { return }
+        guard let carpeta = Self.carpetaFotos else { return false }
         try? FileManager.default.createDirectory(
             at: carpeta, withIntermediateDirectories: true)
-        try? datos.write(to: carpeta.appendingPathComponent("fondo-editor.img"),
-                         options: .atomic)
+        let archivo = carpeta.appendingPathComponent(
+            "fondo-editor.img")
+        do {
+            try datos.write(to: archivo, options: .atomic)
+            return (try? Data(contentsOf: archivo)) == datos
+        } catch { return false }
     }
 
     func borrarFotoUsuario(id: String) {
         fotosUsuarios[id] = nil
-        guard let carpeta = Self.carpetaFotos else { return }
-        try? FileManager.default.removeItem(
-            at: carpeta.appendingPathComponent(id + ".img"))
+        if let archivo = Self.archivoFoto(id: id) {
+            try? FileManager.default.removeItem(at: archivo)
+        }
+        // Y la vieja con el nombre tal cual, si era un nombre
+        // seguro (sin salir de la carpeta).
+        if let carpeta = Self.carpetaFotos,
+           !id.contains("/"), !id.contains("..") {
+            try? FileManager.default.removeItem(
+                at: carpeta.appendingPathComponent(id + ".img"))
+        }
     }
 
     // MARK: Bookmarks (acceso a archivos en iOS)

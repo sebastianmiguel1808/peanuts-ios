@@ -219,10 +219,17 @@ enum ModKits {
                 "La lista de las releases es anterior a la que ya hay: "
                 + "se queda la que había.")
         }
-        if let carpeta = carpeta() {
-            try? datos.write(
+        guard let carpeta = carpeta() else {
+            throw ErrorKits.mensaje("No hay dónde guardar la lista.")
+        }
+        do {
+            try datos.write(
                 to: carpeta.appendingPathComponent("modkits.tsv"),
                 options: .atomic)
+        } catch {
+            throw ErrorKits.mensaje(
+                "La lista se comprobó pero no se pudo guardar: "
+                + "se queda la que había.")
         }
         for kit in nuevo.kits where esElMasNuevo(kit, en: nuevo)
             && kit.corre && !estaAqui(kit) {
@@ -232,17 +239,35 @@ enum ModKits {
     }
 
     private static func cubre(_ nuevo: Libro, _ guardado: Libro) -> Bool {
+        // Kits con su huella y mods con kit: una lista
+        // anterior que quite mods o cambie un sha con la
+        // misma versión no es «la misma o más nueva».
         guardado.kits.allSatisfy { viejo in
             nuevo.kits.contains {
                 $0.titleID == viejo.titleID && $0.port == viejo.port
                     && $0.version == viejo.version
+                    && $0.sha256 == viejo.sha256
+            }
+        } && guardado.mods.allSatisfy { viejo in
+            nuevo.mods.contains {
+                $0.titleID == viejo.titleID && $0.port == viejo.port
             }
         }
     }
 
     static func compararVersiones(_ a: String, _ b: String) -> Int {
-        let x = a.split(separator: ".").map { Int($0) ?? 0 }
-        let y = b.split(separator: ".").map { Int($0) ?? 0 }
+        // Como CompanionFile.compareVersions: trozos por
+        // punto y guión, número inicial de cada trozo. Antes
+        // «1.0-beta» valía 1.0 y «2a» valía 0: bajar de
+        // versión podía pasar por subir.
+        func trozos(_ texto: String) -> [Int] {
+            texto.split(whereSeparator: { $0 == "." || $0 == "-" })
+                .map { trozo in
+                    Int(trozo.prefix(while: { $0.isNumber })) ?? 0
+                }
+        }
+        let x = trozos(a)
+        let y = trozos(b)
         for i in 0..<max(x.count, y.count) {
             let p = i < x.count ? x[i] : 0
             let q = i < y.count ? y[i] : 0
@@ -277,8 +302,7 @@ enum ModKits {
     /// Los bytes del kit si están aquí y son los que nombra la lista.
     static func bytes(_ kit: Kit) -> Data? {
         guard let url = archivoCache(kit),
-              let datos = try? Data(contentsOf: url),
-              datos.count <= maxKit,
+              let datos = url.datosSiNoPasaDe(maxKit),
               sha256Hex(datos) == kit.sha256 else { return nil }
         return datos
     }
@@ -359,7 +383,17 @@ enum ModKits {
                                 delegate: SoloAnfitriones(),
                                 delegateQueue: nil)
         defer { sesion.finishTasksAndInvalidate() }
-        let (datos, respuesta) = try await sesion.data(for: peticion)
+        // A archivo primero: el tope se comprueba por tamaño
+        // antes de cargar la respuesta en memoria (una
+        // respuesta enorme mataba la app en LiveContainer).
+        let (archivo, respuesta) = try await sesion.download(for: peticion)
+        defer { try? FileManager.default.removeItem(at: archivo) }
+        let tamanoArchivo = (try? archivo.resourceValues(
+            forKeys: [.fileSizeKey]))?.fileSize ?? Int.max
+        guard tamanoArchivo <= maximo else {
+            throw ErrorKits.mensaje("La respuesta es demasiado grande: rechazada.")
+        }
+        let datos = try Data(contentsOf: archivo)
         if let http = respuesta as? HTTPURLResponse {
             guard (200...299).contains(http.statusCode) else {
                 throw ErrorKits.mensaje(
@@ -681,6 +715,7 @@ enum ModKits {
         var parchesExefs = false
         var archivosSD: [String] = []
         var dlc: [String] = []        // title IDs de DLC con archivos
+        var soloDLC = false           // sin carpeta del juego base
         var otroJuego: String?        // title ID que no es este juego
         var tocaCodigo: Bool {
             tieneExefs || parchesExefs
@@ -719,34 +754,62 @@ enum ModKits {
             }
         }
         // Atmosphère: atmosphere/contents/<title ID>/…
+        // Con base y DLC en el mismo paquete manda la base
+        // (antes la primera carpeta decidía: un DLC primero
+        // tapaba el mod del juego y otro juego primero lo
+        // rechazaba aunque trajera también este).
+        var titulosAtmosphere: [String] = []
         for nombre in limpios where nombre.hasPrefix("atmosphere/contents/") {
             let resto = String(nombre.dropFirst("atmosphere/contents/".count))
-            let partes = resto.split(separator: "/").map(String.init)
-            guard let primero = partes.first,
+            guard let primero = resto.split(separator: "/").first
+                .map(String.init),
                   primero.range(of: "^[0-9A-Fa-f]{16}$",
                                 options: .regularExpression) != nil
             else { continue }
-            var d = Disposicion(nombre: "Atmosphère",
-                                raiz: "atmosphere/contents/\(primero)/")
-            if primero.uppercased() != titulo {
-                // ¿DLC de este juego? Su title ID comparte la base.
-                if primero.uppercased().hasPrefix(String(titulo.prefix(13))) {
-                    d.dlc = [primero.uppercased()]
-                    rellena(&d, con: bajo(d.raiz))
-                    return d
+            if !titulosAtmosphere.contains(primero) {
+                titulosAtmosphere.append(primero)
+            }
+        }
+        if !titulosAtmosphere.isEmpty {
+            let dlcs = titulosAtmosphere.filter {
+                $0.uppercased() != titulo
+                    && $0.uppercased().hasPrefix(String(titulo.prefix(13)))
+            }.map { $0.uppercased() }
+            if let base = titulosAtmosphere.first(where: {
+                $0.uppercased() == titulo
+            }) {
+                var d = Disposicion(
+                    nombre: "Atmosphère",
+                    raiz: "atmosphere/contents/\(base)/")
+                d.dlc = dlcs
+                rellena(&d, con: bajo(d.raiz))
+                d.parchesExefs = limpios.contains {
+                    $0.hasPrefix("atmosphere/exefs_patches/")
+                        && ($0.lowercased().hasSuffix(".ips")
+                            || $0.lowercased().hasSuffix(".ips32")
+                            || $0.lowercased().hasSuffix(".pchtxt"))
                 }
-                d.otroJuego = primero.uppercased()
                 return d
             }
-            rellena(&d, con: bajo(d.raiz))
-            d.parchesExefs = limpios.contains {
-                $0.hasPrefix("atmosphere/exefs_patches/")
-                    && ($0.hasSuffix(".ips") || $0.hasSuffix(".ips32")
-                        || $0.hasSuffix(".pchtxt"))
+            if let dlc = titulosAtmosphere.first(where: {
+                dlcs.contains($0.uppercased())
+            }) {
+                var d = Disposicion(
+                    nombre: "Atmosphère",
+                    raiz: "atmosphere/contents/\(dlc)/")
+                d.dlc = dlcs
+                d.soloDLC = true
+                rellena(&d, con: bajo(d.raiz))
+                return d
             }
+            var d = Disposicion(nombre: "Atmosphère", raiz: "")
+            d.otroJuego = titulosAtmosphere[0].uppercased()
             return d
         }
-        // Ryujinx: mods/contents/<title ID>/<mod>/…
+        // Ryujinx: mods/contents/<title ID>/<mod>/… Un solo
+        // mod, como el original: con varios, elegir el
+        // primero en silencio aplicaba otro mod.
+        var ryujinx: [(titulo: String, mod: String)] = []
         for nombre in limpios where nombre.hasPrefix("mods/contents/") {
             let resto = String(nombre.dropFirst("mods/contents/".count))
             let partes = resto.split(separator: "/").map(String.init)
@@ -754,15 +817,29 @@ enum ModKits {
                   partes[0].range(of: "^[0-9A-Fa-f]{16}$",
                                   options: .regularExpression) != nil
             else { continue }
-            var d = Disposicion(
-                nombre: "Ryujinx (\(partes[1]))",
-                raiz: "mods/contents/\(partes[0])/\(partes[1])/")
-            if partes[0].uppercased() != titulo {
-                d.otroJuego = partes[0].uppercased()
+            if !ryujinx.contains(where: {
+                $0.titulo == partes[0] && $0.mod == partes[1]
+            }) {
+                ryujinx.append((partes[0], partes[1]))
+            }
+        }
+        if !ryujinx.isEmpty {
+            let deEste = ryujinx.filter {
+                $0.titulo.uppercased() == titulo
+            }
+            if deEste.count == 1, let unico = deEste.first {
+                var d = Disposicion(
+                    nombre: "Ryujinx (\(unico.mod))",
+                    raiz: "mods/contents/\(unico.titulo)/\(unico.mod)/")
+                rellena(&d, con: bajo(d.raiz))
                 return d
             }
-            rellena(&d, con: bajo(d.raiz))
-            return d
+            if deEste.isEmpty, let primero = ryujinx.first {
+                var d = Disposicion(nombre: "Ryujinx", raiz: "")
+                d.otroJuego = primero.titulo.uppercased()
+                return d
+            }
+            return nil
         }
         // Carpeta propia o envoltorio Yuzu/Eden: romfs/exefs/cheats
         // en la raíz o bajo una sola carpeta.
@@ -786,12 +863,24 @@ enum ModKits {
         let primeras = Set(limpios.compactMap {
             $0.split(separator: "/").first.map(String.init)
         }).filter { $0 != "atmosphere" }
-        for primera in primeras.sorted() where raizConMod(primera + "/") {
+        // Exactamente un envoltorio, como el original: con
+        // dos, el alfabético no es «el» mod.
+        let envoltorios = primeras.sorted().filter {
+            raizConMod($0 + "/")
+        }
+        if envoltorios.count == 1, let primera = envoltorios.first {
             var d = Disposicion(nombre: "Yuzu/Eden (\(primera))",
                                 raiz: primera + "/")
+            // Lo de fuera del envoltorio con carpeta es SD,
+            // como en la carpeta propia (antes se perdía).
+            d.archivosSD = limpios.filter {
+                !$0.hasPrefix(d.raiz) && $0.contains("/")
+                    && !$0.hasSuffix("/")
+            }
             rellena(&d, con: bajo(d.raiz))
             return d
         }
+        if envoltorios.count > 1 { return nil }
         // Solo carpetas de tarjeta SD (p. ej. engage/mods/<nombre>/).
         let conCarpeta = limpios.filter {
             $0.contains("/") && !$0.hasSuffix("/")
@@ -803,8 +892,9 @@ enum ModKits {
         }
         // Parche suelto .ips/.pchtxt/.mncf.
         if limpios.contains(where: {
-            $0.hasSuffix(".ips") || $0.hasSuffix(".ips32")
-                || $0.hasSuffix(".pchtxt") || $0.hasSuffix(".mncf")
+            let bajo = $0.lowercased()
+            return bajo.hasSuffix(".ips") || bajo.hasSuffix(".ips32")
+                || bajo.hasSuffix(".pchtxt") || bajo.hasSuffix(".mncf")
         }) {
             var d = Disposicion(nombre: "Parche", raiz: "")
             d.parchesExefs = true

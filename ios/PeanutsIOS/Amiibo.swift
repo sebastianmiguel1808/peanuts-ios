@@ -139,13 +139,19 @@ struct AmiiboColeccionView: View {
                       allowsMultipleSelection: selector == .archivo) { resultado in
             let destino = selector
             selector = nil
-            guard case .success(let urls) = resultado else { return }
+            let urls: [URL]
+            switch resultado {
+            case .success(let elegidas): urls = elegidas
+            case .failure(let error):
+                // Cancelar no avisa; un fallo real del selector, sí.
+                aviso = mensajeErrorSelector(error, que: destino == .foto ? "la foto" : "el archivo amiibo")
+                return
+            }
             if destino == .foto {
                 guard let url = urls.first, let amiibo = fotoPara else { return }
                 let accediendo = url.startAccessingSecurityScopedResource()
                 defer { if accediendo { url.stopAccessingSecurityScopedResource() } }
-                if let datos = try? Data(contentsOf: url),
-                   datos.count <= 5 * 1024 * 1024,
+                if let datos = url.datosSiNoPasaDe(5 * 1024 * 1024),
                    UIImage(data: datos) != nil {
                     if guardarFotoVerificada(datos, de: amiibo) {
                         aviso = nil
@@ -190,22 +196,20 @@ struct AmiiboColeccionView: View {
         } message: { Text(aviso ?? "") }
     }
 
-    /// Guarda la foto y solo marca tieneFoto si la escritura
-    /// en disco se verifica byte a byte (el mismo archivo que
-    /// escribe la Tienda), como la foto de usuario: sin foto
-    /// fingida que desaparece al reabrir.
+    /// Guarda la foto y solo marca tieneFoto si la Tienda
+    /// verifica la escritura en disco byte a byte, como la
+    /// foto de usuario: sin foto fingida que desaparece al
+    /// reabrir.
     private func guardarFotoVerificada(_ datos: Data,
                                        de amiibo: AmiiboVirtual) -> Bool {
+        guard PartidasJuegoView.componenteSeguro(amiibo.id)
+        else { return false }
         let clave = "amiibo-" + amiibo.id
-        tienda.guardarFotoUsuario(id: clave, datos: datos)
-        let carpeta = FileManager.default.urls(
-            for: .applicationSupportDirectory, in: .userDomainMask).first?
-            .appendingPathComponent("fotos-usuarios", isDirectory: true)
-        let archivo = carpeta?.appendingPathComponent(clave + ".img")
-        let enDisco = archivo.flatMap { try? Data(contentsOf: $0) }
+        let guardada = tienda.guardarFotoUsuario(
+            id: clave, datos: datos)
         let indice = tienda.superficie.amiibos
             .firstIndex { $0.id == amiibo.id }
-        guard enDisco == datos, let indice else {
+        guard guardada, let indice else {
             tienda.borrarFotoUsuario(id: clave)
             if let indice {
                 tienda.superficie.amiibos[indice].tieneFoto = false
@@ -224,11 +228,12 @@ struct AmiiboColeccionView: View {
     private func importar(_ url: URL) -> ResultadoImportar {
         let accediendo = url.startAccessingSecurityScopedResource()
         defer { if accediendo { url.stopAccessingSecurityScopedResource() } }
-        guard let datos = try? Data(contentsOf: url), datos.count <= 1024,
+        guard let datos = url.datosSiNoPasaDe(1024),
               let volcado = AmiiboBase.leerVolcado(datos)
         else { return .rechazado }
         if tienda.superficie.amiibos.contains(where: {
-            $0.amiiboID == volcado.id && $0.uid == volcado.uid
+            $0.amiiboID?.lowercased() == volcado.id
+                && $0.uid?.lowercased() == volcado.uid
         }) { return .yaEstaba }
         let entrada = AmiiboBase.entrada(id: volcado.id)
         var amiibo = AmiiboVirtual(
@@ -251,7 +256,8 @@ struct AmiiboColeccionView: View {
     /// reusa el tuyo, con sus datos, como el original.
     private func elegirDeLista(_ entrada: AmiiboBase.Entrada) {
         var mio = tienda.superficie.amiibos.first {
-            $0.amiiboID == entrada.id && $0.origen == "De la lista"
+            $0.amiiboID?.lowercased() == entrada.id
+                && $0.origen == "De la lista"
         }
         if mio == nil {
             var nuevo = AmiiboVirtual(
@@ -287,7 +293,8 @@ struct AmiiboColeccionView: View {
                 }
                 Spacer()
                 if tienda.superficie.amiibos.contains(where: {
-                    $0.amiiboID == entrada.id && $0.origen == "De la lista"
+                    $0.amiiboID?.lowercased() == entrada.id
+                        && $0.origen == "De la lista"
                 }) {
                     Label("Tuyo", systemImage: "checkmark.circle.fill")
                         .font(.caption).foregroundStyle(.green)
@@ -312,8 +319,9 @@ struct AmiiboColeccionView: View {
     }
 
     private func fila(_ amiibo: AmiiboVirtual) -> some View {
-        let asignadoAqui = juegoID != nil
-            && tienda.superficie.amiiboPorJuego[juegoID!] == amiibo.id
+        let asignadoAqui = juegoID.map {
+            tienda.superficie.amiiboPorJuego[$0] == amiibo.id
+        } ?? false
         return Button {
             guard let juegoID else {
                 aviso = "Abre la colección desde un juego (su área amiibo o "
@@ -412,7 +420,8 @@ struct AmiiboColeccionView: View {
 
     private func borrar(_ indices: IndexSet) {
         let borrados = indices.map { tienda.superficie.amiibos[$0].id }
-        for id in borrados {
+        for id in borrados
+        where PartidasJuegoView.componenteSeguro(id) {
             tienda.borrarFotoUsuario(id: "amiibo-" + id)
         }
         // Su carpeta propia (áreas que el juego guardó) se va
@@ -420,7 +429,17 @@ struct AmiiboColeccionView: View {
         // el mismo .bin resucitaba datos de un amiibo borrado.
         for indice in indices {
             let amiibo = tienda.superficie.amiibos[indice]
-            if let id = amiibo.amiiboID, let uid = amiibo.uid,
+            let quedaOtro = tienda.superficie.amiibos.enumerated()
+                .contains { otroIndice, otro in
+                    !indices.contains(otroIndice)
+                        && amiibo.amiiboID != nil
+                        && otro.amiiboID?.lowercased()
+                            == amiibo.amiiboID?.lowercased()
+                        && otro.uid?.lowercased()
+                            == amiibo.uid?.lowercased()
+                }
+            if !quedaOtro, let id = amiibo.amiiboID,
+               let uid = amiibo.uid,
                let carpeta = AmiiboBase.carpetaPropia(id: id, uid: uid) {
                 try? FileManager.default.removeItem(at: carpeta)
             }

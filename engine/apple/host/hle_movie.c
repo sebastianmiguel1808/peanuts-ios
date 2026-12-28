@@ -625,7 +625,7 @@ static int md_vpx(mdec_t *d, const uint8_t *p, int n, int slot) {
     if ((int)last->d_w != d->w || (int)last->d_h != d->h) { if (!d->red_img++) LOG("[RED] movie: %s picture %u×%u does not match the output %d×%d (first case), cropping / padding with black", codec, last->d_w, last->d_h, d->w, d->h); }
     int rgba = d->fmt == MD_FMT_ABGR;
     size_t need = (size_t)d->w * d->h * (rgba ? 4 : 3) / (rgba ? 1 : 2);
-    if (d->out[slot].cap < need) { free(d->out[slot].frm); d->out[slot].frm = malloc(need); d->out[slot].cap = need; }   // a Configure after Reset may change the size
+    if (d->out[slot].cap < need) { uint8_t *nf = realloc(d->out[slot].frm, need); if (!nf) return 0; d->out[slot].frm = nf; d->out[slot].cap = need; }   // a Configure after Reset may change the size
     if (rgba) md_rgba(last, d->out[slot].frm, d->w, d->h); else md_nv12(last, d->out[slot].frm, d->w, d->h);
     return 1;
 }
@@ -665,7 +665,7 @@ static int md_vorbis_emit(mdec_t *d, int slot, size_t vals) {
     if (vals > d->hold_n) vals = d->hold_n;
     if (!vals) return 0;
     size_t need = vals * sizeof *d->hold;
-    if (d->out[slot].cap < need) { free(d->out[slot].frm); d->out[slot].frm = malloc(need); d->out[slot].cap = need; }
+    if (d->out[slot].cap < need) { uint8_t *nf = realloc(d->out[slot].frm, need); if (!nf) return 0; d->out[slot].frm = nf; d->out[slot].cap = need; }
     memcpy(d->out[slot].frm, d->hold, need);
     d->out[slot].bytes = need; d->hold_n -= vals;
     if (d->hold_n) memmove(d->hold, d->hold + vals, d->hold_n * sizeof *d->hold);
@@ -780,7 +780,7 @@ static int md_aac_open(mdec_t *d) {
 static int md_aac(mdec_t *d, const uint8_t *p, int n, int slot) {
     if (!d->aac && !md_aac_open(d)) return 0;
     if (n <= 0) return 0;
-    if (d->out[slot].cap < MD_PCM_CAP) { free(d->out[slot].frm); d->out[slot].frm = malloc(MD_PCM_CAP); d->out[slot].cap = MD_PCM_CAP; }
+    if (d->out[slot].cap < MD_PCM_CAP) { uint8_t *nf = realloc(d->out[slot].frm, MD_PCM_CAP); if (!nf) return 0; d->out[slot].frm = nf; d->out[slot].cap = MD_PCM_CAP; }
     d->aac_pkt = p; d->aac_pkt_n = (UInt32)n;
     UInt32 frames = (UInt32)(MD_PCM_CAP / (2 * d->ch));
     AudioBufferList ob = {1, {{(UInt32)d->ch, frames * 2u * d->ch, d->out[slot].frm}}};
@@ -799,7 +799,7 @@ static int md_avc(mdec_t *d, const uint8_t *p, int n, int slot, int take_only) {
     if (!take_only && n > 0) mavc_decode(d->avc, p, n, d->jpts);
     if (d->w <= 0 || d->h <= 0) return 0;
     size_t need = (size_t)d->w * d->h * (d->fmt == MD_FMT_ABGR ? 4 : 3) / (d->fmt == MD_FMT_ABGR ? 1 : 2);
-    if (d->out[slot].cap < need) { free(d->out[slot].frm); d->out[slot].frm = malloc(need); d->out[slot].cap = need; }
+    if (d->out[slot].cap < need) { uint8_t *nf = realloc(d->out[slot].frm, need); if (!nf) return 0; d->out[slot].frm = nf; d->out[slot].cap = need; }
     return mavc_take(d->avc, d->jflush, d->out[slot].frm, d->w, d->h, &d->jpts_out);
 }
 static void md_close(mdec_t *d) { if (d->vpx_on) { vpx_codec_destroy(&d->vpx); d->vpx_on = 0; } if (d->vb) { stb_vorbis_close(d->vb); d->vb = NULL; } if (d->aac) { AudioConverterDispose(d->aac); d->aac = NULL; } d->aac_out_rate = 0; if (d->avc) { mavc_free(d->avc); d->avc = NULL; } }
@@ -1040,7 +1040,7 @@ HLE_FORCE("_ZN5movie7Decoder9ConfigureEPNS_9MediaDataE", "movie decoder configur
     if (MD_AUDIO(d)) {   // codec-specific data as Android's MediaCodec takes it: Vorbis csd-0 = identification header, csd-1 = setup header; AAC csd-0 = AudioSpecificConfig
         if (md) { for (int k = 0; k < 2; k++) { free(d->vhdr[k]); d->vhdr[k] = NULL; d->vhdr_n[k] = 0; } d->aac_out_rate = 0; }
         for (int k = 0; k < 2 && md; k++) { void *b = NULL; char key[8]; snprintf(key, sizeof key, "csd-%d", k);
-            if (md_g_find_buf(md, key, &b) && b && md_g_data(b) && md_g_size(b)) { size_t n = md_g_size(b); d->vhdr[k] = malloc(n); memcpy(d->vhdr[k], md_g_data(b), n); d->vhdr_n[k] = (int)n; } }
+            if (md_g_find_buf(md, key, &b) && b && md_g_data(b) && md_g_size(b)) { size_t n = md_g_size(b); d->vhdr[k] = malloc(n); if (d->vhdr[k]) { memcpy(d->vhdr[k], md_g_data(b), n); d->vhdr_n[k] = (int)n; } } }
         void *eb = NULL; const uint8_t *asc = NULL; int an = 0;   // AAC without csd-0: the configuration from "esds" (Pikmin 3 Deluxe passes its demuxer's format, which has only that)
         if (d->type == MD_TYPE_AAC && md && !d->vhdr_n[0] && md_g_find_buf(md, "esds", &eb) && eb && md_g_data(eb) && md_g_size(eb)
             && (an = esds_asc(md_g_data(eb), md_g_size(eb), &asc)) > 0) { d->vhdr[0] = malloc((size_t)an); memcpy(d->vhdr[0], asc, (size_t)an); d->vhdr_n[0] = an; }
@@ -1365,9 +1365,11 @@ static int md_out_tex(mdec_t *d, int i, void *buf) {
         const uint8_t *src = d->out[i].frm;
         if (bgr) {   // into a copy: the slot's picture stays RGBA for another GetOutputBuffer of the same slot
             size_t n = (size_t)d->w * h * 4;
-            if (d->bgra_cap < n) { free(d->bgra); d->bgra = malloc(n); d->bgra_cap = n; }
-            for (size_t k = 0; k < n; k += 4) { d->bgra[k] = src[k + 2]; d->bgra[k + 1] = src[k + 1]; d->bgra[k + 2] = src[k]; d->bgra[k + 3] = src[k + 3]; }
-            src = d->bgra;
+            if (d->bgra_cap < n) { uint8_t *nb = realloc(d->bgra, n); if (nb) { d->bgra = nb; d->bgra_cap = n; } }
+            if (d->bgra_cap >= n) {
+                for (size_t k = 0; k < n; k += 4) { d->bgra[k] = src[k + 2]; d->bgra[k + 1] = src[k + 1]; d->bgra[k + 2] = src[k]; d->bgra[k + 3] = src[k + 3]; }
+                src = d->bgra;
+            }   /* sin memoria para el intercambio BGR: se escribe RGBA tal cual antes que en NULL */
         }
         nvn_host_write_texture(tex, src, w, h, (size_t)d->w * 4, NULL, NULL);
     }

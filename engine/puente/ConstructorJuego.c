@@ -63,6 +63,7 @@ extern pn_py_status Py_InitializeFromConfig(const void *config)
 struct pn_constructor_contexto {
     atomic_int *cancelado;
     pn_constructor_etapa_t etapa;
+    void *trabajo;   /* trabajo_t dueño: un ctx viejo no escribe en el trabajo nuevo */
 };
 
 typedef struct {
@@ -138,8 +139,10 @@ void pn_constructor_progreso(pn_constructor_contexto_t *ctx,
                              const char *detalle_es) {
     if (!ctx) return;
     pthread_mutex_lock(&g_mutex);
-    if (g_actual) {
+    if (g_actual && ctx->trabajo == (void *)g_actual) {
         if (total > 0) {
+            if (hechos > total) hechos = total;   /* hechos*100 desbordaba con cuentas enormes */
+            if (hechos < 0) hechos = 0;
             long long pct = hechos * 100 / total;
             if (pct < 0) pct = 0;
             if (pct > 100) pct = 100;
@@ -267,7 +270,7 @@ static void ejecutar(trabajo_t *t) {
             r = PN_CONSTRUCTOR_SIN_BACKEND;
             poner_error(error, sizeof error, falta_de_etapa(etapa));
         } else {
-            pn_constructor_contexto_t ctx = {&t->cancelado, etapa};
+            pn_constructor_contexto_t ctx = {&t->cancelado, etapa, t};
             r = fn(backend.usuario, &peticion, &ctx, error, sizeof error);
         }
 
@@ -505,7 +508,22 @@ static size_t json_escapar(char *dst, size_t capacidad, const char *src) {
         if (dst && n + len < capacidad) memcpy(dst + n, s, len);
         n += len;
     }
-    if (dst && capacidad > 0) dst[n < capacidad ? n : capacidad - 1] = '\0';
+    if (dst && capacidad > 0) {
+        size_t fin = n < capacidad ? n : capacidad - 1;
+        /* No partir un carácter UTF-8 al truncar: el JSON quedaba con
+         * bytes inválidos y Swift lo leía vacío/reemplazado. Se retrocede
+         * hasta el inicio del carácter incompleto. */
+        if (fin < n) {
+            size_t i = fin;
+            while (i > 0 && (dst[i - 1] & 0xC0) == 0x80) i--;
+            if (i > 0 && (dst[i - 1] & 0xC0) == 0xC0) {
+                unsigned char lead = (unsigned char)dst[i - 1];
+                size_t espera = lead >= 0xF0 ? 4 : lead >= 0xE0 ? 3 : 2;
+                if (fin - (i - 1) < espera) fin = i - 1;
+            }
+        }
+        dst[fin] = '\0';
+    }
     return n;
 }
 

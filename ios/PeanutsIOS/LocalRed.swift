@@ -90,8 +90,16 @@ enum LocalRed {
             "b": buildTexto,
             "m": mods.lowercased(),
             "n": nombre,
-            "c": maximo > 0 ? "\(cuenta)/\(maximo)" : "-",
-            "p": String(puerto > 0 ? puerto : puertoPorDefecto),
+            // Como RoomTxt.encode y su propio decodificador:
+            // cuenta recortada al máximo y máximo de sala
+            // válido, o «-» (antes anunciaba «9/8» que el
+            // otro lado rechazaba entero).
+            "c": (1...8).contains(maximo)
+                ? "\(min(max(cuenta, 0), maximo))/\(maximo)" : "-",
+            // Un puerto fuera de rango (del motor o dañado)
+            // no viaja en el TXT ni llega a Int32(puerto).
+            "p": String((1...65535).contains(puerto)
+                        ? puerto : puertoPorDefecto),
             "d": visibleTexto,
         ]
     }
@@ -101,40 +109,50 @@ enum LocalRed {
     /// nil sin lanzar. Otra versión de protocolo conserva solo
     /// nombre y title ID.
     static func decodificarTXT(_ txt: [String: String]) -> SalaAnunciada? {
-        guard let v = txt["v"], let version = Int(v) else { return nil }
+        // Como RoomTxt.decode: versión 1..9999 en dígitos,
+        // nombre obligatorio limpio de 32 bytes en cualquier
+        // versión, hex sin distinguir mayúsculas y «c»
+        // obligatorio en v1.
+        guard let v = txt["v"],
+              v.range(of: "^[0-9]{1,4}$",
+                      options: .regularExpression) != nil,
+              let version = Int(v), version >= 1 else { return nil }
         let titleID = txt["t"].flatMap {
             $0.range(of: "^[0-9A-Fa-f]{16}$",
                      options: .regularExpression) != nil
                 ? $0.uppercased() : nil
         }
-        if version != 1 {
-            return SalaAnunciada(
-                version: version, titleID: titleID, build: nil,
-                mods: sinMods, nombre: txt["n"] ?? "",
-                cuenta: 0, maximo: 0, puerto: puertoPorDefecto,
-                versionVisible: nil)
-        }
-        // Nombre de la red: sin controles ni tabuladores
-        // (viaja luego en líneas nombre\tip\tpuerto al motor).
         let nombreLimpio = (txt["n"] ?? "").unicodeScalars.map {
             CharacterSet.controlCharacters.contains($0)
                 ? " " : String($0)
         }.joined().trimmingCharacters(in: .whitespaces)
+        guard !nombreLimpio.isEmpty,
+              nombreLimpio.utf8.count <= 32 else { return nil }
+        if version != 1 {
+            return SalaAnunciada(
+                version: version, titleID: titleID, build: nil,
+                mods: sinMods, nombre: nombreLimpio,
+                cuenta: 0, maximo: 0, puerto: puertoPorDefecto,
+                versionVisible: nil)
+        }
         guard let titleID,
-              let mods = txt["m"],
-              mods.range(of: "^[0-9a-f]{16}$",
-                         options: .regularExpression) != nil,
-              !nombreLimpio.isEmpty,
-              nombreLimpio.utf8.count <= 32,
-              let puertoTexto = txt["p"], let puerto = Int(puertoTexto),
-              (1...65535).contains(puerto)
+              let modsCrudos = txt["m"],
+              modsCrudos.range(of: "^[0-9A-Fa-f]{16}$",
+                               options: .regularExpression) != nil,
+              let puertoTexto = txt["p"],
+              puertoTexto.range(of: "^[0-9]{1,5}$",
+                                options: .regularExpression) != nil,
+              let puerto = Int(puertoTexto),
+              (1...65535).contains(puerto),
+              txt["c"] != nil
         else { return nil }
+        let mods = modsCrudos.lowercased()
         var build: String?
         if let b = txt["b"], b != "-" {
-            guard b.range(of: "^[0-9a-f]{16}$",
+            guard b.range(of: "^[0-9A-Fa-f]{16}$",
                           options: .regularExpression) != nil
             else { return nil }
-            build = b
+            build = b.lowercased()
         }
         var cuenta = 0
         var maximo = 0
@@ -393,7 +411,9 @@ enum LocalRed {
                              build: String? = nil,
                              trucosActivados: Bool = true) -> [String] {
         guard trucosActivados else { return [] }
-        return trucos.compactMap { truco in
+        // Sin líneas repetidas: el mismo truco dos veces en
+        // la lista es el mismo conjunto que corre.
+        return Array(Set(trucos.compactMap { truco in
             let esMaster = truco.codigo?.hasPrefix("{master}") ?? false
             guard esMaster || truco.activado,
                   let codigo = truco.codigo, !codigo.isEmpty
@@ -416,15 +436,27 @@ enum LocalRed {
                 }
             }
             guard !palabras.isEmpty else { return nil }
-            let clave = build.map {
-                String($0.prefix(16)).uppercased()
-            } ?? (truco.nombreArchivo as NSString?)?
-                .deletingPathExtension.uppercased()
-                ?? truco.nombre
+            // Clave canónica sin tabuladores ni saltos: una
+            // clave con ellos rompía la línea de la huella y
+            // dos dispositivos no coincidían nunca.
+            let claveCruda: String
+            if let build,
+               build.range(of: "^[0-9A-Fa-f]{16,64}$",
+                           options: .regularExpression) != nil {
+                claveCruda = String(build.prefix(16)).uppercased()
+            } else {
+                claveCruda = (truco.nombreArchivo as NSString?)?
+                    .deletingPathExtension.uppercased()
+                    ?? truco.nombre
+            }
+            let clave = claveCruda.unicodeScalars.map {
+                CharacterSet.controlCharacters.contains($0)
+                    ? "_" : String($0)
+            }.joined()
             return "k\t\(clave)\t"
                 + ModKits.sha256Hex(
                     Data(palabras.joined(separator: " ").utf8))
-        }
+        }))
     }
 
     /// Huella completa del próximo arranque, como
@@ -442,13 +474,18 @@ enum LocalRed {
         var lineas = lineasTrucos(
             trucos.filter { $0.juegoID == juegoID },
             build: build, trucosActivados: trucosActivados)
-        if let base = RutasJuego.base {
+        if let base = RutasJuego.base,
+           PartidasJuegoView.componenteSeguro(juegoID) {
             var ganadas: Set<String> = []
             for mod in mods where mod.juegoID == juegoID
-                && mod.activado {
-                let romfs = base.appendingPathComponent(
-                    "root/mods-stage/\(juegoID)/\(mod.id)/romfs",
-                    isDirectory: true)
+                && mod.activado
+                && PartidasJuegoView.componenteSeguro(mod.id) {
+                let romfs = base
+                    .appendingPathComponent("root/mods-stage",
+                                            isDirectory: true)
+                    .appendingPathComponent(juegoID, isDirectory: true)
+                    .appendingPathComponent(mod.id, isDirectory: true)
+                    .appendingPathComponent("romfs", isDirectory: true)
                 let enumerador = FileManager.default.enumerator(
                     at: romfs,
                     includingPropertiesForKeys: [.isRegularFileKey])
@@ -458,7 +495,11 @@ enum LocalRed {
                         .isRegularFile == true else { continue }
                     let relativo = String(hijo.path.dropFirst(
                         romfs.path.count + 1))
-                    guard ganadas.insert(relativo).inserted
+                    // La ruta ganada se compara como la monta
+                    // el sistema de archivos: sin mayúsculas
+                    // ni forma Unicode distinta.
+                    guard ganadas.insert(relativo.lowercased()
+                        .precomposedStringWithCanonicalMapping).inserted
                     else { continue }
                     lineas.append(
                         "r\t\(relativo)\t\(sha256Archivo(hijo))")
@@ -468,19 +509,73 @@ enum LocalRed {
         return huellaMods(lineas: lineas)
     }
 
+    // Caché de hashes como ModsFingerprint.Hashes del
+    // original (ruta, tamaño, fecha): la huella se pide en
+    // cada fila de sala y en cada arranque, y rehashear un
+    // romfs de gigas en LiveContainer es tiempo y memoria.
+    private static let cerrojoHash = NSLock()
+    private static var cacheHash: [String: String]?
+
     private static func sha256Archivo(_ url: URL) -> String {
+        let valores = try? url.resourceValues(forKeys: [
+            .fileSizeKey, .contentModificationDateKey])
+        let claveCache = "\(url.path)\t\(valores?.fileSize ?? -1)\t"
+            + "\(valores?.contentModificationDate?.timeIntervalSince1970 ?? 0)"
+        let cacheable = !url.path.contains("\t")
+            && !url.path.contains("\n")
+        if cacheable {
+            cerrojoHash.lock()
+            if cacheHash == nil {
+                cacheHash = [:]
+                if let base = RutasJuego.base,
+                   let texto = try? String(
+                       contentsOf: base.appendingPathComponent(
+                           "local-hash-cache.tsv"),
+                       encoding: .utf8) {
+                    for linea in texto.split(separator: "\n") {
+                        let partes = linea.split(separator: "\t")
+                            .map(String.init)
+                        if partes.count == 4, partes[3].count == 64 {
+                            cacheHash?[partes[..3].joined(
+                                separator: "\t")] = partes[3]
+                        }
+                    }
+                }
+            }
+            let guardado = cacheHash?[claveCache]
+            cerrojoHash.unlock()
+            if let guardado { return guardado }
+        }
         guard let lector = try? FileHandle(forReadingFrom: url)
         else { return "unreadable" }
         defer { try? lector.close() }
         var hash = SHA256()
-        while true {
-            let trozo = lector.readData(ofLength: 1 << 16)
-            if trozo.isEmpty { break }
-            hash.update(data: trozo)
+        do {
+            while let trozo = try lector.read(upToCount: 1 << 16),
+                  !trozo.isEmpty {
+                hash.update(data: trozo)
+            }
+        } catch {
+            return "unreadable"
         }
-        return hash.finalize().map {
+        let resultado = hash.finalize().map {
             String(format: "%02x", $0)
         }.joined()
+        if cacheable, let base = RutasJuego.base {
+            cerrojoHash.lock()
+            cacheHash?[claveCache] = resultado
+            let texto = (cacheHash ?? [:])
+                .map { "\($0.key)\t\($0.value)" }
+                .sorted().joined(separator: "\n") + "\n"
+            try? FileManager.default.createDirectory(
+                at: base, withIntermediateDirectories: true)
+            try? texto.write(
+                to: base.appendingPathComponent(
+                    "local-hash-cache.tsv"),
+                atomically: true, encoding: .utf8)
+            cerrojoHash.unlock()
+        }
+        return resultado
     }
 
     /// Build principal del pack (pack.tsv), para la clave de
@@ -539,14 +634,37 @@ enum LocalRed {
             return nil
         }
         let partes = guardada.split(separator: "|").map(String.init)
+        // Caducidad finita y como mucho a 2 minutos: un
+        // valor guardado «inf» o muy futuro no arma una
+        // unión eterna.
         guard partes.count == 2, let caduca = Double(partes[1]),
+              caduca.isFinite,
               ahora.timeIntervalSince1970 < caduca,
+              caduca <= ahora.timeIntervalSince1970
+                  + caducidadUnion + 5,
               let endpoint = endpointDeDireccion(partes[0]) else {
             armadas[titleID.uppercased()] = nil
             UserDefaults.standard.set(armadas, forKey: claveUnionArmada)
             return nil
         }
         return endpoint
+    }
+
+    /// ¿Sigue vigente la unión armada de este título y
+    /// endpoint? Solo lee (para decidir pestañas al dibujar,
+    /// sin limpiar nada en mitad de un render).
+    static func hayUnionArmada(titleID: String,
+                               endpointTexto: String,
+                               ahora: Date = Date()) -> Bool {
+        guard let guardada = leerUnionesArmadas()[
+                titleID.uppercased()] else { return false }
+        let partes = guardada.split(separator: "|").map(String.init)
+        guard partes.count == 2, partes[0] == endpointTexto,
+              let caduca = Double(partes[1]), caduca.isFinite
+        else { return false }
+        return ahora.timeIntervalSince1970 < caduca
+            && caduca <= ahora.timeIntervalSince1970
+                + caducidadUnion + 5
     }
 
     static func limpiarUnionArmada(titleID: String? = nil) {
@@ -634,6 +752,12 @@ enum LocalRed {
     static func lineasEntorno(rol: String, endpoint: Endpoint?,
                               idJugador: String,
                               huellaMods: String) -> [String] {
+        // Sin endpoint válido no hay «join::puerto», y un
+        // ID/huella con saltos no inyecta líneas de entorno.
+        guard idJugadorValido(idJugador),
+              huellaMods.range(of: "^[0-9a-f]{16}$",
+                               options: .regularExpression) != nil,
+              rol != "unirse" || endpoint != nil else { return [] }
         let coop = rol == "unirse"
             ? "join:\(endpoint?.direccion ?? ""):\(endpoint?.puerto ?? puertoPorDefecto)"
             : "auto"
@@ -734,12 +858,22 @@ enum LocalRed {
         guard let funcion = simbolo("nxhost_peanuts_local_hosts",
                                     como: FnAnfitriones.self)
         else { return -1 }
-        let texto = salas.filter { !$0.direccion.isEmpty }.map {
-            let nombre = $0.nombre.unicodeScalars.map {
+        let texto = salas.compactMap { sala -> String? in
+            // Dirección IPv4 y puerto de verdad: una con
+            // tabulador/salto inyectaba anfitriones falsos.
+            let octetos = sala.direccion.split(separator: ".")
+            guard octetos.count == 4,
+                  octetos.allSatisfy({ octeto in
+                      !octeto.isEmpty && octeto.count <= 3
+                          && octeto.allSatisfy { $0.isNumber }
+                          && (Int(octeto) ?? 256) <= 255
+                  }),
+                  (1...65535).contains(sala.puerto) else { return nil }
+            let nombre = sala.nombre.unicodeScalars.map {
                 CharacterSet.controlCharacters.contains($0)
                     ? " " : String($0)
             }.joined()
-            return "\(nombre)\t\($0.direccion)\t\($0.puerto)"
+            return "\(nombre)\t\(sala.direccion)\t\(sala.puerto)"
         }.joined(separator: "\n")
         return texto.withCString { funcion($0) }
     }
@@ -777,6 +911,10 @@ final class RedLocalBonjour: NSObject, ObservableObject,
     func pararBusqueda() {
         navegador.stop()
         buscando = false
+        // Al parar, lo descubierto deja de ser «cercano»:
+        // la lista vieja no se une a salas que ya no están.
+        servicios.removeAll()
+        salas.removeAll()
     }
 
     /// Anuncia la sala del anfitrión; al cambiar el TXT (jugadores,
@@ -786,9 +924,11 @@ final class RedLocalBonjour: NSObject, ObservableObject,
             nombreAnuncio = LocalRed.nombreServicioNuevo()
         }
         pararAnuncio()
+        let puertoSeguro = (1...65535).contains(puerto)
+            ? puerto : LocalRed.puertoPorDefecto
         let servicio = NetService(
             domain: "local.", type: LocalRed.tipoServicio,
-            name: nombreAnuncio, port: Int32(puerto))
+            name: nombreAnuncio, port: Int32(puertoSeguro))
         servicio.delegate = self
         servicio.setTXTRecord(NetService.data(
             fromTXTRecord: txt.mapValues { Data($0.utf8) }))
@@ -839,7 +979,10 @@ final class RedLocalBonjour: NSObject, ObservableObject,
     }
 
     func netServiceDidPublish(_ sender: NetService) {
-        if sender === anuncio { anunciando = true }
+        if sender === anuncio {
+            anunciando = true
+            salas.removeAll { $0.servicio == nombreAnuncio }
+        }
     }
 
     func netService(_ sender: NetService,
@@ -851,11 +994,19 @@ final class RedLocalBonjour: NSObject, ObservableObject,
     }
 
     private func actualizar(_ servicio: NetService) {
+        // El propio anuncio nunca es una sala cercana,
+        // también tras parar el anuncio (anuncio ya nil).
         guard servicio !== anuncio,
+              servicio.name != nombreAnuncio,
               let datosTXT = servicio.txtRecordData() else { return }
         let txt = NetService.dictionary(fromTXTRecord: datosTXT)
             .mapValues { String(decoding: $0, as: UTF8.self) }
-        guard var sala = LocalRed.decodificarTXT(txt) else { return }
+        guard var sala = LocalRed.decodificarTXT(txt) else {
+            // TXT que pasó a inválido: la sala vieja no
+            // sigue en la lista como compatible.
+            salas.removeAll { $0.servicio == servicio.name }
+            return
+        }
         sala.servicio = servicio.name
         sala.direccion = Self.ipv4(de: servicio) ?? ""
         if let i = salas.firstIndex(where: {

@@ -49,12 +49,24 @@ static uint32_t leer(const volatile uint32_t *w) {
 static esp_encolada *enc_buscar(const volatile uint32_t *w, int crear) {
     uint64_t x = ((uint64_t)(uintptr_t)w >> 2) * 0x9e3779b97f4a7c15ull;
     size_t i = (size_t)(x >> 40) & (ESP_TABLA - 1);
+    esp_encolada *libre = NULL;
     for (size_t k = 0; k < ESP_TABLA; k++) {
         esp_encolada *e = &g_enc[(i + k) & (ESP_TABLA - 1)];
         if (e->word == w) return e;
         if (!e->word) { if (crear) { e->word = (volatile uint32_t *)w; return e; } return NULL; }
+        /* Candidata a desalojo: su señal ya aterrizó, la memoria manda. */
+        if (crear && !libre && e->fence <= B.completado(B.ctx)) libre = e;
     }
-    return NULL;   /* tabla llena: la espera verá memoria y aparcará, no pasará mal */
+    if (crear && libre) {
+        /* La tabla nunca desalojaba: tras 256 palabras distintas en la
+         * vida del proceso, toda señal nueva quedaba sin registrar y
+         * cada espera aparcaba hasta el tope de 200 ms. Reusar una
+         * completada es seguro: decidir() solo mira las en vuelo. */
+        libre->word = (volatile uint32_t *)w;
+        libre->value = 0; libre->fence = 0; libre->exact = 0;
+        return libre;
+    }
+    return NULL;   /* tabla llena y todo en vuelo: la espera aparcará, no pasará mal */
 }
 static int enc_en_vuelo(const esp_encolada *e) {
     return e && e->fence > B.completado(B.ctx);
@@ -87,7 +99,10 @@ static int gw_es_cpu(const volatile uint32_t *w) {
 }
 static void gw_nota(const volatile uint32_t *w, int por_memoria) {
     esp_gate_word *g = gw_buscar(w, por_memoria);
-    if (g) g->cpu = por_memoria ? g->cpu + 1 : 0;
+    /* Tope: cpu crecía sin límite por cada liberación (y el veto es
+     * -1000000, que también subía): a la larga, overflow con signo. */
+    if (g && por_memoria && g->cpu < ESP_GATE_LEARN) g->cpu++;
+    else if (g && !por_memoria && g->cpu > 0) g->cpu = 0;
 }
 
 /* ---------- mapa lógico → físico ---------- */
@@ -318,6 +333,10 @@ static unsigned drenar_cola(esp_cola *q, int forzar) {
             if (nl && !forzar && decidir(&nd->p, nd->logico) == DEC_APARCA) break;
             if (nl && !forzar && decidir(&nd->p, nd->logico) == DEC_ESPERA_CPU &&
                 !esp_predicado(leer(nd->p.word), nd->p.mode, nd->p.value)) break;
+            /* Una espera GL que no es cabeza entraba en el lote sin
+             * esperar su fence: solo la cabeza pasa por esperar_gl.
+             * Cortar el lote; la siguiente vuelta la trata de cabeza. */
+            if (nl && !forzar && decidir(&nd->p, nd->logico) == DEC_ESPERA_GL) break;
             q->head = nd->next; if (!q->head) q->tail = NULL;
             lote[nl] = nd->p; logicos[nl] = nd->logico; nl++;
             free(nd); hechas++;
@@ -433,10 +452,12 @@ int esp_esperar_logico(uint64_t fence, uint64_t timeout_ns, int acq) {
         if (!fisico) return 0;
         return B.esperar_fisico(B.ctx, fisico, timeout_ns, acq);
     }
-    if (fence <= g_ultimo_logico && timeout_ns) {
-        /* reservado y podado del mapa: ya completó */
+    if (fence <= g_ultimo_logico) {
+        /* Reservado y podado del mapa: ya completó. También al sondear
+         * (timeout 0): antes caía a esperar_fisico con el número lógico
+         * como si fuera físico, un fence ajeno cualquiera. */
         return 1;
     }
     return B.esperar_fisico(B.ctx, fence, timeout_ns, acq);
 }
-void esp_stats_get(esp_stats *out) { *out = g_stats; }
+void esp_stats_get(esp_stats *out) { if (out) *out = g_stats; }

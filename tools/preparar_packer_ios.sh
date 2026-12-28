@@ -34,11 +34,21 @@ comprueba_macho() { # archivo simbolo
 }
 descarga() { # url sha256|-
     f=$DL/$(basename "$1")
-    [ -f "$f" ] || curl -fSL --proto '=https' --tlsv1.2 -o "$f.part" "$1" && mv "$f.part" "$f"
+    # Antes: «[ -f ] || curl && mv» movía un .part viejo sobre la
+    # caché buena, y una caché con el hash mal nunca se rebajaba.
+    if [ -f "$f" ] && [ "$2" != "-" ] && echo "$2  $f" | shasum -a 256 -c - >/dev/null 2>&1; then
+        echo "$f"; return
+    fi
+    if [ ! -f "$f" ] || [ "$2" != "-" ]; then
+        rm -f "$f.part"
+        curl -fSL --proto '=https' --tlsv1.2 -o "$f.part" "$1" || falla "no se pudo descargar $1"
+        mv "$f.part" "$f"
+    fi
     if [ "$2" != "-" ]; then
-        echo "$2  $f" | shasum -a 256 -c - || falla "SHA-256 de $f no coincide"
+        # A stderr: stdout es la ruta que captura quien llama.
+        echo "$2  $f" | shasum -a 256 -c - >&2 || falla "SHA-256 de $f no coincide"
     else
-        shasum -a 256 "$f"
+        shasum -a 256 "$f" >&2
     fi
     echo "$f"
 }
@@ -49,7 +59,7 @@ XCF_TAR=$(descarga "https://www.python.org/ftp/python/$PYV/python-$PYV-iOS-XCfra
 rm -rf "$STAGE/Python.xcframework" "$STAGE/xcf"
 mkdir -p "$STAGE/xcf"
 tar -xzf "$XCF_TAR" -C "$STAGE/xcf"
-XCF=$(find "$STAGE/xcf" -maxdepth 3 -name Python.xcframework -type d | head -1)
+XCF=$(find "$STAGE/xcf" -maxdepth 3 -name Python.xcframework -type d | sort | head -1)
 [ -n "$XCF" ] || falla "el tarball de python.org no trae Python.xcframework"
 mv "$XCF" "$STAGE/Python.xcframework"
 FW=$STAGE/Python.xcframework/ios-arm64/Python.framework
@@ -76,7 +86,7 @@ cmake -S "$STAGE/src/capstone-5.0.7/src" -B "$STAGE/build-capstone" \
     -DCAPSTONE_BUILD_TESTS=OFF -DCAPSTONE_BUILD_CSTOOL=OFF \
     -DCAPSTONE_INSTALL=OFF > "$STAGE/capstone.log"
 cmake --build "$STAGE/build-capstone" >> "$STAGE/capstone.log"
-CAP_LIB=$(find "$STAGE/build-capstone" -name 'libcapstone*.dylib' | head -1)
+CAP_LIB=$(find "$STAGE/build-capstone" -name 'libcapstone*.dylib' | sort | head -1)
 [ -n "$CAP_LIB" ] || falla "capstone no produjo libcapstone.dylib (ver capstone.log)"
 cp -L "$CAP_LIB" "$STAGE/libcapstone.dylib"
 comprueba_macho "$STAGE/libcapstone.dylib" cs_version

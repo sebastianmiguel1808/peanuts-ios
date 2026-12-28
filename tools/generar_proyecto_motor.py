@@ -10,6 +10,7 @@ explícitas y con motivo. Uso:
     python3 tools/generar_proyecto_motor.py           # escribe
     python3 tools/generar_proyecto_motor.py --check   # CI: sale 1 si caducó
 """
+import argparse
 import glob
 import os
 import sys
@@ -64,7 +65,8 @@ INCLUIR = [
     "engine/peanuts/peanuts/coop/*.c",
     "engine/peanuts/peanuts/net/*.c",
     "engine/peanuts/peanuts/import/*.c",
-    "engine/peanuts/peanuts/pack_worker/*.c",
+    # pack_worker/*.c NO va: está en EXCLUIR (antes el glob y la
+    # exclusión se anulaban y parecía incluido sin estarlo).
     # Companion runtime C++ (peanuts_rt de su CMakeLists)
     "engine/peanuts/peanuts/rt/mods/*.cpp",
     "engine/peanuts/peanuts/rt/shim/*.cpp",
@@ -83,16 +85,41 @@ INCLUIR = [
 ]
 
 
+def _excluida(f):
+    # Exacta o carpeta (con / final): antes startswith a secas, y
+    # excluir hle_audio.c también excluía un futuro hle_audio.cpp
+    # o hle_audio.c.bak en silencio.
+    return any(f == e or (e.endswith("/") and f.startswith(e))
+               for e, _ in EXCLUIR)
+
+
+# Centinelas: si el árbol está a medias (ci-repo sin reunir, clon
+# parcial), generar encogería project.yml en silencio. Con estos y
+# el suelo, el generador cae antes de escribir nada.
+CENTINELAS = ("engine/peanuts/host/main.c",
+              "engine/apple/front/front_ios.m",
+              "engine/apple/gfx/nvn/nvn_mtl.m",
+              "engine/apple/plat/plat_apple.c",
+              "engine/puente/PeanutsMotor.c")
+
+
 def fuentes():
     out = []
     for patron in INCLUIR:
         for f in sorted(glob.glob(patron, recursive=True)):
-            if any(f.startswith(e) or f == e for e, _ in EXCLUIR):
+            if _excluida(f):
                 continue
             if "/tests/" in f or "/test/" in f or f.endswith("_tmpl.c") or f.endswith("_tmpl.S") or f.endswith("/util.S"):
                 continue
+            if os.path.islink(f):
+                raise SystemExit(f"fuente symlink no admitida: {f}")
             if f not in out:
                 out.append(f)
+    faltan = [c for c in CENTINELAS if c not in out]
+    if faltan or len(out) < 400:
+        raise SystemExit(f"árbol incompleto: {len(out)} fuentes, "
+                         f"faltan centinelas {faltan} (¿sin reunir "
+                         "el motor? ci_reunir_motor.py primero)")
     return out
 
 
@@ -285,6 +312,10 @@ def project_yml(fs):
     a('        MARKETING_VERSION: "0.2.3"')
     a('        CURRENT_PROJECT_VERSION: "1"')
     a("        INFOPLIST_FILE: PeanutsIOS/Info.plist")
+    # Explícito, no solo el bloque entitlements de xcodegen: la
+    # firma ad-hoc de CI lee ese archivo generado y un build firmado
+    # local debe pedir lo mismo (Increased Memory Limit).
+    a("        CODE_SIGN_ENTITLEMENTS: PeanutsIOS/PeanutsIOS.entitlements")
     a("        CODE_SIGNING_ALLOWED: NO")
     a('        TARGETED_DEVICE_FAMILY: "1,2"')
     a('        SWIFT_VERSION: "5.0"')
@@ -397,6 +428,9 @@ def project_yml(fs):
                  "-Wl,-exported_symbol,_rws_heads "
                  "-Wl,-exported_symbol,_rws_asked "
                  "-Wl,-exported_symbol,_rws_word")
+    assert len(raices) == len(set(raices)), "raíz -u duplicada"
+    assert len(debiles) == len(set(debiles)), "débil -U duplicado"
+    assert not set(raices) & set(debiles), "símbolo raíz y débil a la vez"
     a("        OTHER_LDFLAGS: -lc++ -force_load $(BUILT_PRODUCTS_DIR)/libPeanutsMotor.a -force_load $(SRCROOT)/../engine/kits/target/aarch64-apple-ios/release/libpeanuts_kits.a "
       + packer_ld + " "
       + " ".join(f"-Wl,-u,_{s}" for s in raices)
@@ -418,12 +452,17 @@ def manifiesto(fs):
 
 
 def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--check", action="store_true",
+                    help="no escribe; sale 1 si caducó")
+    args = ap.parse_args()
     fs = fuentes()
     salidas = {"ios/project.yml": project_yml(fs),
                "engine/manifests/fuentes-motor.txt": manifiesto(fs)}
-    if "--check" in sys.argv:
+    if args.check:
         mal = [p for p, c in salidas.items()
-               if not os.path.exists(p) or open(p).read() != c]
+               if not os.path.exists(p)
+               or open(p, encoding="utf-8").read() != c]
         if mal:
             print("caducado:", ", ".join(mal),
                   "— regenera con tools/generar_proyecto_motor.py")
@@ -431,8 +470,9 @@ def main():
         print(f"al día: {len(fs)} fuentes")
         return 0
     for p, c in salidas.items():
-        with open(p, "w") as fh:
+        with open(p + ".tmp", "w", encoding="utf-8", newline="\n") as fh:
             fh.write(c)
+        os.replace(p + ".tmp", p)
         print("escrito", p)
     print(len(fs), "fuentes")
     return 0

@@ -99,7 +99,8 @@ struct UsuariosView: View {
                           >= Self.maxUsuarios)
                 if tienda.superficie.usuarios.count >= Self.maxUsuarios {
                     Text("Tope alcanzado: "
-                         + "\(tienda.superficie.usuarios.count) usuarios, "
+                         + textoCantidad(tienda.superficie.usuarios.count,
+                                        "usuario", "usuarios") + ", "
                          + "máximo \(Self.maxUsuarios).")
                         .font(.caption).foregroundStyle(.secondary)
                 }
@@ -153,7 +154,9 @@ struct UsuariosView: View {
             return
         }
         tienda.superficie.usuarios.removeAll { $0.id == usuario.id }
-        tienda.borrarFotoUsuario(id: usuario.id)
+        if PartidasJuegoView.componenteSeguro(usuario.id) {
+            tienda.borrarFotoUsuario(id: usuario.id)
+        }
         if tienda.superficie.usuarioActivoID == usuario.id {
             tienda.superficie.usuarioActivoID =
                 tienda.superficie.usuarios.first?.id
@@ -303,12 +306,17 @@ struct UsuarioEditorView: View {
         .onDisappear { confirmarNombre() }
         .fileImporter(isPresented: $eligiendoFoto, allowedContentTypes: [.image],
                       allowsMultipleSelection: false) { resultado in
-            guard case .success(let urls) = resultado, let url = urls.first,
-                  indice != nil else { return }
+            let urls: [URL]
+            switch resultado {
+            case .success(let elegidas): urls = elegidas
+            case .failure(let error):
+                aviso = mensajeErrorSelector(error, que: "la foto")
+                return
+            }
+            guard let url = urls.first, indice != nil else { return }
             let accediendo = url.startAccessingSecurityScopedResource()
             defer { if accediendo { url.stopAccessingSecurityScopedResource() } }
-            if let datos = try? Data(contentsOf: url),
-               datos.count <= 5 * 1024 * 1024,
+            if let datos = url.datosSiNoPasaDe(5 * 1024 * 1024),
                UIImage(data: datos) != nil {
                 if guardarFotoVerificada(datos) {
                     aviso = nil
@@ -323,12 +331,21 @@ struct UsuarioEditorView: View {
         .fileImporter(isPresented: $eligiendoFotoFirmware,
                       allowedContentTypes: [.item],
                       allowsMultipleSelection: false) { resultado in
-            guard case .success(let urls) = resultado, let url = urls.first,
-                  indice != nil else { return }
+            let urls: [URL]
+            switch resultado {
+            case .success(let elegidas): urls = elegidas
+            case .failure(let error):
+                aviso = mensajeErrorSelector(
+                    error, que: "la foto del firmware")
+                return
+            }
+            guard let url = urls.first, indice != nil else { return }
             let accediendo = url.startAccessingSecurityScopedResource()
             defer { if accediendo { url.stopAccessingSecurityScopedResource() } }
-            // AvatarImage del firmware propio: 256x256 RGBA en Yaz0.
-            if let datos = try? Data(contentsOf: url),
+            // AvatarImage del firmware propio: 256x256 RGBA en
+            // Yaz0 (salida de 256 KiB); un archivo de gigas no
+            // es eso y no se carga entero para comprobarlo.
+            if let datos = url.datosSiNoPasaDe(4 * 1024 * 1024),
                let imagen = MiiCharInfo.fotoFirmware(datos),
                let png = imagen.pngData() {
                 if !guardarFotoVerificada(png) {
@@ -370,22 +387,18 @@ struct UsuarioEditorView: View {
         nombreBorrador = limpio
     }
 
-    /// Guarda la foto y solo marca tieneFoto si la escritura en disco
-    /// se verifica: guardarFotoUsuario traga el error (try?) y deja
-    /// la imagen en memoria, así que se comprueba el archivo que la
-    /// Tienda escribe (Application Support/fotos-usuarios/<id>.img)
-    /// byte a byte. Si no está, se limpia la memoria y se devuelve
-    /// false: sin foto fingida que desaparece al reabrir.
+    /// Guarda la foto y solo marca tieneFoto si la Tienda
+    /// verifica la escritura en disco byte a byte. Si no
+    /// está, se limpia la memoria y se devuelve false: sin
+    /// foto fingida que desaparece al reabrir.
     private func guardarFotoVerificada(_ datos: Data) -> Bool {
-        tienda.guardarFotoUsuario(id: usuarioID, datos: datos)
-        let carpeta = FileManager.default.urls(
-            for: .applicationSupportDirectory, in: .userDomainMask).first?
-            .appendingPathComponent("fotos-usuarios", isDirectory: true)
-        let archivo = carpeta?.appendingPathComponent(usuarioID + ".img")
-        let enDisco = archivo.flatMap { try? Data(contentsOf: $0) }
+        guard PartidasJuegoView.componenteSeguro(usuarioID)
+        else { return false }
+        let guardada = tienda.guardarFotoUsuario(
+            id: usuarioID, datos: datos)
         let indice = tienda.superficie.usuarios
             .firstIndex { $0.id == usuarioID }
-        guard enDisco == datos, let indice else {
+        guard guardada, let indice else {
             tienda.borrarFotoUsuario(id: usuarioID)
             if let indice {
                 tienda.superficie.usuarios[indice].tieneFoto = false
@@ -481,12 +494,18 @@ struct MiisView: View {
         .navigationTitle("Miis")
         .fileImporter(isPresented: $importando, allowedContentTypes: [.item],
                       allowsMultipleSelection: false) { resultado in
-            guard case .success(let urls) = resultado, let url = urls.first
-            else { return }
+            let urls: [URL]
+            switch resultado {
+            case .success(let elegidas): urls = elegidas
+            case .failure(let error):
+                aviso = mensajeErrorSelector(error, que: "los Miis")
+                return
+            }
+            guard let url = urls.first else { return }
             let accediendo = url.startAccessingSecurityScopedResource()
             defer { if accediendo { url.stopAccessingSecurityScopedResource() } }
-            guard let datos = try? Data(contentsOf: url),
-                  datos.count <= 64 * 1024 * 1024 else {
+            guard let datos = url.datosSiNoPasaDe(64 * 1024 * 1024)
+            else {
                 aviso = "Ese archivo no se pudo leer."
                 return
             }
@@ -503,7 +522,8 @@ struct MiisView: View {
             aviso = nuevos.isEmpty
                 ? "Era \(encontrados.queEs), pero esos Miis ya los tienes "
                     + "o ya estás en el tope de \(MiiCharInfo.maxMiis)."
-                : "\(nuevos.count) Mii(s) importados de "
+                : textoCantidad(nuevos.count, "Mii importado",
+                                "Miis importados") + " de "
                     + "\(encontrados.queEs)."
                     + (nuevos.count < encontrados.miis.count
                        ? " Los demás ya los tenías o no cabían "
@@ -513,8 +533,15 @@ struct MiisView: View {
         .fileImporter(isPresented: $comprobandoPiezas,
                       allowedContentTypes: [.folder],
                       allowsMultipleSelection: false) { resultado in
-            guard case .success(let urls) = resultado, let url = urls.first
-            else { return }
+            let urls: [URL]
+            switch resultado {
+            case .success(let elegidas): urls = elegidas
+            case .failure(let error):
+                aviso = mensajeErrorSelector(
+                    error, que: "la carpeta de piezas")
+                return
+            }
+            guard let url = urls.first else { return }
             let accediendo = url.startAccessingSecurityScopedResource()
             defer { if accediendo { url.stopAccessingSecurityScopedResource() } }
             if let piezas = MiiCharInfo.comprobarPiezas(carpeta: url) {
@@ -605,10 +632,15 @@ struct MiiEditorView: View {
                     }
                 case \Mii.gafas:
                     tienda.superficie.miis[i].campos["glass_type"] =
-                        nuevo == "Sin gafas" ? 0 : 1
+                        ["Sin gafas": 0, "Redondas": 1,
+                         "Cuadradas": 2, "De sol": 3][nuevo] ?? 1
                 case \Mii.barba:
+                    // «Bigote» es mustache_type, no barba.
                     tienda.superficie.miis[i].campos["beard_type"] =
-                        nuevo == "Sin barba" ? 0 : 1
+                        ["Sin barba": 0, "Bigote": 0,
+                         "Barba corta": 1, "Barba larga": 2][nuevo] ?? 0
+                    tienda.superficie.miis[i].campos["mustache_type"] =
+                        nuevo == "Bigote" ? 1 : 0
                 case \Mii.colorFavorito:
                     if let j = Usuario.colores.firstIndex(where: {
                         $0.nombre == nuevo
@@ -707,7 +739,10 @@ struct MiiEditorView: View {
                     }
                     Text("Cada campo es el del CharInfo de consola, con su "
                          + "rango; al cambiarlo se reescribe la base que "
-                         + "lee el motor (DM_MII_DB).")
+                         + "lee el motor (DM_MII_DB). Los selectores de "
+                         + "vista previa de estilo de pelo, ojos, boca, "
+                         + "cejas y nariz solo dibujan: su campo de "
+                         + "verdad es el paso a paso de esta pestaña.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
             } else {

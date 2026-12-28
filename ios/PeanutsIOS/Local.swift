@@ -90,7 +90,12 @@ struct LocalView: View {
                   encoding: .utf8) else { return nil }
         for linea in texto.split(separator: "\n") {
             let partes = linea.split(separator: "\t").map(String.init)
-            if partes.count >= 2, partes[0] == "build",
+            // La primera fila build/mod_build, como
+            // RoomCompat.mainBuild: con un mod de código el
+            // main es el suyo y la pantalla, los trucos y la
+            // huella tienen que nombrar el mismo build.
+            if partes.count >= 2,
+               partes[0] == "build" || partes[0] == "mod_build",
                partes[1].hasPrefix("main=") {
                 let id = String(partes[1].dropFirst("main=".count))
                 if id.count >= 16, id.allSatisfy({ $0.isHexDigit }) {

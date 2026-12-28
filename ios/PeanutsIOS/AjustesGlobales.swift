@@ -61,7 +61,7 @@ struct AjustesView: View {
         ("Filtro CRT", "Gráficos"), ("Resolución dinámica", "Gráficos"),
         ("Límite de fps", "Gráficos"), ("Generación de fotogramas", "Gráficos"),
         ("Usar núcleos rápidos", "Gráficos"), ("Aprender shaders jugando", "Gráficos"),
-        ("Overlay", "Gráficos"),
+        ("Superposición", "Gráficos"),
         ("Mandos", "Controles"), ("Mando en pantalla", "Controles"),
         ("Panel en el juego", "Controles"), ("Botón de menú rápido", "Controles"),
         ("Juegos sin companion", "Pantallas"),
@@ -495,7 +495,9 @@ struct AjustesView: View {
             nota("Sin efecto en iOS todavía: se guarda, pero hoy construir y jugar no leen tu NSP/XCI directamente sin segunda copia.")
             LabeledContent("Juegos encontrados", value: "\(tienda.biblioteca.count)")
             LabeledContent("Almacenamiento",
-                           value: "\(tienda.biblioteca.filter { $0.estaListo }.count) listos")
+                           value: textoCantidad(
+                        tienda.biblioteca.filter { $0.estaListo }.count,
+                        "listo", "listos"))
         }
         // PlayTime.totalLine: la fila solo sale una vez se ha
         // jugado a algo («86 h en 7 juegos»).
@@ -679,14 +681,14 @@ struct AjustesView: View {
             nota("Sin Lossless.dll: en iOS viaja como DM_FRAMEGEN al arranque, el método sobre Metal; cada juego puede apagarlo en su página.")
             Toggle("Usar núcleos rápidos", isOn: $tienda.ajustes.nucleosRapidosGlobal)
             Toggle("Aprender shaders jugando", isOn: $tienda.ajustes.aprenderShaders)
-            nota("Sin efecto en iOS todavía: los núcleos rápidos ya van por la QoS del host y la caché Metal no lee el aprendizaje de shaders de Android; se guardan como valores «Predeterminado» de cada juego.")
-            Picker("Overlay", selection: $tienda.ajustes.overlay) {
+            nota("Sin efecto en iOS todavía: los núcleos rápidos ya van por la prioridad del motor y la caché Metal no lee el aprendizaje de shaders de Android; se guardan como valores «Predeterminado» de cada juego.")
+            Picker("Superposición", selection: $tienda.ajustes.overlay) {
                 ForEach(OverlaySuperficie.presets, id: \.self) {
                     Text($0).tag($0)
                 }
             }
             Toggle("Mostrar fps", isOn: $tienda.ajustes.mostrarFps)
-            nota("La píldora, como en el original: Mínimo solo fps; Normal añade la temperatura; Completo añade gráfico, 1% low, batería y RAM (el consumo no tiene fuente en iOS y el frametime va en la tabla, no en la píldora). Personalizado son tus líneas propias: en iOS aún no tiene interruptores por línea y enseña lo de Completo. «Mostrar fps» apaga solo la línea de fps, no la píldora entera; Apagado conserva el preset. Estos son los valores «Predeterminado» de cada juego; en sus diálogos van primero. Calidad original por defecto.")
+            nota("La píldora, como en el original: Mínimo solo fps; Normal añade la temperatura; Completo añade gráfico, 1 % más bajo, batería y RAM (el consumo no tiene fuente en iOS y el tiempo por fotograma va en la tabla, no en la píldora). Personalizado son tus líneas propias: en iOS aún no tiene interruptores por línea y enseña lo de Completo. «Mostrar fps» apaga solo la línea de fps, no la píldora entera; Apagado conserva el ajuste elegido. Estos son los valores «Predeterminado» de cada juego; en sus diálogos van primero. Calidad original por defecto.")
         }
     }
 
@@ -740,7 +742,7 @@ struct AjustesView: View {
         Section("Companion") {
             Toggle("Companion junto al juego",
                    isOn: $tienda.ajustes.companionJuntoAlJuego)
-            nota("Sin efecto en iOS todavía: una sola pantalla en el iPhone, el companion es un panel deslizable sobre el juego y no una segunda pantalla fingida; este ajuste se guarda pero nada lo lee aún. El tamaño del panel de cada juego manda en la vista previa; sobre el juego real el panel aún no aplica ese tamaño.")
+            nota("Sin efecto en iOS todavía: una sola pantalla en el iPhone, el companion es un panel deslizable sobre el juego y no una segunda pantalla fingida; este ajuste se guarda pero nada lo lee aún. El tamaño del panel de cada juego sí manda en la vista previa y sobre el juego real.")
             Picker("Juegos sin companion", selection: $tienda.ajustes.juegoSinCompanion) {
                 ForEach(["Estadísticas en vivo", "Carátula", "Nada"], id: \.self) {
                     Text($0).tag($0)
@@ -816,7 +818,9 @@ struct AjustesView: View {
     @ViewBuilder private var app: some View {
         Section("Para tus juegos") {
             LabeledContent("Kits de construcción (.pnk)",
-                           value: "\(tienda.ajustes.kitsImportados.count) importados")
+                           value: textoCantidad(
+                        tienda.ajustes.kitsImportados.count,
+                        "importado", "importados"))
             Toggle("Buscar kits nuevos", isOn: Binding(
                 get: { FeedKits.permitido },
                 set: { FeedKits.permitir($0) }))
@@ -1047,7 +1051,7 @@ struct AjustesView: View {
         }
         Section("Panel en el juego") {
             Toggle("Pestaña de mods", isOn: $tienda.ajustes.pestanaMods)
-            nota("Ya manda en la vista previa del menú rápido.")
+            nota("Manda en la vista previa y en el menú rápido sobre el juego real.")
         }
         Section("Actualizaciones") {
             Button("Comprobar actualizaciones") {

@@ -93,7 +93,15 @@ struct PartidasJuegoView: View {
         .fileImporter(isPresented: $importando,
                       allowedContentTypes: [.item, .folder, .zip],
                       allowsMultipleSelection: true) { resultado in
-            guard case .success(let urls) = resultado, let usuario else { return }
+            let urls: [URL]
+            switch resultado {
+            case .success(let elegidas): urls = elegidas
+            case .failure(let error):
+                // Cancelar no avisa; un fallo real del selector, sí.
+                aviso = mensajeErrorSelector(error, que: "la partida")
+                return
+            }
+            guard let usuario else { return }
             var copiadas = 0
             var fallos: [String] = []
             for url in urls {
@@ -108,9 +116,9 @@ struct PartidasJuegoView: View {
                         try validarImportada(url)
                         try FileManager.default.createDirectory(
                             at: carpeta, withIntermediateDirectories: true)
-                        let destino = destinoLibre(
-                            en: carpeta, nombre: url.lastPathComponent)
-                        try FileManager.default.copyItem(at: url, to: destino)
+                        let destino = try copiarAtomico(
+                            url, en: carpeta,
+                            nombre: url.lastPathComponent)
                         copiadas += 1
                         tienda.superficie.copiasPartida.append(CopiaPartida(
                             juegoID: juegoID, usuarioID: usuario.id,
@@ -124,7 +132,7 @@ struct PartidasJuegoView: View {
                             tamanoBytes: tamanoRecursivo(destino)))
                     } catch {
                         fallos.append("\(url.lastPathComponent): "
-                                      + error.localizedDescription)
+                                      + motivoErrorArchivo(error))
                     }
                 } else {
                     fallos.append("\(url.lastPathComponent): "
@@ -230,11 +238,27 @@ struct PartidasJuegoView: View {
 
     /// importadas/<title ID>/<usuario>/ en Documents/Peanuts, fuera
     /// de DM_SAVE. Ahí viven copias e importadas.
+    /// Un componente de ruta guardado (title ID, usuario,
+    /// nombre de archivo de una copia): ni separadores ni
+    /// «.»/«..» ni controles. Sin esto, un registro viejo o
+    /// tocado con «../../» salía de importadas/ al localizar
+    /// y al borrar (el prefijo léxico lo dejaba pasar).
+    static func componenteSeguro(_ texto: String) -> Bool {
+        !texto.isEmpty && texto != "." && texto != ".."
+            && !texto.contains("/") && !texto.contains("\\")
+            && texto.unicodeScalars.allSatisfy {
+                !CharacterSet.controlCharacters.contains($0)
+            }
+    }
+
     private func carpetaImportadas(usuarioID: String) -> URL? {
+        guard Self.componenteSeguro(juegoID),
+              Self.componenteSeguro(usuarioID) else { return nil }
         RutasJuego.prepararCarpetasVisibles()
         return RutasJuego.visible?
-            .appendingPathComponent("importadas/\(juegoID)/\(usuarioID)",
-                                    isDirectory: true)
+            .appendingPathComponent("importadas", isDirectory: true)
+            .appendingPathComponent(juegoID, isDirectory: true)
+            .appendingPathComponent(usuarioID, isDirectory: true)
     }
 
     private func esCarpeta(_ url: URL) -> Bool {
@@ -255,6 +279,23 @@ struct PartidasJuegoView: View {
         let noPartida = Set(tienda.superficie.usuarios.map(\.id)
                             + ["importadas"])
         return hijos.contains { !noPartida.contains($0.lastPathComponent) }
+    }
+
+    /// Algún archivo regular de verdad dentro (una carpeta
+    /// con solo subcarpetas vacías no es una partida).
+    private func tieneArchivosReales(_ url: URL) -> Bool {
+        if !esCarpeta(url) {
+            return FileManager.default.fileExists(atPath: url.path)
+        }
+        let enumerador = FileManager.default.enumerator(
+            at: url, includingPropertiesForKeys: [.isRegularFileKey])
+        while let hijo = enumerador?.nextObject() as? URL {
+            if (try? hijo.resourceValues(
+                forKeys: [.isRegularFileKey]))?.isRegularFile == true {
+                return true
+            }
+        }
+        return false
     }
 
     /// La carpeta viva de un usuario si ya existe:
@@ -315,15 +356,74 @@ struct PartidasJuegoView: View {
             throw fallo("ese archivo está vacío: no es una partida")
         }
         if url.pathExtension.lowercased() == "zip" {
-            guard tamano <= 4 << 30,
-                  let datos = try? Data(contentsOf: url),
-                  let entradas = try? ZipPnc.leer(datos),
-                  entradas.contains(where: { !$0.nombre.hasSuffix("/") })
+            // Solo el directorio central, leído por trozos:
+            // cargar y descomprimir un zip de gigas para
+            // validarlo mataba la app en LiveContainer.
+            guard tamano <= 4 << 30, Self.zipConArchivos(url)
             else {
                 throw fallo("ese zip no se puede leer como partida "
                             + "o está vacío")
             }
         }
+    }
+
+    /// ¿El zip trae algún archivo? Lee la cola (fin del
+    /// directorio) y el directorio central con topes, sin
+    /// cargar el zip ni descomprimir nada.
+    static func zipConArchivos(_ url: URL) -> Bool {
+        guard let lector = try? FileHandle(forReadingFrom: url),
+              let tamano = try? lector.seekToEnd(), tamano >= 22
+        else { return false }
+        defer { try? lector.close() }
+        func leer(_ desde: UInt64, _ cuanto: Int) -> [UInt8]? {
+            guard cuanto >= 0, cuanto <= 16 << 20,
+                  (try? lector.seek(toOffset: desde)) != nil,
+                  let datos = try? lector.read(upToCount: cuanto),
+                  datos.count == cuanto else { return nil }
+            return [UInt8](datos)
+        }
+        func u16(_ b: [UInt8], _ en: Int) -> Int {
+            Int(b[en]) | Int(b[en + 1]) << 8
+        }
+        func u32(_ b: [UInt8], _ en: Int) -> Int {
+            Int(b[en]) | Int(b[en + 1]) << 8
+                | Int(b[en + 2]) << 16 | Int(b[en + 3]) << 24
+        }
+        let cola = Int(min(tamano, UInt64(22 + 65535)))
+        guard let fin = leer(tamano - UInt64(cola), cola) else {
+            return false
+        }
+        var eocd: Int?
+        var cursor = cola - 22
+        while cursor >= 0 {
+            if u32(fin, cursor) == 0x0605_4B50 { eocd = cursor; break }
+            cursor -= 1
+        }
+        guard let eocd else { return false }
+        let entradas = u16(fin, eocd + 10)
+        let centralBytes = u32(fin, eocd + 12)
+        let centralEn = u32(fin, eocd + 16)
+        guard entradas > 0, entradas <= 100_000,
+              centralBytes <= 16 << 20,
+              UInt64(centralEn + centralBytes) <= tamano,
+              let central = leer(UInt64(centralEn), centralBytes)
+        else { return false }
+        var en = 0
+        for _ in 0..<entradas {
+            guard en + 46 <= central.count,
+                  u32(central, en) == 0x0201_4B50 else { return false }
+            let nombreLargo = u16(central, en + 28)
+            let extraLargo = u16(central, en + 30)
+            let comentarioLargo = u16(central, en + 32)
+            guard en + 46 + nombreLargo <= central.count
+            else { return false }
+            let nombre = String(
+                decoding: central[(en + 46)..<(en + 46 + nombreLargo)],
+                as: UTF8.self)
+            if !nombre.hasSuffix("/") { return true }
+            en += 46 + nombreLargo + extraLargo + comentarioLargo
+        }
+        return false
     }
 
     /// Borra la copia guardada en importadas/ y su registro.
@@ -333,7 +433,8 @@ struct PartidasJuegoView: View {
         var borrado = false
         if let fuente = localizar(copia),
            let carpeta = carpetaImportadas(usuarioID: copia.usuarioID),
-           fuente.path.hasPrefix(carpeta.path + "/") {
+           fuente.standardizedFileURL.path.hasPrefix(
+               carpeta.standardizedFileURL.path + "/") {
             borrado = (try? FileManager.default.removeItem(
                 at: fuente)) != nil
         }
@@ -355,6 +456,26 @@ struct PartidasJuegoView: View {
             n += 1
         }
         return candidato
+    }
+
+    /// Copia a un escenificado «.parcial-<uuid>» en la misma
+    /// carpeta y renombra al destino libre solo al completar:
+    /// un corte o un disco lleno no deja una copia a medias
+    /// con nombre bueno que luego se restaura como entera.
+    private func copiarAtomico(_ origen: URL, en carpeta: URL,
+                               nombre: String) throws -> URL {
+        let fm = FileManager.default
+        let parcial = carpeta.appendingPathComponent(
+            ".parcial-\(UUID().uuidString)")
+        do {
+            try fm.copyItem(at: origen, to: parcial)
+            let destino = destinoLibre(en: carpeta, nombre: nombre)
+            try fm.moveItem(at: parcial, to: destino)
+            return destino
+        } catch {
+            try? fm.removeItem(at: parcial)
+            throw error
+        }
     }
 
     private func tamanoRecursivo(_ url: URL) -> Int {
@@ -436,6 +557,11 @@ struct PartidasJuegoView: View {
         do {
             try FileManager.default.createDirectory(
                 at: carpeta, withIntermediateDirectories: true)
+            let parcial = carpeta.appendingPathComponent(
+                ".parcial-\(UUID().uuidString)", isDirectory: true)
+            // Si algo falla a mitad, el parcial se tira: no
+            // queda una copia incompleta con nombre bueno.
+            defer { try? FileManager.default.removeItem(at: parcial) }
             let destino = destinoLibre(
                 en: carpeta, nombre: "copia-\(marcaFecha(ahora))")
             let esRaiz = RutasJuego.saves(titleID: juegoID)?.path == viva.path
@@ -451,16 +577,17 @@ struct PartidasJuegoView: View {
                tieneArchivos(dispositivo) {
                 try copiarCarpeta(
                     viva,
-                    a: destino.appendingPathComponent(
+                    a: parcial.appendingPathComponent(
                         "main", isDirectory: true),
                     saltar: saltar)
                 try copiarCarpeta(
                     dispositivo,
-                    a: destino.appendingPathComponent(
+                    a: parcial.appendingPathComponent(
                         "device", isDirectory: true))
             } else {
-                try copiarCarpeta(viva, a: destino, saltar: saltar)
+                try copiarCarpeta(viva, a: parcial, saltar: saltar)
             }
+            try FileManager.default.moveItem(at: parcial, to: destino)
             let copia = CopiaPartida(
                 juegoID: juegoID, usuarioID: usuario.id, fecha: ahora,
                 nombre: "Copia \(fecha(ahora))", origen: origen,
@@ -471,7 +598,7 @@ struct PartidasJuegoView: View {
             return (copia, nil)
         } catch {
             return (nil, "No se pudo copiar la partida: "
-                + error.localizedDescription)
+                + motivoErrorArchivo(error))
         }
     }
 
@@ -492,14 +619,20 @@ struct PartidasJuegoView: View {
     /// (saves/<title ID>/importadas/<usuario>/, dentro de DM_SAVE) y
     /// por último su bookmark.
     private func localizar(_ copia: CopiaPartida) -> URL? {
-        if let nombre = copia.nombreArchivo {
+        if let nombre = copia.nombreArchivo,
+           Self.componenteSeguro(nombre) {
             var candidatas: [URL] = []
             if let carpeta = carpetaImportadas(usuarioID: copia.usuarioID) {
                 candidatas.append(carpeta.appendingPathComponent(nombre))
             }
-            if let saves = RutasJuego.saves(titleID: juegoID) {
-                candidatas.append(saves.appendingPathComponent(
-                    "importadas/\(copia.usuarioID)/\(nombre)"))
+            if Self.componenteSeguro(copia.usuarioID),
+               let saves = RutasJuego.saves(titleID: juegoID) {
+                candidatas.append(saves
+                    .appendingPathComponent("importadas",
+                                            isDirectory: true)
+                    .appendingPathComponent(copia.usuarioID,
+                                            isDirectory: true)
+                    .appendingPathComponent(nombre))
             }
             for candidata in candidatas
             where FileManager.default.fileExists(atPath: candidata.path) {
@@ -511,6 +644,9 @@ struct PartidasJuegoView: View {
             if let url = try? URL(resolvingBookmarkData: bookmark,
                                   options: [.withoutUI], relativeTo: nil,
                                   bookmarkDataIsStale: &caducado),
+               let visible = RutasJuego.visible,
+               url.standardizedFileURL.path.hasPrefix(
+                   visible.standardizedFileURL.path + "/"),
                FileManager.default.fileExists(atPath: url.path) {
                 return url
             }
@@ -569,15 +705,23 @@ struct PartidasJuegoView: View {
             try prepararContenido(fuente: fuente, en: temporal)
             let fm = FileManager.default
             var partes: [(nueva: URL, destino: URL)] = []
-            let mainTemporal = temporal.appendingPathComponent(
-                "main", isDirectory: true)
-            let deviceTemporal = temporal.appendingPathComponent(
-                "device", isDirectory: true)
             let hijosTemporal = (try? fm.contentsOfDirectory(
                 at: temporal, includingPropertiesForKeys: nil)) ?? []
+            // «Main»/«DEVICE» también es el layout: en el
+            // sistema de archivos no se distingue y tratarlo
+            // como partida normal metía las carpetas dentro.
+            let mainTemporal = hijosTemporal.first {
+                $0.lastPathComponent.lowercased() == "main"
+            } ?? temporal.appendingPathComponent(
+                "main", isDirectory: true)
+            let deviceTemporal = hijosTemporal.first {
+                $0.lastPathComponent.lowercased() == "device"
+            } ?? temporal.appendingPathComponent(
+                "device", isDirectory: true)
             let esLayout = esCarpeta(mainTemporal)
                 && hijosTemporal.allSatisfy {
-                    ["main", "device"].contains($0.lastPathComponent)
+                    ["main", "device"].contains(
+                        $0.lastPathComponent.lowercased())
                 }
             var notaDevice = ""
             if esLayout {
@@ -601,6 +745,15 @@ struct PartidasJuegoView: View {
                 }
             } else {
                 partes.append((temporal, destino))
+            }
+            // Nada vacío sustituye a la viva: una copia sin
+            // archivos (carpeta vacía, envoltorio sin nada)
+            // dejaba la partida en blanco diciendo «restaurada».
+            for parte in partes where !tieneArchivosReales(parte.nueva) {
+                throw NSError(domain: "Partidas", code: 7, userInfo: [
+                    NSLocalizedDescriptionKey:
+                        "esa copia no trae archivos de partida: "
+                        + "no se ha tocado la viva"])
             }
             // Escenificar cada parte junto a su destino (misma
             // carpeta, renombrado atómico) antes de tocar nada.
@@ -665,7 +818,7 @@ struct PartidasJuegoView: View {
                    : " La anterior quedó en su copia automática.")
                 + notaDevice
         } catch {
-            aviso = "No se pudo restaurar: \(error.localizedDescription)"
+            aviso = "No se pudo restaurar: \(motivoErrorArchivo(error))"
                 + (previa == nil ? ""
                    : " La partida anterior está en su copia automática "
                      + "de la lista.")
@@ -690,6 +843,18 @@ struct PartidasJuegoView: View {
             return
         }
         if fuente.pathExtension.lowercased() == "zip" {
+            // El lector carga el zip y descomprime en memoria:
+            // por encima de esto, en LiveContainer la app muere
+            // sin decir nada. Mejor rechazarlo con el motivo.
+            let tamanoZip = (try? fuente.resourceValues(
+                forKeys: [.fileSizeKey]))?.fileSize ?? 0
+            guard tamanoZip <= 512 << 20 else {
+                throw NSError(domain: "Partidas", code: 6, userInfo: [
+                    NSLocalizedDescriptionKey:
+                        "ese zip pesa más de 512 MiB y restaurarlo "
+                        + "lo cargaría entero en memoria: impórtalo "
+                        + "descomprimido como carpeta"])
+            }
             let datos = try Data(contentsOf: fuente)
             let entradas: [(nombre: String, datos: Data)]
             do {
@@ -705,6 +870,7 @@ struct PartidasJuegoView: View {
             // unidad; duplicados (también por mayúsculas, el
             // sistema de archivos no las distingue) fuera.
             var vistas: Set<String> = []
+            var rutasArchivo: Set<String> = []
             var archivos = 0
             var bytes = 0
             for entrada in entradas {
@@ -721,7 +887,8 @@ struct PartidasJuegoView: View {
                       partes.allSatisfy({
                           !$0.isEmpty && $0 != "." && $0 != ".."
                       }),
-                      vistas.insert(sinBarra.lowercased()).inserted
+                      vistas.insert(sinBarra.lowercased()
+                          .precomposedStringWithCanonicalMapping).inserted
                 else {
                     throw NSError(domain: "Partidas", code: 1, userInfo: [
                         NSLocalizedDescriptionKey:
@@ -729,6 +896,25 @@ struct PartidasJuegoView: View {
                             + "repetida: " + nombre])
                 }
                 if nombre.hasSuffix("/") { continue }
+                // «a» archivo y «a/b» no pueden convivir: al
+                // escribir, uno pisaba o rompía al otro.
+                let claveRuta = sinBarra.lowercased()
+                    .precomposedStringWithCanonicalMapping
+                let ancestros = (1..<partes.count).map {
+                    partes[..<$0].joined(separator: "/").lowercased()
+                        .precomposedStringWithCanonicalMapping
+                }
+                guard !ancestros.contains(where: {
+                          rutasArchivo.contains($0) }),
+                      !rutasArchivo.contains(where: {
+                          $0.hasPrefix(claveRuta + "/") })
+                else {
+                    throw NSError(domain: "Partidas", code: 1, userInfo: [
+                        NSLocalizedDescriptionKey:
+                            "el zip trae una ruta que es archivo y "
+                            + "carpeta a la vez: " + nombre])
+                }
+                rutasArchivo.insert(claveRuta)
                 archivos += 1
                 bytes += entrada.datos.count
                 guard archivos <= 100_000, bytes <= 4 << 30 else {
@@ -846,15 +1032,15 @@ struct PartidasJuegoView: View {
         let lista = hijos(temporal)
         // main/ (+device/) ya es el layout de copia: se queda.
         if lista.contains(where: {
-            $0.lastPathComponent == "main" && esCarpeta($0)
+            $0.lastPathComponent.lowercased() == "main" && esCarpeta($0)
         }), lista.allSatisfy({
-            ["main", "device"].contains($0.lastPathComponent)
+            ["main", "device"].contains($0.lastPathComponent.lowercased())
                 && esCarpeta($0)
         }) {
             return
         }
         if let save = lista.first(where: {
-            $0.lastPathComponent == "save" && esCarpeta($0)
+            $0.lastPathComponent.lowercased() == "save" && esCarpeta($0)
         }) {
             try subir(save)
         } else if lista.count == 1, esCarpeta(lista[0]) {
@@ -879,9 +1065,9 @@ struct PartidasJuegoView: View {
         do {
             try FileManager.default.createDirectory(
                 at: carpeta, withIntermediateDirectories: true)
-            let destino = destinoLibre(en: carpeta,
-                                       nombre: fuente.lastPathComponent)
-            try FileManager.default.copyItem(at: fuente, to: destino)
+            let destino = try copiarAtomico(
+                fuente, en: carpeta,
+                nombre: fuente.lastPathComponent)
             var nueva = copia
             nueva.id = UUID().uuidString
             nueva.usuarioID = otro.id
@@ -895,7 +1081,7 @@ struct PartidasJuegoView: View {
             aviso = "Copia guardada para \(otro.nombre) en importadas/."
         } catch {
             aviso = "No se pudo copiar a \(otro.nombre): "
-                + error.localizedDescription
+                + motivoErrorArchivo(error)
         }
     }
 }
@@ -941,7 +1127,12 @@ enum ModsYTrucosAplicados {
         let raiz = base.appendingPathComponent(
             "root/mods-stage/\(juegoID)", isDirectory: true)
         let todos = tienda.superficie.mods.filter { $0.juegoID == juegoID }
-        let activados = todos.filter { $0.activado }
+        // Un id repetido en datos viejos escenificaba el
+        // mismo mod dos veces en el overlay.
+        var idsActivados: Set<String> = []
+        let activados = todos.filter {
+            $0.activado && idsActivados.insert($0.id).inserted
+        }
         // Lo escenificado de mods ya borrados no se queda en disco.
         let idsVivos = Set(todos.map { $0.id })
         for hijo in (try? fm.contentsOfDirectory(
@@ -971,9 +1162,10 @@ enum ModsYTrucosAplicados {
                         + "se fusionan con los importados.")
                 }
                 if hecho.dlc {
-                    notas.append("«\(mod.nombre)» es de un DLC y su "
-                        + "romfs no se aplica al juego base (sin "
-                        + "índice AOC no hay DM_AOC_OVERLAY que emitir).")
+                    notas.append("«\(mod.nombre)» trae archivos de "
+                        + "un DLC y ese romfs no se aplica al juego "
+                        + "base (sin índice AOC no hay DM_AOC_OVERLAY "
+                        + "que emitir).")
                 }
                 if hecho.romfs == nil, hecho.sd == nil,
                    hecho.exefs == nil, !hecho.codigoBinario, !hecho.dlc {
@@ -984,33 +1176,39 @@ enum ModsYTrucosAplicados {
                 fallos.append("«\(mod.nombre)»: \(fallo.texto)")
             } catch {
                 fallos.append("«\(mod.nombre)»: "
-                    + error.localizedDescription)
+                    + motivoErrorArchivo(error))
             }
         }
         var manuales: [String] = []
-        emitir(clave: "DM_ROMFS_OVERLAY", dirs: romfsDirs,
-               tienda: tienda, juegoID: juegoID, manuales: &manuales)
-        emitir(clave: "DM_SDCARD_OVERLAY", dirs: sdDirs,
-               tienda: tienda, juegoID: juegoID, manuales: &manuales)
-        emitir(clave: "DM_EXEFS_PATCHES", dirs: exefsDirs,
-               tienda: tienda, juegoID: juegoID, manuales: &manuales)
+        let emitidoRomfs = emitir(
+            clave: "DM_ROMFS_OVERLAY", dirs: romfsDirs,
+            tienda: tienda, juegoID: juegoID, manuales: &manuales)
+        let emitidoSD = emitir(
+            clave: "DM_SDCARD_OVERLAY", dirs: sdDirs,
+            tienda: tienda, juegoID: juegoID, manuales: &manuales)
+        let emitidoExefs = emitir(
+            clave: "DM_EXEFS_PATCHES", dirs: exefsDirs,
+            tienda: tienda, juegoID: juegoID, manuales: &manuales)
+        let sinDondeEmitir = tienda.ajustesDeJuego(id: juegoID) == nil
+            && (!romfsDirs.isEmpty || !sdDirs.isEmpty
+                || !exefsDirs.isEmpty)
         var partes: [String] = []
         if activados.isEmpty {
-            partes.append("Sin mods activados: no se emite overlay "
+            partes.append("Sin mods activados: no se emite la capa "
                           + "y el próximo arranque va sin mods.")
         } else {
-            if !romfsDirs.isEmpty {
+            if !romfsDirs.isEmpty, emitidoRomfs {
                 partes.append("RomFS de \(romfsDirs.count) mod(s) "
                     + "escenificado y emitido como DM_ROMFS_OVERLAY "
                     + "en orden (el de arriba gana): el motor lo lee "
                     + "al arrancar, desde el próximo arranque.")
             }
-            if !sdDirs.isEmpty {
+            if !sdDirs.isEmpty, emitidoSD {
                 partes.append("Archivos de tarjeta SD de "
                     + "\(sdDirs.count) mod(s) emitidos como "
                     + "DM_SDCARD_OVERLAY para el próximo arranque.")
             }
-            if !exefsDirs.isEmpty {
+            if !exefsDirs.isEmpty, emitidoExefs {
                 partes.append("Parches exefs de \(exefsDirs.count) "
                     + "mod(s) escenificados y emitidos como "
                     + "DM_EXEFS_PATCHES, pero el constructor de iOS "
@@ -1021,6 +1219,12 @@ enum ModsYTrucosAplicados {
         for clave in manuales {
             partes.append("Tu \(clave) manual del entorno extra no "
                           + "se ha pisado y es el que manda.")
+        }
+        if sinDondeEmitir {
+            partes.append("Mods escenificados, pero este juego no "
+                          + "está en la biblioteca y no hay entorno "
+                          + "extra donde emitir el overlay: aún no "
+                          + "se aplican.")
         }
         partes += notas
         if !fallos.isEmpty {
@@ -1061,6 +1265,10 @@ enum ModsYTrucosAplicados {
         // Firma antes de leer nada: si ya está escenificado tal
         // cual, ni se enumera la carpeta ni se descomprime el zip
         // en cada sincronización (interruptor, orden, arranque).
+        guard PartidasJuegoView.componenteSeguro(mod.id) else {
+            throw FalloMod(texto: "su identificador guardado no es "
+                + "una carpeta válida; quítalo y añádelo otra vez")
+        }
         let destino = raiz.appendingPathComponent(mod.id,
                                                   isDirectory: true)
         let valores = try? url.resourceValues(
@@ -1071,9 +1279,11 @@ enum ModsYTrucosAplicados {
         // escenificado quedaba viejo tras tocar el mod.
         var huellaCarpeta = ""
         if esCarpeta.boolValue {
-            var cuenta = 0
-            var bytes = 0
-            var reciente: TimeInterval = 0
+            // Por archivo (ruta, tamaño, fecha), no solo el
+            // total: renombrar o intercambiar dos archivos
+            // del mismo tamaño dejaba la firma igual y lo
+            // escenificado viejo.
+            var lineasFirma: [String] = []
             let enumerador = fm.enumerator(
                 at: url,
                 includingPropertiesForKeys: [.fileSizeKey,
@@ -1083,14 +1293,16 @@ enum ModsYTrucosAplicados {
                     forKeys: [.fileSizeKey,
                         .contentModificationDateKey, .isRegularFileKey])
                 if v?.isRegularFile == true {
-                    cuenta += 1
-                    bytes += v?.fileSize ?? 0
-                    reciente = max(reciente,
-                        v?.contentModificationDate?
-                            .timeIntervalSince1970 ?? 0)
+                    let relativo = String(hijo.path.dropFirst(
+                        url.path.hasSuffix("/") ? url.path.count
+                                                : url.path.count + 1))
+                    lineasFirma.append(
+                        "\(relativo)|\(v?.fileSize ?? 0)|"
+                        + "\(v?.contentModificationDate?.timeIntervalSince1970 ?? 0)")
                 }
             }
-            huellaCarpeta = "|\(cuenta)|\(bytes)|\(reciente)"
+            huellaCarpeta = "|" + ModKits.sha256Hex(
+                Data(lineasFirma.sorted().joined(separator: "\n").utf8))
         }
         let firma = "\(url.lastPathComponent)|\(valores?.fileSize ?? 0)|"
             + "\(valores?.contentModificationDate?.timeIntervalSince1970 ?? 0)"
@@ -1099,24 +1311,53 @@ enum ModsYTrucosAplicados {
         if let guardada = try? String(contentsOf: marca,
                                       encoding: .utf8),
            guardada.hasPrefix(firma + "\n") {
-            var hecho = Escenificado()
-            let marcas = guardada.dropFirst(firma.count + 1)
+            let restoMarca = guardada.dropFirst(firma.count + 1)
+                .split(separator: "\n", omittingEmptySubsequences: false)
+                .map(String.init)
+            let marcas = (restoMarca.first ?? "")
                 .split(separator: "|").map(String.init)
-            if marcas.count == 3 {
+            // Manifiesto de lo escenificado (zona/ruta|bytes):
+            // si falta un archivo, sobra otro o cambió de
+            // tamaño, la caché no vale y se reescenifica. Sin
+            // esto, borrar un archivo del staging dejaba el
+            // overlay incompleto diciendo que estaba aplicado.
+            let manifiesto = Set(restoMarca.dropFirst().filter {
+                !$0.isEmpty
+            })
+            var enDisco: Set<String> = []
+            for carpeta in ["romfs", "sdcard", "exefs-patches"] {
+                let dir = destino.appendingPathComponent(
+                    carpeta, isDirectory: true)
+                let enumerador = fm.enumerator(
+                    at: dir, includingPropertiesForKeys: [
+                        .isRegularFileKey, .fileSizeKey])
+                while let hijo = enumerador?.nextObject() as? URL {
+                    let v = try? hijo.resourceValues(forKeys: [
+                        .isRegularFileKey, .fileSizeKey])
+                    guard v?.isRegularFile == true else { continue }
+                    let relativo = String(hijo.path.dropFirst(
+                        dir.path.count + 1))
+                    enDisco.insert(
+                        "\(carpeta)/\(relativo)|\(v?.fileSize ?? 0)")
+                }
+            }
+            if marcas.count == 3, manifiesto == enDisco {
+                var hecho = Escenificado()
                 hecho.codigoBinario = marcas[0] == "1"
                 hecho.trucosDeMod = marcas[1] == "1"
                 hecho.dlc = marcas[2] == "1"
+                for (clave, carpeta) in [("romfs", "romfs"),
+                                         ("sd", "sdcard"),
+                                         ("exefs", "exefs-patches")] {
+                    let dir = destino.appendingPathComponent(
+                        carpeta, isDirectory: true)
+                    guard tieneArchivos(dir) else { continue }
+                    if clave == "romfs" { hecho.romfs = dir }
+                    if clave == "sd" { hecho.sd = dir }
+                    if clave == "exefs" { hecho.exefs = dir }
+                }
+                return hecho
             }
-            for (clave, carpeta) in [("romfs", "romfs"), ("sd", "sdcard"),
-                                     ("exefs", "exefs-patches")] {
-                let dir = destino.appendingPathComponent(
-                    carpeta, isDirectory: true)
-                guard tieneArchivos(dir) else { continue }
-                if clave == "romfs" { hecho.romfs = dir }
-                if clave == "sd" { hecho.sd = dir }
-                if clave == "exefs" { hecho.exefs = dir }
-            }
-            return hecho
         }
         // Entradas (nombre relativo, datos o archivo) y nombres.
         var entradas: [(nombre: String, datos: Data?, archivo: URL?)] = []
@@ -1168,6 +1409,8 @@ enum ModsYTrucosAplicados {
         hecho.dlc = !disposicion.dlc.isEmpty
         hecho.trucosDeMod = disposicion.tieneTrucos
         try? fm.removeItem(at: destino)
+        var manifiesto: [String] = []
+        var destinosVistos: Set<String> = []
         do {
             for entrada in entradas {
                 let nombre = entrada.nombre
@@ -1185,7 +1428,7 @@ enum ModsYTrucosAplicados {
                     let resto = String(nombre.dropFirst(
                         disposicion.raiz.count))
                     if resto.hasPrefix("romfs/") {
-                        if hecho.dlc { continue }
+                        if disposicion.soloDLC { continue }
                         relativo = String(resto.dropFirst(6))
                         zona = "romfs"
                     } else if resto.hasPrefix("exefs/") {
@@ -1217,6 +1460,16 @@ enum ModsYTrucosAplicados {
                     throw FalloMod(texto: "una ruta sale del mod: "
                         + nombre)
                 }
+                // Dos entradas a la misma ruta (también por
+                // mayúsculas): la última pisaba a la primera
+                // en silencio y la huella era de la otra.
+                let claveDestino = (zona + "/" + relativo).lowercased()
+                    .precomposedStringWithCanonicalMapping
+                guard destinosVistos.insert(claveDestino).inserted
+                else {
+                    throw FalloMod(texto: "trae dos veces "
+                        + zona + "/" + relativo)
+                }
                 var salida = destino.appendingPathComponent(
                     zona, isDirectory: true)
                 for parte in partes { salida.appendPathComponent(parte) }
@@ -1225,16 +1478,36 @@ enum ModsYTrucosAplicados {
                     withIntermediateDirectories: true)
                 if let datos = entrada.datos {
                     try datos.write(to: salida, options: .atomic)
+                    manifiesto.append(
+                        "\(zona)/\(relativo)|\(datos.count)")
                 } else if let archivo = entrada.archivo {
                     try fm.copyItem(at: archivo, to: salida)
+                    let bytes = (try? salida.resourceValues(
+                        forKeys: [.fileSizeKey]))?.fileSize ?? 0
+                    manifiesto.append("\(zona)/\(relativo)|\(bytes)")
                 }
+            }
+            // Las marcas se cierran antes de guardarlas: el
+            // .mncf y el exefs sin parches se marcaban después
+            // de escribir la firma y la caché los olvidaba.
+            if disposicion.tieneExefs,
+               !manifiesto.contains(where: {
+                   $0.hasPrefix("exefs-patches/")
+               }) {
+                hecho.codigoBinario = true
+            }
+            if nombres.contains(where: {
+                $0.lowercased().hasSuffix(".mncf")
+            }) {
+                hecho.codigoBinario = true
             }
             try fm.createDirectory(at: destino,
                                    withIntermediateDirectories: true)
             let marcas = "\(hecho.codigoBinario ? 1 : 0)|"
                 + "\(hecho.trucosDeMod ? 1 : 0)|"
                 + "\(hecho.dlc ? 1 : 0)"
-            try (firma + "\n" + marcas).write(
+            try (firma + "\n" + marcas + "\n"
+                 + manifiesto.sorted().joined(separator: "\n")).write(
                 to: marca, atomically: true, encoding: .utf8)
         } catch {
             try? fm.removeItem(at: destino)
@@ -1248,17 +1521,6 @@ enum ModsYTrucosAplicados {
             if clave == "romfs" { hecho.romfs = dir }
             if clave == "sd" { hecho.sd = dir }
             if clave == "exefs" { hecho.exefs = dir }
-        }
-        if disposicion.tieneExefs, hecho.exefs == nil {
-            hecho.codigoBinario = true
-        }
-        // Un .mncf suelto es código: sin esto la nota decía
-        // «no trae nada que aplicar» en vez de «construcción
-        // con mods».
-        if nombres.contains(where: {
-            $0.lowercased().hasSuffix(".mncf")
-        }) {
-            hecho.codigoBinario = true
         }
         return hecho
     }
@@ -1284,11 +1546,12 @@ enum ModsYTrucosAplicados {
     /// Emite o retira nuestra línea de una clave en el entorno
     /// extra (se reconoce por root/mods-stage/<title ID>/); una
     /// manual para la misma clave manda y se anota en `manuales`.
+    @discardableResult
     private static func emitir(clave: String, dirs: [String],
                                tienda: Tienda, juegoID: String,
-                               manuales: inout [String]) {
+                               manuales: inout [String]) -> Bool {
         guard let ajustes = tienda.ajustesDeJuego(id: juegoID) else {
-            return
+            return false
         }
         var lineas = ajustes.wrappedValue.entornoExtra
             .split(separator: "\n", omittingEmptySubsequences: false)
@@ -1315,6 +1578,7 @@ enum ModsYTrucosAplicados {
         if nuevo != ajustes.wrappedValue.entornoExtra {
             ajustes.wrappedValue.entornoExtra = nuevo
         }
+        return !manual && !dirs.isEmpty
     }
 
     // MARK: Trucos (archivo fusionado + puente en vivo)
@@ -1366,7 +1630,8 @@ enum ModsYTrucosAplicados {
                 encoding: .utf8)) ?? ""
             for linea in texto.split(separator: "\n") {
                 let partes = linea.split(separator: "\t").map(String.init)
-                if partes.count >= 2, partes[0] == "build",
+                if partes.count >= 2,
+                   partes[0] == "build" || partes[0] == "mod_build",
                    partes[1].hasPrefix("main=") {
                     let id = String(partes[1].dropFirst("main=".count))
                     if esHex(id, [16, 32, 40, 64]) {
@@ -1424,7 +1689,7 @@ enum ModsYTrucosAplicados {
         var estado: String
         if !encendidos {
             estado = "«Trucos activados» está apagado: DM_CHEATS no se "
-                + "emite y ningún truco (ni los master) se aplica "
+                + "emite y ningún truco (ni los principales) se aplica "
                 + "desde el próximo arranque."
         } else if trucos.isEmpty {
             estado = "Sin trucos importados: DM_CHEATS no se emite."
@@ -1444,18 +1709,32 @@ enum ModsYTrucosAplicados {
                 let ordenados = trucos.filter { esMaster($0) }
                     + trucos.filter { !esMaster($0) }
                 for truco in ordenados {
-                    let limpio = truco.nombre
+                    // Sin corchetes ni controles: un nombre
+                    // guardado con salto inyectaba otra
+                    // cabecera en el .txt y otra clave en el
+                    // .enabled.
+                    var limpio = truco.nombre.unicodeScalars.map {
+                        CharacterSet.controlCharacters.contains($0)
+                            ? " " : String($0)
+                    }.joined()
                         .replacingOccurrences(of: "[", with: "_")
                         .replacingOccurrences(of: "]", with: "_")
                         .replacingOccurrences(of: "{", with: "_")
                         .replacingOccurrences(of: "}", with: "_")
+                        .trimmingCharacters(in: .whitespaces)
+                    if limpio.isEmpty { limpio = "Truco" }
+                    if limpio.count > 127 {
+                        limpio = String(limpio.prefix(127))
+                    }
                     var clave = limpio
                     var n = 2
-                    while usados.contains(clave) {
+                    // El motor compara claves sin mayúsculas:
+                    // «Foo» y «foo» son el mismo interruptor.
+                    while usados.contains(clave.lowercased()) {
                         clave = "\(limpio) #\(n)"
                         n += 1
                     }
-                    usados.append(clave)
+                    usados.append(clave.lowercased())
                     lineas.append(esMaster(truco)
                         ? "{\(clave)}" : "[\(clave)]")
                     let codigo = codigoSinMarca(truco)
@@ -1471,13 +1750,25 @@ enum ModsYTrucosAplicados {
                      : activos.joined(separator: "\n") + "\n").write(
                     to: carpeta.appendingPathComponent("\(build).enabled"),
                     atomically: true, encoding: .utf8)
+                // Los de otro build se van, como Cheats.merge:
+                // un .enabled viejo resucitaba al volver el
+                // build anterior.
+                for hijo in (try? FileManager.default
+                    .contentsOfDirectory(
+                        at: carpeta, includingPropertiesForKeys: nil))
+                    ?? [] where hijo.lastPathComponent != "\(build).txt"
+                    && hijo.lastPathComponent != "\(build).enabled"
+                    && (hijo.pathExtension.lowercased() == "txt"
+                        || hijo.pathExtension.lowercased() == "enabled") {
+                    try? FileManager.default.removeItem(at: hijo)
+                }
                 quitarLinea = false
                 estado = "DM_CHEATS apunta a los trucos de este juego "
                     + "(build \(build)): el motor los lee al arrancar, "
                     + "desde el próximo arranque."
             } catch {
                 estado = "No se pudieron escribir los trucos para el "
-                    + "motor: \(error.localizedDescription)"
+                    + "motor: \(motivoErrorArchivo(error))"
             }
         } else {
             estado = "Los trucos no se emiten al motor."
@@ -1594,6 +1885,7 @@ struct ModsJuegoView: View {
                                 sincronizarMods()
                             }))
                         .labelsHidden()
+                        .accessibilityLabel("Activar mod \(mod.nombre)")
                     }
                 }
                 .onDelete { indices in
@@ -1624,7 +1916,7 @@ struct ModsJuegoView: View {
                 if trucos.isEmpty {
                     Text("Sin trucos. Importa un archivo de trucos y cada "
                          + "sección [Nombre] entra con su interruptor; las "
-                         + "{master} entran siempre activas.")
+                         + "{Nombre} principales entran siempre activos.")
                         .foregroundStyle(.secondary)
                 }
                 ForEach(trucos) { truco in
@@ -1632,7 +1924,7 @@ struct ModsJuegoView: View {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(truco.nombre)
                             if esMaster(truco) {
-                                Text("Master: siempre activo con "
+                                Text("Principal: siempre activo con "
                                      + "«Trucos activados»")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
@@ -1674,6 +1966,8 @@ struct ModsJuegoView: View {
                                     sincronizarTrucos()
                                 }))
                             .labelsHidden()
+                            .accessibilityLabel(
+                                "Activar truco \(truco.nombre)")
                         }
                     }
                 }
@@ -1797,7 +2091,14 @@ struct ModsJuegoView: View {
                       allowsMultipleSelection: true) { resultado in
             let destino = selector
             selector = nil
-            guard case .success(let urls) = resultado else { return }
+            let urls: [URL]
+            switch resultado {
+            case .success(let elegidas): urls = elegidas
+            case .failure(let error):
+                // Cancelar no avisa; un fallo real del selector, sí.
+                aviso = mensajeErrorSelector(error, que: destino == .kit ? "el kit" : destino == .mods ? "el mod" : "los trucos")
+                return
+            }
             if destino == .kit {
                 if let url = urls.first { importarKit(url) }
             } else if destino == .mods {
@@ -1820,19 +2121,26 @@ struct ModsJuegoView: View {
                 if !fallos.isEmpty {
                     aviso = fallos.joined(separator: " ")
                         + (leidos > 0
-                           ? " Entraron \(leidos) truco(s) de los demás."
+                           ? " Entraron " + textoCantidad(leidos, "truco", "trucos")
+                                + " de los demás."
                            : "")
                 } else {
                     aviso = leidos > 0
-                        ? "\(leidos) truco(s) importados"
+                        ? textoCantidad(leidos, "truco importado",
+                                            "trucos importados")
                             + (maestros > 0
-                               ? ", \(maestros) master siempre activo(s)."
+                               ? ", " + textoCantidad(maestros,
+                                                   "principal siempre activo",
+                                                   "principales siempre activos")
+                                + "."
                                : " con su interruptor.")
                             + (yaEstaban > 0
                                ? " \(yaEstaban) ya estaban y no se han duplicado."
                                : "")
                         : yaEstaban > 0
-                            ? "Esos \(yaEstaban) truco(s) ya estaban importados: no se han duplicado."
+                            ? textoCantidad(yaEstaban, "truco ya estaba importado",
+                                            "trucos ya estaban importados")
+                                + ": no se han duplicado."
                             : "No se encontraron secciones [Nombre] ni "
                                 + "{master} con código en ese archivo."
                 }
@@ -1903,7 +2211,7 @@ struct ModsJuegoView: View {
             } catch let error as ModKits.ErrorKits {
                 aviso = error.texto
             } catch {
-                aviso = "No se pudo comprobar: \(error.localizedDescription)"
+                aviso = "No se pudo comprobar: \(motivoErrorArchivo(error))"
             }
             comprobandoKits = false
         }
@@ -1912,8 +2220,8 @@ struct ModsJuegoView: View {
     private func importarKit(_ url: URL) {
         let accediendo = url.startAccessingSecurityScopedResource()
         defer { if accediendo { url.stopAccessingSecurityScopedResource() } }
-        guard let datos = try? Data(contentsOf: url),
-              datos.count <= ModKits.maxKit else {
+        guard let datos = url.datosSiNoPasaDe(ModKits.maxKit)
+        else {
             aviso = "Ese archivo no se pudo leer o es demasiado grande "
                 + "para un kit de mods."
             return
@@ -1925,7 +2233,7 @@ struct ModsJuegoView: View {
         } catch let error as ModKits.ErrorKits {
             aviso = error.texto
         } catch {
-            aviso = "No se guardó el kit: \(error.localizedDescription)"
+            aviso = "No se guardó el kit: \(motivoErrorArchivo(error))"
         }
     }
 
@@ -1948,8 +2256,11 @@ struct ModsJuegoView: View {
             _ = base
             return nombres
         }
+        // Mismo tope que escenificar el mod: sin él, elegir
+        // un zip de gigas lo cargaba entero solo para listar
+        // sus nombres.
         if url.pathExtension.lowercased() == "zip",
-           let datos = try? Data(contentsOf: url),
+           let datos = url.datosSiNoPasaDe(512 << 20),
            let nombres = ModKits.nombresEnZip(datos) {
             return nombres
         }
@@ -2039,13 +2350,15 @@ struct ModsJuegoView: View {
             error: String?) {
         let accediendo = url.startAccessingSecurityScopedResource()
         defer { if accediendo { url.stopAccessingSecurityScopedResource() } }
-        guard let datos = try? Data(contentsOf: url) else {
-            return (0, 0, 0, "«\(url.lastPathComponent)» no se pudo leer.")
-        }
-        guard datos.count <= 256 * 1024 else {
+        let tamano = (try? url.resourceValues(
+            forKeys: [.fileSizeKey]))?.fileSize ?? 0
+        guard tamano <= 256 * 1024 else {
             return (0, 0, 0, "«\(url.lastPathComponent)» pesa más de "
                 + "256 KiB, el tope de un archivo de trucos: no se ha "
                 + "importado nada de él.")
+        }
+        guard let datos = try? Data(contentsOf: url) else {
+            return (0, 0, 0, "«\(url.lastPathComponent)» no se pudo leer.")
         }
         guard let texto = String(data: datos, encoding: .utf8) else {
             return (0, 0, 0, "«\(url.lastPathComponent)» no es texto UTF-8.")
@@ -2056,21 +2369,41 @@ struct ModsJuegoView: View {
         var nombre: String?
         var maestro = false
         var codigo: [String] = []
+        // Las etiquetas también ocupan su nombre para el
+        // «#2» del original (Cheats.parse cuenta todas las
+        // cabeceras): [Foo] etiqueta y luego [Foo] con código
+        // es «Foo #2», no «Foo».
+        var cabecerasVistas: [String: Int] = [:]
         func cerrar() {
-            guard let base = nombre else { return }
+            guard let baseCruda = nombre else { return }
             nombre = nil
+            let veces = (cabecerasVistas[baseCruda] ?? 0) + 1
+            cabecerasVistas[baseCruda] = veces
+            let base = veces == 1 ? baseCruda : "\(baseCruda) #\(veces)"
             // Sin código es una etiqueta (créditos, secciones): no
             // es un truco con interruptor ni un master.
             guard !codigo.isEmpty else { codigo = []; return }
             // Reimportar el mismo archivo no duplica: mismo
             // nombre, mismo archivo y mismo código ya está.
+            // Si cambió de [normal] a {master} (o al revés) se
+            // actualiza el que hay: antes contaba como «ya
+            // estaba» y el master nunca entraba.
             let cuerpoPrevio = codigo.joined(separator: "\n")
-            if tienda.superficie.trucos.contains(where: {
+            if let i = tienda.superficie.trucos.firstIndex(where: {
                 $0.juegoID == juegoID && $0.nombre == base
                     && $0.nombreArchivo == url.lastPathComponent
                     && codigoSinMarca($0) == cuerpoPrevio
             }) {
-                yaEstaban += 1
+                if esMaster(tienda.superficie.trucos[i]) != maestro {
+                    tienda.superficie.trucos[i].codigo = maestro
+                        ? Self.marcaMaster + "\n" + cuerpoPrevio
+                        : cuerpoPrevio
+                    tienda.superficie.trucos[i].activado = maestro
+                    leidos += 1
+                    if maestro { maestros += 1 }
+                } else {
+                    yaEstaban += 1
+                }
                 codigo = []
                 return
             }
@@ -2104,8 +2437,18 @@ struct ModsJuegoView: View {
                     cerrar()
                     var cabecera = String(
                         linea[linea.index(after: linea.startIndex)..<fin])
+                    cabecera = cabecera.unicodeScalars.map {
+                        CharacterSet.controlCharacters.contains($0)
+                            ? " " : String($0)
+                    }.joined().trimmingCharacters(in: .whitespaces)
                     if cabecera.count > 127 {
                         cabecera = String(cabecera.prefix(127))
+                    }
+                    if cabecera.isEmpty {
+                        nombre = nil
+                        maestro = false
+                        resto = ""
+                        continue
                     }
                     let esSeccion = cabecera.hasPrefix("--SectionStart:")
                         || cabecera.hasPrefix("--SectionEnd:")
@@ -2136,8 +2479,16 @@ struct ModsJuegoView: View {
     private func textoTrucos() -> String {
         trucos.map { truco in
             let codigo = codigoSinMarca(truco)
+            let nombre = truco.nombre.unicodeScalars.map {
+                CharacterSet.controlCharacters.contains($0)
+                    ? " " : String($0)
+            }.joined()
+                .replacingOccurrences(of: "[", with: "_")
+                .replacingOccurrences(of: "]", with: "_")
+                .replacingOccurrences(of: "{", with: "_")
+                .replacingOccurrences(of: "}", with: "_")
             var texto = esMaster(truco)
-                ? "{\(truco.nombre)}\n" : "[\(truco.nombre)]\n"
+                ? "{\(nombre)}\n" : "[\(nombre)]\n"
             if !codigo.isEmpty {
                 texto += codigo + "\n"
             } else if !truco.valorNumerico.isEmpty {

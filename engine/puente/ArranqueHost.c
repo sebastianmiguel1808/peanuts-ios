@@ -26,6 +26,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>  /* RLIMIT_NOFILE: subirlo antes de la precarga */
 #include <sys/stat.h>
 #include <time.h>   /* nanosleep/struct timespec de hilo_host: en Darwin
                      * ningún otro header de aquí lo declara (pthread/
@@ -92,10 +93,15 @@ static int crear_directorio(const char *ruta) {
         if (*p != '/') continue;
         *p = '\0';
         if (mkdir(copia, 0777) != 0 && errno != EEXIST) rc = -1;
+        /* EEXIST no basta: si el componente es un archivo, mkdir lo
+         * acepta y el env acababa apuntando a un archivo como carpeta,
+         * con el fallo lejos y sin motivo. */
+        if (!rc) { struct stat st; if (stat(copia, &st) != 0 || !S_ISDIR(st.st_mode)) rc = -1; }
         *p = '/';
         if (rc) break;
     }
     if (!rc && mkdir(copia, 0777) != 0 && errno != EEXIST) rc = -1;
+    if (!rc) { struct stat st; if (stat(copia, &st) != 0 || !S_ISDIR(st.st_mode)) rc = -1; }
     free(copia);
     return rc;
 }
@@ -235,7 +241,7 @@ static void aplicar_env_txt(const char *env_txt) {
  * proceso muere, y el log sobrevive para compartirlo. Una sola vez. */
 static int abrir_registro(const char *ruta) {
     static _Atomic int abierto;
-    if (atomic_exchange(&abierto, 1)) return 0;
+    if (atomic_load(&abierto)) return 0;
     /* El anterior se guarda como .prev, como log.prev.txt de main.m. */
     char prev[1024];
     if (snprintf(prev, sizeof prev, "%s.prev", ruta) < (int)sizeof prev) {
@@ -243,11 +249,17 @@ static int abrir_registro(const char *ruta) {
         rename(ruta, prev);
     }
     int fd = open(ruta, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND | O_CLOEXEC, 0644);
+    /* Si open falla no se marca abierto: un reintento tras crear la
+     * carpeta del log debe poder abrirlo (antes el primer fallo
+     * envenenaba el log para todo el proceso). */
     if (fd < 0) return -1;
     fflush(stdout);
     fflush(stderr);
-    dup2(fd, 1);
-    dup2(fd, 2);
+    if (dup2(fd, 1) < 0 || dup2(fd, 2) < 0) {
+        if (fd > 2) close(fd);
+        return -1;
+    }
+    atomic_store(&abierto, 1);
     if (fd > 2) close(fd);
     setvbuf(stdout, NULL, _IOLBF, 0);
     setvbuf(stderr, NULL, _IOLBF, 0);
@@ -334,6 +346,20 @@ static pn_arranque_resultado_t preparar_interno(const pn_arranque_params_t *p,
         }
     }
 
+    /* Límite de descriptores: iOS arranca en 256 y el host lo sube a
+     * 4096 en peanuts_host_main, pero la precarga (que abre módulos,
+     * RomFS y cachés) corre antes que main: sin esto la precarga y el
+     * packer comparten los 256 con la biblioteca. Mismo tope que main. */
+    {
+        struct rlimit rl;
+        if (!getrlimit(RLIMIT_NOFILE, &rl) && rl.rlim_cur < 4096) {
+            rl.rlim_cur = rl.rlim_max < 4096 ? rl.rlim_max : 4096;
+            if (setrlimit(RLIMIT_NOFILE, &rl) != 0)
+                fprintf(stderr, "[arranque] aviso: no se pudo subir el límite de descriptores (%s)\n",
+                        strerror(errno));
+        }
+    }
+
     /* Log primero: todo lo que sigue queda registrado. */
     if (!vacio(p->ruta_registro) && abrir_registro(p->ruta_registro) != 0)
         fprintf(stderr, "[arranque] aviso: no se pudo abrir el log %s (%s); "
@@ -393,8 +419,11 @@ static pn_arranque_resultado_t preparar_interno(const pn_arranque_params_t *p,
                         error, capacidad_error);
     }
     pthread_mutex_lock(&g_mu);
-    free(g_argv[0]);
-    free(g_argv[1]);
+    /* El argv anterior NO se libera: si un intento anterior llegó a
+     * precargar y luego quedó en ERROR (p. ej. falló crear el hilo),
+     * su hilo de precarga puede seguir leyendo esas cadenas; liberarlas
+     * era un use-after-free en el reintento. Son dos cadenas por
+     * proceso, como el resto del estado de un juego por proceso. */
     g_argv[0] = argv0;
     g_argv[1] = argv1;
     g_argv[2] = NULL;
@@ -442,9 +471,24 @@ const char *pn_arranque_estado_texto(void) {
     return "Estado desconocido";
 }
 
-const char *pn_arranque_mensaje(void) { return g_mensaje; }
+const char *pn_arranque_mensaje(void) {
+    /* Copia por hilo bajo el mutex: devolver g_mensaje tal cual dejaba
+     * al llamante leyendo la cadena mientras rechazar() la reescribe
+     * en otro hilo (lectura rasgada). El puntero vale hasta la
+     * siguiente llamada en este hilo. */
+    static _Thread_local char copia[512];
+    pthread_mutex_lock(&g_mu);
+    snprintf(copia, sizeof copia, "%s", g_mensaje);
+    pthread_mutex_unlock(&g_mu);
+    return copia;
+}
 
-int pn_arranque_codigo_salida(void) { return g_codigo_salida; }
+int pn_arranque_codigo_salida(void) {
+    pthread_mutex_lock(&g_mu);
+    int rc = g_codigo_salida;
+    pthread_mutex_unlock(&g_mu);
+    return rc;
+}
 
 void *pn_arranque_vista_raiz(void) {
     if (pn_arranque_estado() == PN_ARRANQUE_SIN_PREPARAR ||
@@ -489,7 +533,8 @@ int front_ios_boot_ok(void) {
 }
 
 const char *front_ios_boot_message(void) {
-    return g_mensaje[0] ? g_mensaje : NULL;
+    const char *m = pn_arranque_mensaje();
+    return m[0] ? m : NULL;
 }
 
 static void *hilo_host(void *arg) {
@@ -526,6 +571,11 @@ void front_ios_boot(void) {
     }
     if (atomic_exchange(&g_hilo_lanzado, 1)) return;
     front_ios_audio_session();
+    /* EN_MARCHA antes de crear el hilo: un host que terminara al
+     * instante ponía TERMINADO y este hilo lo pisaba a EN_MARCHA. */
+    pthread_mutex_lock(&g_mu);
+    g_estado = PN_ARRANQUE_EN_MARCHA;
+    pthread_mutex_unlock(&g_mu);
     pthread_attr_t a;
     pthread_attr_init(&a);
     pthread_attr_setstacksize(&a, 64u << 20);   /* el guest corre en este hilo */
@@ -540,10 +590,11 @@ void front_ios_boot(void) {
         snprintf(g_mensaje, sizeof g_mensaje,
                  "No se pudo crear el hilo del juego (%s).", strerror(rc));
         pthread_mutex_unlock(&g_mu);
+        /* Sin esto, un reintento que preparara bien nunca arrancaba:
+         * g_hilo_lanzado quedaba a 1 y front_ios_boot volvía en
+         * silencio con el juego preparado para siempre. */
+        atomic_store(&g_hilo_lanzado, 0);
         return;
     }
     pthread_detach(t);
-    pthread_mutex_lock(&g_mu);
-    g_estado = PN_ARRANQUE_EN_MARCHA;
-    pthread_mutex_unlock(&g_mu);
 }

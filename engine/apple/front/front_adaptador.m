@@ -42,6 +42,17 @@ int front_user_select(const char *const *names, const int *offered, int n, int d
         users[m].open = 0;
         strncpy(users[m].nickname, names[i] ? names[i] : "", sizeof users[m].nickname - 1);
         users[m].nickname[sizeof users[m].nickname - 1] = 0;
+        /* No partir un carácter UTF-8: stringWithUTF8String devolvía nil
+         * y el nombre salía vacío (apodo japonés largo). */
+        {
+            size_t len = strlen(users[m].nickname), i = len;
+            while (i > 0 && (users[m].nickname[i - 1] & 0xC0) == 0x80) i--;
+            if (i > 0 && (users[m].nickname[i - 1] & 0xC0) == 0xC0) {
+                unsigned char lead = (unsigned char)users[m].nickname[i - 1];
+                size_t espera = lead >= 0xF0 ? 4 : lead >= 0xE0 ? 3 : 2;
+                if (len - (i - 1) < espera) users[m].nickname[i - 1] = 0;
+            }
+        }
         idx[m++] = i;
     }
     if (!m) return -2;
@@ -176,7 +187,7 @@ int nvn_gob_switch2;
  *   el handle es el serial del evento compartido codificado +1
  *   (0 = fallo, como espera nvn_sync.c). */
 int nvn_tex_follow(void) { return 1; }
-void nvn_tex_follow_counts(uint64_t *c) { memset(c, 0, 9 * sizeof *c); }   /* NVN_TF_N */
+void nvn_tex_follow_counts(uint64_t *c) { if (c) memset(c, 0, 9 * sizeof *c); }   /* NVN_TF_N */
 void vka_tex_follow_line(unsigned long long frame) { (void)frame; }
 void vka_panel_line(unsigned long long frame, const double *iv_ms, unsigned n, uint64_t nominal_ns, uint64_t tick_ns) {
     (void)frame; (void)iv_ms; (void)n; (void)nominal_ns; (void)tick_ns;
@@ -204,6 +215,7 @@ int nvn_gl_tex_desc(uint32_t name, void *d) {
             default: return 0;
         }
         esp_texdesc *o = d;
+        memset(o, 0, sizeof *o);   /* flags/pkg_block_h quedaban con basura del llamante */
         o->target = 0x1;   /* NVN_TEXTURE_TARGET_2D */
         o->format = format;
         o->width = (uint32_t)tex.width; o->height = (uint32_t)tex.height;
@@ -298,6 +310,7 @@ void dm_gfx_ctl_env(const char *key, const char *val) {
 }
 // DM_CTL "capture"/"screenshot"/"stats" were the Vulkan replay's (vka_ctl.c): not handled here, and said so instead of falling into the key parser.
 int dm_gfx_ctl(const char *line) {
+    if (!line) return 0;
     if (!strncmp(line, "capture", 7) || !strncmp(line, "screenshot", 10) || !strcmp(line, "stats")) {
         dm_log("[RED] DM_CTL: %s is the Vulkan backend's line; the Metal backend does not take it", line);
         return 1;

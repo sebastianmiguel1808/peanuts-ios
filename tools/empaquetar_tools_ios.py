@@ -81,6 +81,10 @@ def reunir(upstream):
     juegos = upstream / "games"
     perfiles = 0
     for juego in sorted(juegos.iterdir()):
+        # Un enlace a carpeta se recorría entero: los archivos de
+        # dentro no son symlink y entraban desde fuera del upstream.
+        if juego.is_symlink():
+            raise SystemExit(f"symlink no admitido en tools.zip: {juego}")
         if not juego.is_dir() or len(juego.name) != 16:
             continue
         if not (juego / "game.tsv").is_file():
@@ -119,10 +123,20 @@ def main():
         if obligatorio not in archivos:
             print(f"ERROR: falta {obligatorio} para tools.zip", file=sys.stderr)
             return 1
+    # Dos nombres que solo difieren en caso son el mismo archivo
+    # al desempaquetar en APFS: el segundo pisaría al primero.
+    vistos = {}
+    for nombre in archivos:
+        if nombre.casefold() in vistos:
+            print(f"ERROR: {nombre} y {vistos[nombre.casefold()]} son "
+                  "el mismo archivo en APFS", file=sys.stderr)
+            return 1
+        vistos[nombre.casefold()] = nombre
     destino = salida / "tools.zip"
     with zipfile.ZipFile(destino, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
         for nombre in sorted(archivos):
             info = zipfile.ZipInfo(nombre, date_time=(2026, 1, 1, 0, 0, 0))
+            info.create_system = 3      # Unix siempre: zip determinista
             info.external_attr = 0o644 << 16
             info.compress_type = zipfile.ZIP_DEFLATED
             z.writestr(info, archivos[nombre].read_bytes())
@@ -134,7 +148,8 @@ def main():
         if f.is_file():
             h.update(nombre.encode())
             h.update(f.read_bytes())
-    (salida / "version.txt").write_text(h.hexdigest()[:16] + "\n")
+    (salida / "version.txt").write_text(h.hexdigest()[:16] + "\n",
+                                        encoding="utf-8", newline="\n")
     print(f"tools.zip: {len(archivos)} archivos, {perfiles} perfiles, "
           f"{destino.stat().st_size / 2**20:.1f} MiB")
     return 0

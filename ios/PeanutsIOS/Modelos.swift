@@ -1,12 +1,87 @@
 import Foundation
 import UIKit
 
+extension KeyedDecodingContainer {
+    /// Como decodeIfPresent pero un valor de otro tipo o un
+    /// enum con un raw que esta versión ya no conoce lee
+    /// como ausente en vez de tumbar todo el estado guardado
+    /// (biblioteca y ajustes) a la copia .bak o a cero.
+    func decodeTolerante<T: Decodable>(_ type: T.Type,
+                                       forKey key: Key) -> T? {
+        (try? decodeIfPresent(type, forKey: key)) ?? nil
+    }
+}
+
+extension URL {
+    /// Los datos del archivo solo si no pasa del tope,
+    /// comprobando el tamaño en disco ANTES de cargarlo
+    /// entero en memoria: elegir por error un archivo de
+    /// gigabytes para una foto o un kit no debe tumbar la
+    /// app por memoria (LiveContainer) antes de rechazarlo.
+    func datosSiNoPasaDe(_ maximo: Int) -> Data? {
+        if let tamano = (try? resourceValues(
+                forKeys: [.fileSizeKey]))?.fileSize,
+           tamano > maximo {
+            return nil
+        }
+        guard let datos = try? Data(contentsOf: self),
+              datos.count <= maximo else { return nil }
+        return datos
+    }
+}
+
+/// Un valor guardado de picker, ya dentro de sus opciones:
+/// fuera de la lista el picker se quedaba en blanco y el
+/// valor crudo viajaba al motor.
+func opcionValida(_ guardada: String, en opciones: [String],
+                  defecto: String) -> String {
+    opciones.contains(guardada) ? guardada : defecto
+}
+
+/// Sin repetidos, conservando el orden: una lista guardada
+/// con ids duplicados rompe la identidad de los ForEach
+/// (filas que se pisan, toques que van a otra fila).
+func sinDuplicados<T: Identifiable>(_ lista: [T]) -> [T]
+where T.ID: Hashable {
+    var vistos: Set<T.ID> = []
+    return lista.filter { vistos.insert($0.id).inserted }
+}
+
+/// «1 archivo» / «3 archivos», sin «truco(s)».
+func textoCantidad(_ n: Int, _ singular: String,
+                   _ plural: String) -> String {
+    "\(n) \(n == 1 ? singular : plural)"
+}
+
+func sinDuplicados(_ lista: [String]) -> [String] {
+    var vistos: Set<String> = []
+    return lista.filter { vistos.insert($0).inserted }
+}
+
 /// Un juego del catálogo de perfiles de Peanuts Native (`games/<titleID>/game.tsv`).
 struct JuegoCatalogo: Codable, Identifiable, Hashable {
     let titleID: String
     let nombre: String
     let versiones: [String]
     var id: String { titleID }
+
+    init(titleID: String, nombre: String, versiones: [String]) {
+        self.titleID = titleID
+        self.nombre = nombre
+        self.versiones = versiones
+    }
+
+    // Tolerante: una entrada sin versiones no tumba el
+    // catálogo entero ni la biblioteca guardada.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        titleID = c.decodeTolerante(String.self, forKey: .titleID)
+            ?? ""
+        nombre = c.decodeTolerante(String.self, forKey: .nombre)
+            ?? titleID
+        versiones = c.decodeTolerante([String].self,
+                                      forKey: .versiones) ?? []
+    }
 }
 
 /// Estado de un juego en la biblioteca del iPhone, como el original:
@@ -27,6 +102,9 @@ enum TipoArchivoJuego: String, Codable {
     case dlc = "DLC"
     case construido = "Construido"
     case carpeta = "Carpeta"
+    /// Un tipo guardado que esta versión no conoce: se lista
+    /// como tal y no se finge que es la base al construir.
+    case desconocido = "Desconocido"
 }
 
 /// Un archivo (o carpeta) real encontrado al escanear la carpeta de juegos.
@@ -38,6 +116,28 @@ struct ArchivoJuego: Codable, Equatable, Identifiable {
     var tipo: TipoArchivoJuego
     var versionDetectada: String?  // del nombre, p. ej. [v1.2.0]
     var id: String { rutaRelativa }
+
+    init(nombre: String, rutaRelativa: String, formato: String,
+         tipo: TipoArchivoJuego, versionDetectada: String?) {
+        self.nombre = nombre
+        self.rutaRelativa = rutaRelativa
+        self.formato = formato
+        self.tipo = tipo
+        self.versionDetectada = versionDetectada
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        nombre = c.decodeTolerante(String.self, forKey: .nombre) ?? ""
+        rutaRelativa = c.decodeTolerante(String.self,
+                                         forKey: .rutaRelativa) ?? ""
+        formato = c.decodeTolerante(String.self, forKey: .formato)
+            ?? ""
+        tipo = c.decodeTolerante(TipoArchivoJuego.self, forKey: .tipo)
+            ?? .desconocido
+        versionDetectada = c.decodeTolerante(String.self,
+                                             forKey: .versionDetectada)
+    }
 }
 
 /// Reescalador. En Android: Nearest/Bilinear/FSR 1/SGSR 1/Native…; en iOS el
@@ -381,35 +481,39 @@ struct AjustesJuego: Codable, Equatable {
     // de la app no debe perderse al añadir ajustes nuevos.
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        modoConsola = try c.decodeIfPresent(ModoConsola.self, forKey: .modoConsola)
-        escalaResolucion = try c.decodeIfPresent(Double.self, forKey: .escalaResolucion).map(EscalaResolucion.ajustada)
-        reescalador = try c.decodeIfPresent(Reescalador.self, forKey: .reescalador)
-        nitidez = Nitidez.ajustada(try c.decodeIfPresent(Double.self, forKey: .nitidez) ?? 0.25)
-        relacionAspecto = try c.decodeIfPresent(String.self, forKey: .relacionAspecto)
+        modoConsola = c.decodeTolerante(ModoConsola.self, forKey: .modoConsola)
+        escalaResolucion = c.decodeTolerante(Double.self, forKey: .escalaResolucion).map(EscalaResolucion.ajustada)
+        reescalador = c.decodeTolerante(Reescalador.self, forKey: .reescalador)
+        nitidez = Nitidez.ajustada(c.decodeTolerante(Double.self, forKey: .nitidez) ?? 0.25)
+        let aspectoGuardado = c.decodeTolerante(
+            String.self, forKey: .relacionAspecto)
+        relacionAspecto = aspectoGuardado.flatMap {
+            ["16:9", "4:3", "21:9"].contains($0) ? $0 : nil
+        }
         // Solo los pasos del original; otro valor guardado pasa
         // a «Predeterminado» en vez de llegar crudo a DM_FPS_LIMIT.
-        limiteFps = try c.decodeIfPresent(Int.self, forKey: .limiteFps)
+        limiteFps = c.decodeTolerante(Int.self, forKey: .limiteFps)
             .flatMap { [0, 15, 20, 30, 40, 45, 60, 90, 120].contains($0) ? $0 : nil }
-        mantener60 = try c.decodeIfPresent(Bool.self, forKey: .mantener60) ?? false
-        velocidadCompleta = try c.decodeIfPresent(Bool.self, forKey: .velocidadCompleta) ?? true
-        resolucionDinamicaIndice = try c.decodeIfPresent(Int.self, forKey: .resolucionDinamicaIndice)
+        mantener60 = c.decodeTolerante(Bool.self, forKey: .mantener60) ?? false
+        velocidadCompleta = c.decodeTolerante(Bool.self, forKey: .velocidadCompleta) ?? true
+        resolucionDinamicaIndice = c.decodeTolerante(Int.self, forKey: .resolucionDinamicaIndice)
             .map(ResolucionDinamica.valido)
-        filtroCRTModo = try c.decodeIfPresent(Int.self, forKey: .filtroCRTModo)
+        filtroCRTModo = c.decodeTolerante(Int.self, forKey: .filtroCRTModo)
             .map(FiltroCRT.valido)
-        generacionFotogramasEleccion = try c.decodeIfPresent(Bool.self, forKey: .generacionFotogramasEleccion)
-        panelCompanion = try c.decodeIfPresent(Bool.self, forKey: .panelCompanion) ?? true
-        companionMuestra = try c.decodeIfPresent(String.self, forKey: .companionMuestra) ?? "Automático"
-        companionPaquete = try c.decodeIfPresent(String.self, forKey: .companionPaquete)
-        companionBookmark = try c.decodeIfPresent(Data.self, forKey: .companionBookmark)
-        panelTamano = min(0.7, max(0.25, try c.decodeIfPresent(Double.self, forKey: .panelTamano) ?? 0.38))
-        panelTransparencia = min(1, max(0.4, try c.decodeIfPresent(Double.self, forKey: .panelTransparencia) ?? 0.92))
-        controlesTactiles = try c.decodeIfPresent(Bool.self, forKey: .controlesTactiles) ?? true
-        opacidadControles = min(1, max(0.1, try c.decodeIfPresent(Double.self, forKey: .opacidadControles) ?? 0.45))
-        vibracion = try c.decodeIfPresent(Bool.self, forKey: .vibracion) ?? true
-        sensibilidadMovimiento = SensibilidadMovimiento.ajustada(try c.decodeIfPresent(Double.self, forKey: .sensibilidadMovimiento) ?? 0.5)
-        etiquetasXbox = try c.decodeIfPresent(Bool.self, forKey: .etiquetasXbox) ?? false
-        trucosActivados = try c.decodeIfPresent(Bool.self, forKey: .trucosActivados) ?? false
-        amiiboActivado = try c.decodeIfPresent(Bool.self, forKey: .amiiboActivado) ?? true
+        generacionFotogramasEleccion = c.decodeTolerante(Bool.self, forKey: .generacionFotogramasEleccion)
+        panelCompanion = c.decodeTolerante(Bool.self, forKey: .panelCompanion) ?? true
+        companionMuestra = c.decodeTolerante(String.self, forKey: .companionMuestra) ?? "Automático"
+        companionPaquete = c.decodeTolerante(String.self, forKey: .companionPaquete)
+        companionBookmark = c.decodeTolerante(Data.self, forKey: .companionBookmark)
+        panelTamano = min(0.7, max(0.25, c.decodeTolerante(Double.self, forKey: .panelTamano) ?? 0.38))
+        panelTransparencia = min(1, max(0.4, c.decodeTolerante(Double.self, forKey: .panelTransparencia) ?? 0.92))
+        controlesTactiles = c.decodeTolerante(Bool.self, forKey: .controlesTactiles) ?? true
+        opacidadControles = min(1, max(0.1, c.decodeTolerante(Double.self, forKey: .opacidadControles) ?? 0.45))
+        vibracion = c.decodeTolerante(Bool.self, forKey: .vibracion) ?? true
+        sensibilidadMovimiento = SensibilidadMovimiento.ajustada(c.decodeTolerante(Double.self, forKey: .sensibilidadMovimiento) ?? 0.5)
+        etiquetasXbox = c.decodeTolerante(Bool.self, forKey: .etiquetasXbox) ?? false
+        trucosActivados = c.decodeTolerante(Bool.self, forKey: .trucosActivados) ?? false
+        amiiboActivado = c.decodeTolerante(Bool.self, forKey: .amiiboActivado) ?? true
         // Migración del interruptor viejo (global Y juego, juego
         // encendido por defecto): un false guardado era un apagado
         // expreso y sigue mandando; un true era el defecto (o un
@@ -418,28 +522,28 @@ struct AjustesJuego: Codable, Equatable {
         // La elección nueva se guarda en su propia clave, así un
         // true expreso de ahora no se confunde al releer.
         if c.contains(.amiiboEleccion) {
-            amiiboEleccion = try c.decodeIfPresent(Bool.self,
+            amiiboEleccion = c.decodeTolerante(Bool.self,
                                                    forKey: .amiiboEleccion)
         } else {
             amiiboEleccion = amiiboActivado ? nil : false
         }
-        linkPlay = try c.decodeIfPresent(Bool.self, forKey: .linkPlay) ?? false
-        idiomaJuego = IdiomasConsola.codigo(deGuardado: try c.decodeIfPresent(String.self, forKey: .idiomaJuego))
+        linkPlay = c.decodeTolerante(Bool.self, forKey: .linkPlay) ?? false
+        idiomaJuego = IdiomasConsola.codigo(deGuardado: c.decodeTolerante(String.self, forKey: .idiomaJuego))
         // Hora por juego: no existe en el original; se descarta.
         horaDelDia = nil
-        notaPeanuts = try c.decodeIfPresent(String.self, forKey: .notaPeanuts) ?? ""
-        ahorroRAM = try c.decodeIfPresent(Bool.self, forKey: .ahorroRAM) ?? false
-        nucleosRapidos = try c.decodeIfPresent(Bool.self, forKey: .nucleosRapidos) ?? false
-        temporizacionGPU = try c.decodeIfPresent(Bool.self, forKey: .temporizacionGPU) ?? false
-        dibujosInstanciados = try c.decodeIfPresent(Bool.self, forKey: .dibujosInstanciados) ?? false
-        pasadasClasicas = try c.decodeIfPresent(Bool.self, forKey: .pasadasClasicas) ?? false
-        pipelinesFondo = try c.decodeIfPresent(Bool.self, forKey: .pipelinesFondo) ?? true
-        pausaAlVolver = try c.decodeIfPresent(Bool.self, forKey: .pausaAlVolver) ?? true
-        entornoExtra = try c.decodeIfPresent(String.self, forKey: .entornoExtra) ?? ""
-        interruptores = try c.decodeIfPresent([String: String].self, forKey: .interruptores) ?? [:]
-        mods = try c.decodeIfPresent([String].self, forKey: .mods) ?? []
-        amiiboVirtual = try c.decodeIfPresent(String.self, forKey: .amiiboVirtual)
-        informeFuncionamiento = try c.decodeIfPresent(String.self, forKey: .informeFuncionamiento)
+        notaPeanuts = c.decodeTolerante(String.self, forKey: .notaPeanuts) ?? ""
+        ahorroRAM = c.decodeTolerante(Bool.self, forKey: .ahorroRAM) ?? false
+        nucleosRapidos = c.decodeTolerante(Bool.self, forKey: .nucleosRapidos) ?? false
+        temporizacionGPU = c.decodeTolerante(Bool.self, forKey: .temporizacionGPU) ?? false
+        dibujosInstanciados = c.decodeTolerante(Bool.self, forKey: .dibujosInstanciados) ?? false
+        pasadasClasicas = c.decodeTolerante(Bool.self, forKey: .pasadasClasicas) ?? false
+        pipelinesFondo = c.decodeTolerante(Bool.self, forKey: .pipelinesFondo) ?? true
+        pausaAlVolver = c.decodeTolerante(Bool.self, forKey: .pausaAlVolver) ?? true
+        entornoExtra = c.decodeTolerante(String.self, forKey: .entornoExtra) ?? ""
+        interruptores = c.decodeTolerante([String: String].self, forKey: .interruptores) ?? [:]
+        mods = c.decodeTolerante([String].self, forKey: .mods) ?? []
+        amiiboVirtual = c.decodeTolerante(String.self, forKey: .amiiboVirtual)
+        informeFuncionamiento = c.decodeTolerante(String.self, forKey: .informeFuncionamiento)
     }
 }
 
@@ -605,52 +709,64 @@ struct AjustesApp: Codable, Equatable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        modoConsolaGlobalEleccion = try c.decodeIfPresent(AjustesJuego.ModoConsola.self, forKey: .modoConsolaGlobalEleccion)
-        escalaResolucionGlobal = EscalaResolucion.ajustada(try c.decodeIfPresent(Double.self, forKey: .escalaResolucionGlobal) ?? 1.0)
-        reescaladorGlobal = try c.decodeIfPresent(Reescalador.self, forKey: .reescaladorGlobal) ?? .metalFX
-        let limiteGuardado = try c.decodeIfPresent(
+        modoConsolaGlobalEleccion = c.decodeTolerante(AjustesJuego.ModoConsola.self, forKey: .modoConsolaGlobalEleccion)
+        escalaResolucionGlobal = EscalaResolucion.ajustada(c.decodeTolerante(Double.self, forKey: .escalaResolucionGlobal) ?? 1.0)
+        reescaladorGlobal = c.decodeTolerante(Reescalador.self, forKey: .reescaladorGlobal) ?? .metalFX
+        let limiteGuardado = c.decodeTolerante(
             Int.self, forKey: .limiteFpsGlobal) ?? 60
         limiteFpsGlobal = [0, 15, 20, 30, 40, 45, 60, 90, 120]
             .contains(limiteGuardado) ? limiteGuardado : 60
         resolucionDinamicaIndiceGlobal = ResolucionDinamica.valido(
-            try c.decodeIfPresent(Int.self, forKey: .resolucionDinamicaIndiceGlobal)
+            c.decodeTolerante(Int.self, forKey: .resolucionDinamicaIndiceGlobal)
                 ?? ResolucionDinamica.indicePorDefecto)
-        movimientoReducido = try c.decodeIfPresent(Bool.self, forKey: .movimientoReducido) ?? false
-        mostrarFps = try c.decodeIfPresent(Bool.self, forKey: .mostrarFps) ?? true
-        carpetaSavesPropia = try c.decodeIfPresent(Bool.self, forKey: .carpetaSavesPropia) ?? false
-        tema = try c.decodeIfPresent(String.self, forKey: .tema) ?? "Clásico"
-        kitsImportados = try c.decodeIfPresent([String].self, forKey: .kitsImportados) ?? []
-        soloCargando = try c.decodeIfPresent(Bool.self, forKey: .soloCargando) ?? false
-        construirNocturno = try c.decodeIfPresent(Bool.self, forKey: .construirNocturno) ?? false
-        ignorarPCs = try c.decodeIfPresent(Bool.self, forKey: .ignorarPCs) ?? false
-        directoNSP = try c.decodeIfPresent(Bool.self, forKey: .directoNSP) ?? false
-        columnasBiblioteca = min(6, max(2, try c.decodeIfPresent(Int.self, forKey: .columnasBiblioteca) ?? 3))
+        movimientoReducido = c.decodeTolerante(Bool.self, forKey: .movimientoReducido) ?? false
+        mostrarFps = c.decodeTolerante(Bool.self, forKey: .mostrarFps) ?? true
+        carpetaSavesPropia = c.decodeTolerante(Bool.self, forKey: .carpetaSavesPropia) ?? false
+        tema = c.decodeTolerante(String.self, forKey: .tema) ?? "Clásico"
+        kitsImportados = sinDuplicados(
+            c.decodeTolerante([String].self, forKey: .kitsImportados)
+                ?? [])
+        soloCargando = c.decodeTolerante(Bool.self, forKey: .soloCargando) ?? false
+        construirNocturno = c.decodeTolerante(Bool.self, forKey: .construirNocturno) ?? false
+        ignorarPCs = c.decodeTolerante(Bool.self, forKey: .ignorarPCs) ?? false
+        directoNSP = c.decodeTolerante(Bool.self, forKey: .directoNSP) ?? false
+        columnasBiblioteca = min(6, max(2, c.decodeTolerante(Int.self, forKey: .columnasBiblioteca) ?? 3))
         // Nombres de la versión anterior → código de consola.
-        let idiomaGuardado = try c.decodeIfPresent(String.self, forKey: .idiomaConsola)
+        let idiomaGuardado = c.decodeTolerante(String.self, forKey: .idiomaConsola)
             ?? "Idioma del teléfono"
-        idiomaConsola = ["Español": "es",
+        let idiomaMigrado = ["Español": "es",
                          "Español (Latinoamérica)": "es-419",
                          "Inglés": "en-US", "Francés": "fr",
                          "Alemán": "de", "Italiano": "it",
                          "Portugués": "pt", "Japonés": "ja"][idiomaGuardado]
             ?? idiomaGuardado
+        // Un código que el picker no ofrece lo dejaba en
+        // blanco y viajaba crudo como DM_LANG.
+        idiomaConsola = opcionValida(
+            idiomaMigrado,
+            en: ["Idioma del teléfono"]
+                + IdiomasConsola.lista.map { $0.0 },
+            defecto: "Idioma del teléfono")
         // Presets de la versión anterior (Mañana, Noche…): el
         // original solo guarda una fecha concreta o el reloj
         // del teléfono; un preset pasa a «Hora real».
-        let horaGuardada = try c.decodeIfPresent(String.self, forKey: .horaDelDiaGlobal)
+        let horaGuardada = c.decodeTolerante(String.self, forKey: .horaDelDiaGlobal)
             ?? HoraConsola.relojTelefono
         horaDelDiaGlobal = HoraConsola.esConcreta(horaGuardada)
             ? horaGuardada : HoraConsola.relojTelefono
-        nitidezGlobal = Nitidez.ajustada(try c.decodeIfPresent(Double.self, forKey: .nitidezGlobal) ?? 0.25)
+        nitidezGlobal = Nitidez.ajustada(c.decodeTolerante(Double.self, forKey: .nitidezGlobal) ?? 0.25)
         filtroCRTModo = FiltroCRT.valido(
-            try c.decodeIfPresent(Int.self, forKey: .filtroCRTModo) ?? 0)
-        filtroCRTCompanion = try c.decodeIfPresent(Bool.self, forKey: .filtroCRTCompanion) ?? false
-        generacionFotogramasGlobal = try c.decodeIfPresent(Bool.self, forKey: .generacionFotogramasGlobal) ?? false
-        nucleosRapidosGlobal = try c.decodeIfPresent(Bool.self, forKey: .nucleosRapidosGlobal) ?? false
-        aprenderShaders = try c.decodeIfPresent(Bool.self, forKey: .aprenderShaders) ?? true
-        overlay = try c.decodeIfPresent(String.self, forKey: .overlay) ?? "Completo"
-        panelEnJuego = try c.decodeIfPresent(Bool.self, forKey: .panelEnJuego) ?? true
-        let botonGuardado = try c.decodeIfPresent(String.self, forKey: .botonMenuRapido) ?? "Ambos (como el original)"
+            c.decodeTolerante(Int.self, forKey: .filtroCRTModo) ?? 0)
+        filtroCRTCompanion = c.decodeTolerante(Bool.self, forKey: .filtroCRTCompanion) ?? false
+        generacionFotogramasGlobal = c.decodeTolerante(Bool.self, forKey: .generacionFotogramasGlobal) ?? false
+        nucleosRapidosGlobal = c.decodeTolerante(Bool.self, forKey: .nucleosRapidosGlobal) ?? false
+        aprenderShaders = c.decodeTolerante(Bool.self, forKey: .aprenderShaders) ?? true
+        overlay = opcionValida(
+            c.decodeTolerante(String.self, forKey: .overlay)
+                ?? "Completo",
+            en: OverlaySuperficie.presets, defecto: "Completo")
+        panelEnJuego = c.decodeTolerante(Bool.self, forKey: .panelEnJuego) ?? true
+        let botonGuardado = c.decodeTolerante(String.self, forKey: .botonMenuRapido) ?? "Ambos (como el original)"
         // Opciones inventadas de la versión anterior -> el defecto
         // del original; «Home del mando» es «Inicio del mando».
         botonMenuRapido = botonGuardado == "Home del mando"
@@ -658,69 +774,127 @@ struct AjustesApp: Codable, Equatable {
             : ["Inicio del mando", "− y + mantenidos",
                "Ambos (como el original)"].contains(botonGuardado)
                 ? botonGuardado : "Ambos (como el original)"
-        companionJuntoAlJuego = try c.decodeIfPresent(Bool.self, forKey: .companionJuntoAlJuego) ?? false
+        companionJuntoAlJuego = c.decodeTolerante(Bool.self, forKey: .companionJuntoAlJuego) ?? false
         // «Vertical» era de la versión anterior; el original
         // solo tiene horizontales y automática (ROTATION_NAMES).
-        let rotacionGuardada = try c.decodeIfPresent(String.self, forKey: .rotacionPantalla)
+        let rotacionGuardada = c.decodeTolerante(String.self, forKey: .rotacionPantalla)
             ?? "Horizontal"
-        rotacionPantalla = rotacionGuardada == "Vertical"
-            ? "Horizontal" : rotacionGuardada
-        pantallaEncendidaPreparando = try c.decodeIfPresent(Bool.self, forKey: .pantallaEncendidaPreparando) ?? true
-        juegoSinCompanion = try c.decodeIfPresent(String.self, forKey: .juegoSinCompanion) ?? "Estadísticas en vivo"
-        amiiboGlobal = try c.decodeIfPresent(Bool.self, forKey: .amiiboGlobal) ?? false
-        vistaInicio = try c.decodeIfPresent(String.self, forKey: .vistaInicio) ?? "Cuadrícula"
-        temaFondoPersonalizado = try c.decodeIfPresent(String.self, forKey: .temaFondoPersonalizado) ?? "Carbón"
-        temaAcentoPersonalizado = try c.decodeIfPresent(String.self, forKey: .temaAcentoPersonalizado) ?? "Cian"
-        temaInviernoDesbloqueado = try c.decodeIfPresent(Bool.self, forKey: .temaInviernoDesbloqueado) ?? false
-        temaColorPersonalizado = try c.decodeIfPresent(String.self, forKey: .temaColorPersonalizado) ?? "Pizarra"
+        rotacionPantalla = opcionValida(
+            rotacionGuardada == "Vertical"
+                ? "Horizontal" : rotacionGuardada,
+            en: ["Horizontal", "Horizontal fija",
+                 "Horizontal invertida fija", "Automática"],
+            defecto: "Horizontal")
+        pantallaEncendidaPreparando = c.decodeTolerante(Bool.self, forKey: .pantallaEncendidaPreparando) ?? true
+        juegoSinCompanion = opcionValida(
+            c.decodeTolerante(String.self, forKey: .juegoSinCompanion)
+                ?? "Estadísticas en vivo",
+            en: ["Estadísticas en vivo", "Carátula", "Nada"],
+            defecto: "Estadísticas en vivo")
+        amiiboGlobal = c.decodeTolerante(Bool.self, forKey: .amiiboGlobal) ?? false
+        vistaInicio = opcionValida(
+            c.decodeTolerante(String.self, forKey: .vistaInicio)
+                ?? "Cuadrícula",
+            en: ["Cuadrícula", "Fila", "Compacta", "Carrusel",
+                 "Carátulas"],
+            defecto: "Cuadrícula")
+        temaFondoPersonalizado = opcionValida(
+            c.decodeTolerante(String.self,
+                              forKey: .temaFondoPersonalizado)
+                ?? "Carbón",
+            en: TemaPeanuts.fondosPersonalizados, defecto: "Carbón")
+        temaAcentoPersonalizado = opcionValida(
+            c.decodeTolerante(String.self,
+                              forKey: .temaAcentoPersonalizado)
+                ?? "Cian",
+            en: TemaPeanuts.acentosPersonalizados, defecto: "Cian")
+        temaInviernoDesbloqueado = c.decodeTolerante(Bool.self, forKey: .temaInviernoDesbloqueado) ?? false
+        temaColorPersonalizado = opcionValida(
+            c.decodeTolerante(String.self,
+                              forKey: .temaColorPersonalizado)
+                ?? "Pizarra",
+            en: TemaPeanuts.coloresPersonalizados.map { $0.nombre },
+            defecto: "Pizarra")
         temaAtenuacionPersonalizado = min(0.95, max(0,
-            try c.decodeIfPresent(Double.self, forKey: .temaAtenuacionPersonalizado) ?? 0))
-        vibracionApp = try c.decodeIfPresent(Bool.self, forKey: .vibracionApp) ?? true
-        sonidosMenu = try c.decodeIfPresent(Bool.self, forKey: .sonidosMenu) ?? false
-        avisosEmergentes = try c.decodeIfPresent(Bool.self, forKey: .avisosEmergentes) ?? true
+            c.decodeTolerante(Double.self, forKey: .temaAtenuacionPersonalizado) ?? 0))
+        vibracionApp = c.decodeTolerante(Bool.self, forKey: .vibracionApp) ?? true
+        sonidosMenu = c.decodeTolerante(Bool.self, forKey: .sonidosMenu) ?? false
+        avisosEmergentes = c.decodeTolerante(Bool.self, forKey: .avisosEmergentes) ?? true
         // Lugares de la versión anterior → los 6 del original.
-        let lugarGuardado = try c.decodeIfPresent(String.self, forKey: .avisosEnJuegos)
+        let lugarGuardado = c.decodeTolerante(String.self, forKey: .avisosEnJuegos)
             ?? "Centro arriba"
-        avisosEnJuegos = ["Arriba": "Centro arriba",
-                          "Abajo": "Centro abajo",
-                          "Izquierda": "Arriba a la izquierda",
-                          "Derecha": "Arriba a la derecha"][lugarGuardado]
-            ?? lugarGuardado
+        avisosEnJuegos = opcionValida(
+            ["Arriba": "Centro arriba",
+             "Abajo": "Centro abajo",
+             "Izquierda": "Arriba a la izquierda",
+             "Derecha": "Arriba a la derecha"][lugarGuardado]
+                ?? lugarGuardado,
+            en: ["Centro arriba", "Arriba a la izquierda",
+                 "Arriba a la derecha", "Abajo a la izquierda",
+                 "Centro abajo", "Abajo a la derecha"],
+            defecto: "Centro arriba")
         // Tiempos del original (Popups.TIMES): 2, 3, 5 u 8 s;
         // un valor del deslizador viejo se acerca al más cercano.
-        let tiempoGuardado = try c.decodeIfPresent(Double.self, forKey: .tiempoAviso) ?? 3
+        let tiempoGuardado = c.decodeTolerante(Double.self, forKey: .tiempoAviso) ?? 3
         tiempoAviso = [2.0, 3.0, 5.0, 8.0].min {
             abs($0 - tiempoGuardado) < abs($1 - tiempoGuardado)
         } ?? 3
-        tamanoAviso = try c.decodeIfPresent(String.self, forKey: .tamanoAviso) ?? "Normal"
+        tamanoAviso = opcionValida(
+            c.decodeTolerante(String.self, forKey: .tamanoAviso)
+                ?? "Normal",
+            en: ["Pequeño", "Normal", "Grande"], defecto: "Normal")
         // A la vez, como el original (Popups.AT_ONCE): hasta
         // cuatro, hasta dos o de uno en uno.
-        let aLaVezGuardado = try c.decodeIfPresent(Int.self, forKey: .avisosALaVez) ?? 4
+        let aLaVezGuardado = c.decodeTolerante(Int.self, forKey: .avisosALaVez) ?? 4
         avisosALaVez = aLaVezGuardado >= 4 ? 4
             : aLaVezGuardado >= 2 ? 2 : 1
-        sonidoAviso = try c.decodeIfPresent(Bool.self, forKey: .sonidoAviso) ?? true
-        pestanaMods = try c.decodeIfPresent(Bool.self, forKey: .pestanaMods) ?? true
-        actualizacionesBeta = try c.decodeIfPresent(Bool.self, forKey: .actualizacionesBeta) ?? false
-        experienciaSuave = try c.decodeIfPresent(Bool.self, forKey: .experienciaSuave) ?? true
-        let pantallaGuardada = try c.decodeIfPresent(String.self, forKey: .pantallaInicio) ?? "Biblioteca"
+        sonidoAviso = c.decodeTolerante(Bool.self, forKey: .sonidoAviso) ?? true
+        pestanaMods = c.decodeTolerante(Bool.self, forKey: .pestanaMods) ?? true
+        actualizacionesBeta = c.decodeTolerante(Bool.self, forKey: .actualizacionesBeta) ?? false
+        experienciaSuave = c.decodeTolerante(Bool.self, forKey: .experienciaSuave) ?? true
+        let pantallaGuardada = c.decodeTolerante(String.self, forKey: .pantallaInicio) ?? "Biblioteca"
         // «Continuar» no era una pantalla: leía como Biblioteca.
         pantallaInicio = pantallaGuardada == "Importar"
             ? "Importar" : "Biblioteca"
-        suavePantallaInicio = try c.decodeIfPresent(Bool.self, forKey: .suavePantallaInicio) ?? true
-        suavePreparandoGraficos = try c.decodeIfPresent(Bool.self, forKey: .suavePreparandoGraficos) ?? true
-        suaveDriverGraficos = try c.decodeIfPresent(Bool.self, forKey: .suaveDriverGraficos) ?? true
-        sonidoOtrasApps = try c.decodeIfPresent(Bool.self, forKey: .sonidoOtrasApps) ?? false
-        ultimaPestanaEnJuego = try c.decodeIfPresent(String.self, forKey: .ultimaPestanaEnJuego) ?? "Peanuts"
-        vistaDesarrollador = try c.decodeIfPresent(Bool.self, forKey: .vistaDesarrollador) ?? false
-        mostrarOpcionesDesarrollador = try c.decodeIfPresent(Bool.self, forKey: .mostrarOpcionesDesarrollador) ?? false
-        interruptoresGlobales = try c.decodeIfPresent([String: String].self, forKey: .interruptoresGlobales) ?? [:]
-        formaPantalla = try c.decodeIfPresent(String.self, forKey: .formaPantalla) ?? "Ajustar"
-        tamanoPantalla = min(1, max(0.5, try c.decodeIfPresent(Double.self, forKey: .tamanoPantalla) ?? 1.0))
-        posicionPantalla = try c.decodeIfPresent(String.self, forKey: .posicionPantalla) ?? "Centro"
-        tamanoMenu = try c.decodeIfPresent(String.self, forKey: .tamanoMenu) ?? "Normal"
-        textoMenu = try c.decodeIfPresent(String.self, forKey: .textoMenu) ?? "Normal"
-        menuAbreComo = try c.decodeIfPresent(String.self, forKey: .menuAbreComo) ?? "Dos menús"
-        empezarPausado = try c.decodeIfPresent(Bool.self, forKey: .empezarPausado) ?? false
+        suavePantallaInicio = c.decodeTolerante(Bool.self, forKey: .suavePantallaInicio) ?? true
+        suavePreparandoGraficos = c.decodeTolerante(Bool.self, forKey: .suavePreparandoGraficos) ?? true
+        suaveDriverGraficos = c.decodeTolerante(Bool.self, forKey: .suaveDriverGraficos) ?? true
+        sonidoOtrasApps = c.decodeTolerante(Bool.self, forKey: .sonidoOtrasApps) ?? false
+        ultimaPestanaEnJuego = opcionValida(
+            c.decodeTolerante(String.self,
+                              forKey: .ultimaPestanaEnJuego)
+                ?? "Peanuts",
+            en: ["Peanuts", "Rendimiento", "Pantalla", "Trucos",
+                 "Mods", "amiibo", "Jugadores", "Controles",
+                 "Ajustes del menú"],
+            defecto: "Peanuts")
+        vistaDesarrollador = c.decodeTolerante(Bool.self, forKey: .vistaDesarrollador) ?? false
+        mostrarOpcionesDesarrollador = c.decodeTolerante(Bool.self, forKey: .mostrarOpcionesDesarrollador) ?? false
+        interruptoresGlobales = c.decodeTolerante([String: String].self, forKey: .interruptoresGlobales) ?? [:]
+        formaPantalla = opcionValida(
+            c.decodeTolerante(String.self, forKey: .formaPantalla)
+                ?? "Ajustar",
+            en: ["Ajustar", "Estirar", "Rellenar"],
+            defecto: "Ajustar")
+        tamanoPantalla = min(1, max(0.5, c.decodeTolerante(Double.self, forKey: .tamanoPantalla) ?? 1.0))
+        posicionPantalla = opcionValida(
+            c.decodeTolerante(String.self, forKey: .posicionPantalla)
+                ?? "Centro",
+            en: ["Centro", "Arriba", "Abajo"], defecto: "Centro")
+        tamanoMenu = opcionValida(
+            c.decodeTolerante(String.self, forKey: .tamanoMenu)
+                ?? "Normal",
+            en: ["Pequeño", "Normal", "Grande"], defecto: "Normal")
+        textoMenu = opcionValida(
+            c.decodeTolerante(String.self, forKey: .textoMenu)
+                ?? "Normal",
+            en: ["Pequeño", "Normal", "Grande"], defecto: "Normal")
+        menuAbreComo = opcionValida(
+            c.decodeTolerante(String.self, forKey: .menuAbreComo)
+                ?? "Dos menús",
+            en: ["Dos menús", "Un menú a la derecha"],
+            defecto: "Dos menús")
+        empezarPausado = c.decodeTolerante(Bool.self, forKey: .empezarPausado) ?? false
     }
 }
 
@@ -791,18 +965,18 @@ struct JuegoBiblioteca: Codable, Identifiable, Equatable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         catalogo = try c.decode(JuegoCatalogo.self, forKey: .catalogo)
-        tienePerfil = try c.decodeIfPresent(Bool.self, forKey: .tienePerfil) ?? true
-        estado = try c.decodeIfPresent(EstadoJuego.self, forKey: .estado) ?? .importado
-        ajustes = try c.decodeIfPresent(AjustesJuego.self, forKey: .ajustes) ?? AjustesJuego()
+        tienePerfil = c.decodeTolerante(Bool.self, forKey: .tienePerfil) ?? true
+        estado = c.decodeTolerante(EstadoJuego.self, forKey: .estado) ?? .importado
+        ajustes = c.decodeTolerante(AjustesJuego.self, forKey: .ajustes) ?? AjustesJuego()
         tiempoJugadoSegundos = max(0,
-            try c.decodeIfPresent(Int.self, forKey: .tiempoJugadoSegundos) ?? 0)
+            c.decodeTolerante(Int.self, forKey: .tiempoJugadoSegundos) ?? 0)
         ultimaSesionSegundos = max(0,
-            try c.decodeIfPresent(Int.self, forKey: .ultimaSesionSegundos) ?? 0)
-        ultimoJugado = try c.decodeIfPresent(Date.self, forKey: .ultimoJugado)
-        fechaAnadido = try c.decodeIfPresent(Date.self, forKey: .fechaAnadido) ?? Date()
-        archivos = try c.decodeIfPresent([ArchivoJuego].self, forKey: .archivos) ?? []
-        versionDetectada = try c.decodeIfPresent(String.self, forKey: .versionDetectada)
-        rutaCaratulaRelativa = try c.decodeIfPresent(String.self, forKey: .rutaCaratulaRelativa)
+            c.decodeTolerante(Int.self, forKey: .ultimaSesionSegundos) ?? 0)
+        ultimoJugado = c.decodeTolerante(Date.self, forKey: .ultimoJugado)
+        fechaAnadido = c.decodeTolerante(Date.self, forKey: .fechaAnadido) ?? Date()
+        archivos = c.decodeTolerante([ArchivoJuego].self, forKey: .archivos) ?? []
+        versionDetectada = c.decodeTolerante(String.self, forKey: .versionDetectada)
+        rutaCaratulaRelativa = c.decodeTolerante(String.self, forKey: .rutaCaratulaRelativa)
     }
 }
 
@@ -829,15 +1003,15 @@ struct ConfiguracionInicial: Codable, Equatable {
     // Tolerante a campos nuevos, como el resto del estado guardado.
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        pasoActual = min(5, max(1, try c.decodeIfPresent(Int.self, forKey: .pasoActual) ?? 1))
-        accesoConfirmado = try c.decodeIfPresent(Bool.self, forKey: .accesoConfirmado) ?? false
-        bookmarkClaves = try c.decodeIfPresent(Data.self, forKey: .bookmarkClaves)
-        nombreClaves = try c.decodeIfPresent(String.self, forKey: .nombreClaves)
-        bookmarkFirmware = try c.decodeIfPresent(Data.self, forKey: .bookmarkFirmware)
-        nombreFirmware = try c.decodeIfPresent(String.self, forKey: .nombreFirmware)
-        bookmarkCarpetaJuegos = try c.decodeIfPresent(Data.self, forKey: .bookmarkCarpetaJuegos)
-        nombreCarpetaJuegos = try c.decodeIfPresent(String.self, forKey: .nombreCarpetaJuegos)
-        completada = try c.decodeIfPresent(Bool.self, forKey: .completada) ?? false
+        pasoActual = min(5, max(1, c.decodeTolerante(Int.self, forKey: .pasoActual) ?? 1))
+        accesoConfirmado = c.decodeTolerante(Bool.self, forKey: .accesoConfirmado) ?? false
+        bookmarkClaves = c.decodeTolerante(Data.self, forKey: .bookmarkClaves)
+        nombreClaves = c.decodeTolerante(String.self, forKey: .nombreClaves)
+        bookmarkFirmware = c.decodeTolerante(Data.self, forKey: .bookmarkFirmware)
+        nombreFirmware = c.decodeTolerante(String.self, forKey: .nombreFirmware)
+        bookmarkCarpetaJuegos = c.decodeTolerante(Data.self, forKey: .bookmarkCarpetaJuegos)
+        nombreCarpetaJuegos = c.decodeTolerante(String.self, forKey: .nombreCarpetaJuegos)
+        completada = c.decodeTolerante(Bool.self, forKey: .completada) ?? false
     }
 
     var clavesImportadas: Bool { bookmarkClaves != nil }

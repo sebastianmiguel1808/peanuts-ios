@@ -52,7 +52,7 @@ enum EscaneoBiblioteca {
                 options: [.skipsHiddenFiles])
         } catch {
             resultado.errorRaiz = "No se pudo leer la carpeta de juegos ("
-                + error.localizedDescription + "). Vuelve a elegirla en "
+                + motivoErrorArchivo(error) + "). Vuelve a elegirla en "
                 + "Importar; tu biblioteca y tus ajustes se han conservado."
             return resultado
         }

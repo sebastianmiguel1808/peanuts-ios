@@ -5,6 +5,7 @@ build.log
 linkmap.txt
 ios/build/
 ios/Payload/
+ios/PeanutsIOS/pack/
 ios/*.xcodeproj/
 .DS_Store
 *.ipa
@@ -16,6 +17,7 @@ engine/**
 !engine/apple/front/
 !engine/apple/gfx/
 !engine/apple/gfx/nvn/
+!engine/apple/gfx/tex/
 !engine/apple/gpb/
 !engine/apple/host/
 !engine/apple/plat/
@@ -51,6 +53,7 @@ engine/**
 !engine/apple/front/front_ios.m
 !engine/apple/front/front_peanuts.m
 !engine/apple/front/save_sync.h
+!engine/apple/gfx/nvn/host_msl.m
 !engine/apple/gfx/nvn/msl_image.h
 !engine/apple/gfx/nvn/nvn_dirty.c
 !engine/apple/gfx/nvn/nvn_dirty.h
@@ -58,6 +61,7 @@ engine/**
 !engine/apple/gfx/nvn/nvn_rows.h
 !engine/apple/gfx/nvn/nvn_rt_apple.c
 !engine/apple/gfx/nvn/nvn_tex.c
+!engine/apple/gfx/tex/nvn_deswizzle.c
 !engine/apple/gpb/gpb_esperas.c
 !engine/apple/gpb/gpb_esperas.h
 !engine/apple/gpb/gpb_metal_shim.c
@@ -87,6 +91,7 @@ engine/**
 !engine/kits/ios-pack-ffi/examples/pnk_ops_json.rs
 !engine/kits/ios-pack-ffi/src/ffi.rs
 !engine/kits/ios-pack-ffi/src/lib.rs
+!engine/kits/ios-pack-ffi/src/oldkit.rs
 !engine/kits/ios-pack-ffi/src/trust.rs
 !engine/kits/rust-toolchain.toml
 !engine/kits/vendor/README.md
