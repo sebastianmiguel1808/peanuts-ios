@@ -36,11 +36,15 @@
  *   semáforo que la CPU pueda señalar para una palabra guest).
  *
  * Válvulas (como qsched): present, espera CPU de un fence aparcado,
- * finish/drain, finalize de cola y tope de aparcado (200 ms por
- * defecto) liberan lo aparcado con las esperas pasadas, en orden de
- * sumisión, con log. Sin ellas, un productor que nunca llega colgaría
- * el juego; con ellas, el peor caso es el comportamiento anterior
- * (descartar la espera) solo en ese frame.
+ * finish/drain, finalize de cola, tope de aparcado (200 ms por
+ * defecto) y tope de bytes aparcados (128 MiB de records traducidos
+ * retenidos: sin él, sumisiones tras una espera que no vale se
+ * acumulaban sin cota dentro de la ventana de aparcado o sin present
+ * que forzara, contra el techo de ~6 GB de LiveContainer) liberan lo
+ * aparcado con las esperas pasadas, en orden de sumisión, con log.
+ * Sin ellas, un productor que nunca llega colgaría el juego; con
+ * ellas, el peor caso es el comportamiento anterior (descartar la
+ * espera) solo en ese frame.
  *
  * Fences lógicos: cada sumisión reserva un fence lógico en orden de
  * envío; el físico de Metal se asigna al reproducir (puede ser otro
@@ -77,7 +81,8 @@ enum esp_espera_kind {
 };
 enum esp_forzar_why {
     ESP_FORZAR_PRESENT = 0, ESP_FORZAR_CPU_WAIT, ESP_FORZAR_FINISH,
-    ESP_FORZAR_FORGET, ESP_FORZAR_TIMEOUT, ESP_FORZAR_N
+    ESP_FORZAR_FORGET, ESP_FORZAR_TIMEOUT, ESP_FORZAR_PRESION,
+    ESP_FORZAR_N
 };
 
 typedef struct { volatile uint32_t *word; uint32_t mode, value; } esp_senal;
@@ -89,6 +94,12 @@ typedef struct esp_pieza {
     uint8_t *recs; size_t n;                 /* propiedad del módulo tras esp_enviar */
     esp_senal *senales; unsigned nsenales;   /* OP_SIGNAL_EVENT de la pieza */
     esp_sync **syncs; unsigned nsyncs;       /* OP_FENCE_SYNC de la pieza */
+    size_t retenido;   /* r20: bytes realmente retenidos (capacidades de
+                        * recs/senales/syncs, no solo lo usado); 0 = sin
+                        * declarar, se cuenta lo usado. Sin esto una pieza
+                        * de 8 B contaba ~8 B y retenía su buf de 4 KiB:
+                        * el tope de 128 MiB de aparcado se pasaba en
+                        * memoria real sin disparar ESP_FORZAR_PRESION. */
     int espera_kind;
     volatile uint32_t *word; uint32_t mode, value;   /* ESP_ESPERA_EVENTO */
     uint32_t sync_fenced; uint64_t sync_fence;       /* ESP_ESPERA_SYNC */
@@ -127,6 +138,10 @@ unsigned esp_drenar(void);
 unsigned esp_poll(void);                     /* = esp_drenar (tope incluido) */
 /* Libera todo lo aparcado con las esperas pasadas, en orden lógico. */
 void esp_forzar(int why);
+/* Como esp_forzar pero solo la cola de serial (queue forget: olvidar
+ * una cola no debe reproducir antes de tiempo el trabajo aparcado
+ * de las demás, cuyas esperas siguen sin valer). */
+void esp_forzar_cola(uint64_t serial, int why);
 /* nvnEventSignal escribió una palabra: puede liberar aparcadas. */
 void esp_senal_cpu(void);
 uint64_t esp_ultimo_logico(void);

@@ -86,8 +86,16 @@ int dm_audren_served(void) {   // the SDK has no renderer of its own (hle_audren
 }
 
 static ren_t *ren_find(int slot, unsigned obj) {
-    for (int i = 0; i < REN_MAX * 2; i++) if (g_ren[i].used && g_ren[i].slot == slot && g_ren[i].obj == obj) return &g_ren[i];
+    /* used: 0 libre, 1 vivo, 2 cerrándose (r20: un cierre en curso no se
+     * encuentra ni se reusa; antes ren_close soltaba g_ren_mu con used=1
+     * y un RequestUpdate concurrente entraba sobre v/res ya liberados,
+     * o un open reusaba el slot y el cierre viejo liberaba lo nuevo) */
+    for (int i = 0; i < REN_MAX * 2; i++) if (g_ren[i].used == 1 && g_ren[i].slot == slot && g_ren[i].obj == obj) return &g_ren[i];
     return NULL;
+}
+static int ren_hay_hueco(void) {   /* caller holds g_ren_mu */
+    for (int i = 0; i < REN_MAX * 2; i++) if (!g_ren[i].used) return 1;
+    return 0;
 }
 static ren_t *ren_new(int slot, unsigned obj, int kind) {
     for (int i = 0; i < REN_MAX * 2; i++) if (!g_ren[i].used) { memset(&g_ren[i], 0, sizeof g_ren[i]); g_ren[i].used = 1; g_ren[i].slot = slot; g_ren[i].obj = obj; g_ren[i].kind = kind; return &g_ren[i]; }
@@ -95,18 +103,46 @@ static ren_t *ren_new(int slot, unsigned obj, int kind) {
 }
 
 // ---------- decoding ----------
+// Guest hostil (r19): las direcciones que el guest pone en la actualización (datos de onda, coeficientes,
+// contexto ADPCM) se dereferenciaban tal cual en el hilo de render: una dirección fuera de la reserva o en
+// una página no mapeada tumbaba el proceso, y una del host se leía como audio. Toda lectura de datos del
+// guest pasa por dm_guest_read_mapped (páginas no mapeadas = ceros, copia protegida), con caché de una
+// página por hilo y frame para no pagar una copia del kernel por muestra.
+int dm_guest_as_contains(uintptr_t a);   // hle_svc.c: la dirección cae en el bloque reservado del guest
+static __thread struct { uint64_t page, gen; uint8_t b[4096]; } g_rd_cache;
+static __thread uint64_t g_rd_gen;
+static void guest_rd(uint64_t addr, void *out, size_t n) {
+    uint64_t page = addr & ~(uint64_t)0xFFF;
+    if (n <= 4096 && page == ((addr + n - 1) & ~(uint64_t)0xFFF)) {
+        if (g_rd_cache.page != page || g_rd_cache.gen != g_rd_gen) {
+            dm_guest_read_mapped(g_rd_cache.b, (uintptr_t)page, 4096);
+            g_rd_cache.page = page; g_rd_cache.gen = g_rd_gen;
+        }
+        memcpy(out, g_rd_cache.b + (addr - page), n);
+        return;
+    }
+    dm_guest_read_mapped(out, (uintptr_t)addr, n);
+}
+// Un buffer de la actualización (entrada/salida) tiene que vivir entero en el bloque del guest y en
+// páginas mapeadas: si no, el host leería/escribiría memoria ajena con el tamaño que diga el descriptor.
+static int guest_range_ok(uint64_t addr, uint64_t size) {
+    return size && size <= (64ull << 20) && addr + size > addr &&
+           dm_guest_as_contains((uintptr_t)addr) && dm_guest_as_contains((uintptr_t)(addr + size - 1)) &&
+           !dm_guest_unmapped((uintptr_t)addr, (size_t)size);
+}
 static float pcm16_at(const rwb *w, unsigned nch, unsigned c, int64_t i) {
     uint64_t o = (uint64_t)i * nch + c;
     if (i < 0 || (o + 1) * 2 > w->size) return 0;
-    int16_t v; memcpy(&v, (const uint8_t *)(uintptr_t)w->addr + o * 2, 2);
+    int16_t v; guest_rd(w->addr + o * 2, &v, 2);
     return (float)v * (1.0f / 32768.0f);
 }
 static int adpcm_step(vstate *s, const rwb *w) {   // decodes sample s->dnext of the buffer (8-byte frames of 14 samples); 0 past the data
     int64_t f = s->dnext / 14; int k = (int)(s->dnext % 14);
     if (s->dnext < 0 || (uint64_t)(f + 1) * 8 > w->size) return 0;
-    const uint8_t *fr = (const uint8_t *)(uintptr_t)w->addr + f * 8;
+    uint8_t frb[8]; guest_rd(w->addr + (uint64_t)f * 8, frb, 8); const uint8_t *fr = frb;
     int pred = (fr[0] >> 4) & 7, sc = fr[0] & 15, nib = fr[1 + k / 2]; nib = (k & 1) ? nib & 15 : nib >> 4; nib = (nib ^ 8) - 8;
-    int x = nib * (1 << sc) * 2048 + 1024 + s->coef[2 * pred] * s->h1 + s->coef[2 * pred + 1] * s->h2; x >>= 11;
+    /* r99: coef/h1/h2 son int16 del guest; dos productos extremos desbordaban int (UB) antes de acotar */
+    int64_t x = (int64_t)nib * (1 << sc) * 2048 + 1024 + (int64_t)s->coef[2 * pred] * s->h1 + (int64_t)s->coef[2 * pred + 1] * s->h2; x >>= 11;
     int16_t o = (int16_t)(x > 32767 ? 32767 : x < -32768 ? -32768 : x);
     s->h2 = s->h1; s->h1 = o; s->d0 = s->d1; s->d1 = o; s->dnext++;
     return 1;
@@ -122,7 +158,8 @@ static void wb_begin(vstate *s, const rwb *w, int restart) {   // a buffer start
     if (s->fmt != 6) return;
     s->dnext = (int64_t)(w->start / 14) * 14; s->d0 = s->d1 = 0;
     if (w->ctxsz >= 6 && w->ctx && (restart || w->start > 0)) {   // the context is the history at a loop or mid-stream start; a stream's first buffer starts from the carried history
-        int16_t c[3]; memcpy(c, (const void *)(uintptr_t)w->ctx, 6); s->h1 = c[1]; s->h2 = c[2];
+        int16_t c[3]; dm_guest_read_mapped(c, (uintptr_t)w->ctx, 6);   /* sin caché de frame: wb_begin corre también fuera del render */
+        s->h1 = c[1]; s->h2 = c[2];   /* r20: esto vivía dentro del comentario // de r19 y la historia ADPCM nunca se restauraba */
     }
 }
 // the voice biquads (LEGO CITY UNDERCOVER's low-pass), Q14 with a1/a2 stored negated
@@ -187,6 +224,7 @@ static int mix_depth(ren_t *r, const rmix *m) {   // hops to a mix with no desti
 }
 // One frame (r->samples samples at the renderer's rate) into out (interleaved stereo PCM16 at 48000 Hz); returns its frames. r->mu is held.
 static int render_frame(ren_t *r, int16_t *out) {
+    g_rd_gen++;   // la caché de página de guest_rd es de este frame: un buffer rellenado entre frames se relee
     int n = r->samples > FRAME_MAX ? FRAME_MAX : r->samples > 0 ? r->samples : 240;
     for (int b = 0; b < MIXBUF; b++) memset(r->mb[b], 0, (size_t)n * sizeof(float));
     for (int i = 0; i < r->nv; i++) {
@@ -237,9 +275,18 @@ static int render_frame(ren_t *r, int16_t *out) {
         float a, b;
         if (no == n) { a = l[j]; b = rr[j]; }
         else { float p = (float)j * (float)r->rate / OUT_RATE; int i0 = (int)p; int i1 = i0 + 1 < n ? i0 + 1 : i0; float f = p - (float)i0; a = l[i0] + (l[i1] - l[i0]) * f; b = rr[i0] + (rr[i1] - rr[i0]) * f; }
-        a *= 32768.0f; b *= 32768.0f;
-        out[2 * j] = (int16_t)(a > 32767 ? 32767 : a < -32768 ? -32768 : a);
-        out[2 * j + 1] = (int16_t)(b > 32767 ? 32767 : b < -32768 ? -32768 : b);
+        /* r27: a NaN reaching the float->int16 conversion is UB;
+         * mix/resource volumes are sanitised at parse, and the
+         * final clamp is finite-safe whatever summed to here.
+         * r55: a == 1.0f exactly slipped past a > 1, scaled to
+         * 32768.0f and converted to int16_t out of range (UB, in
+         * practice wrapping to -32768: a full-scale click of the
+         * opposite sign). The bounds are inclusive now, as in
+         * audio_input.c's twin. */
+        a = !isfinite(a) ? 0 : a >= 1 ? 32767 : a <= -1 ? -32768 : a * 32768.0f;
+        b = !isfinite(b) ? 0 : b >= 1 ? 32767 : b <= -1 ? -32768 : b * 32768.0f;
+        out[2 * j] = (int16_t)a;
+        out[2 * j + 1] = (int16_t)b;
     }
     return no;
 }
@@ -288,15 +335,22 @@ static void ren_close(ren_t *r) {
         if (r->ticking) pthread_join(r->tick, NULL);
         LOG("audren: renderer closed (%llu frames)", (unsigned long long)atomic_load(&r->frames));
     }
-    free(r->v); free(r->res); r->v = NULL; r->res = NULL; r->used = 0;
+    free(r->v); free(r->res); r->v = NULL; r->res = NULL;
+    /* used lo pone a 0 el cierre bajo g_ren_mu (r20): hasta entonces el
+     * slot sigue en 2 y ningún open lo reusa a mitad de liberación */
 }
 
 static Result open_renderer(sf_req *q) {
     if (q->nin < 0x20) { LOG("[RED] audren: OpenAudioRenderer with %zu bytes of arguments", q->nin); return RES_FAIL; }
     const int32_t *p = (const int32_t *)q->in;
     pthread_mutex_lock(&g_ren_mu);
+    /* r20: hueco antes de crear sesión/objeto SF. Al revés, cada open
+     * rechazado por saturación fugaba una sesión (SF_MAX=64: repetir el
+     * open acababa en die de sf_new) o quemaba un objeto del dominio. */
+    if (!ren_hay_hueco()) { pthread_mutex_unlock(&g_ren_mu); LOG("[RED] audren: more than %d renderers open", REN_MAX); return RES_FAIL; }
     unsigned obj = q->domain ? sf_new_object(q->slot) : 0;
     uint32_t sess = q->domain ? 0 : sf_new_session("audren:r", dm_audren_serve);
+    if ((q->domain && !obj) || (!q->domain && !sess)) { pthread_mutex_unlock(&g_ren_mu); LOG("[RED] audren: no SF session/object for a renderer"); return RES_FAIL; }   /* r54 */
     ren_t *r = ren_new(q->domain ? q->slot : sf_session_slot(sess), obj, 1);
     if (!r) { pthread_mutex_unlock(&g_ren_mu); LOG("[RED] audren: more than %d renderers open", REN_MAX); return RES_FAIL; }
     r->rate = p[0] > 0 ? p[0] : 48000; r->samples = p[1] > 0 ? p[1] : 240; r->mixbufs = p[2]; r->voices = p[4]; r->limit = 100;
@@ -309,9 +363,8 @@ static Result open_renderer(sf_req *q) {
     r->ticking = !pthread_create(&r->tick, NULL, ren_tick, r);
     pthread_mutex_unlock(&g_ren_mu);
     if (q->domain) q->child = obj; else q->move = sess;
-    char hx[3 * 0x40 + 1] = ""; for (size_t k = 0; k < 0x40 && k < q->nin; k++) snprintf(hx + 3 * k, 4, "%02x ", q->in[k]);
-    LOG("audren: OpenAudioRenderer served by the host (the SDK has no renderer of its own): rate %d, %d samples a frame, %d mix buffers, %d voices, mixed on the CPU. Arguments: %s",
-        r->rate, r->samples, r->mixbufs, r->voices, hx);
+    LOG("audren: OpenAudioRenderer served by the host (the SDK has no renderer of its own): rate %d, %d samples a frame, %d mix buffers, %d voices, mixed on the CPU",
+        r->rate, r->samples, r->mixbufs, r->voices);   // r19: sin volcado hex de los argumentos del guest
     return RES_OK;
 }
 
@@ -322,6 +375,7 @@ static void voice_update(ren_t *r, int i, const uint8_t *vin, uint8_t *out) {
     s->use = vin[9]; s->play = vin[0xa]; s->fmt = vin[0xb];
     memcpy(&s->rate, vin + 0xc, 4); memcpy(&s->nch, vin + 0x18, 4); memcpy(&s->pitch, vin + 0x1c, 4); memcpy(&s->vol, vin + 0x20, 4);
     memcpy(&s->dest, vin + 0x58, 4); memcpy(s->resid, vin + 0x140, sizeof s->resid);
+    if (s->nch > 6) s->nch = 6;   // r19: nch crudo desbordaba i*nch en pcm16_at y saltaba su chequeo; el mezclador tiene 6 canales
     if (!(s->pitch > 0 && s->pitch < 16)) s->pitch = 1;
     if (!(s->vol >= 0 && s->vol <= 16)) s->vol = 1;
     for (int f = 0; f < 2; f++) {   // the in-parameter's biquad[f]: enable, then b0 b1 b2 a1 a2 (s16 at +2..+0xb)
@@ -333,7 +387,7 @@ static void voice_update(ren_t *r, int i, const uint8_t *vin, uint8_t *out) {
     }
     if (s->fmt == 6) {
         uint64_t ca, cs; memcpy(&ca, vin + 0x48, 8); memcpy(&cs, vin + 0x50, 8);
-        if (ca && cs >= 0x20) memcpy(s->coef, (const void *)(uintptr_t)ca, 0x20);
+        if (ca && cs >= 0x20) dm_guest_read_mapped(s->coef, (uintptr_t)ca, 0x20);   // sin caché: hilo guest, no hay frame que la invalide
     }
     if (s->fmt != 2 && s->fmt != 6 && !s->warned++) LOG("[RED] audren: voice %d has sample format %u, which is not mixed (2 PCM16 and 6 ADPCM are)", i, s->fmt);
     for (int k = 0; k < WB; k++) {
@@ -355,10 +409,18 @@ static void voice_update(ren_t *r, int i, const uint8_t *vin, uint8_t *out) {
 
 static Result request_update(ren_t *r, sf_req *q) {
     sf_buf in = q->na ? q->a[0] : q->x[0], out = q->nb ? q->b[0] : q->c[0];
-    if (!in.addr || in.size < 0x40 || !out.addr || out.size < 0x40) { LOG("[RED] audren: RequestUpdate without its buffers (in %#llx+%#llx, out %#llx+%#llx; A %d B %d X %d C %d)",
+    if (!guest_range_ok(in.addr, in.size) || in.size < 0x40 || !guest_range_ok(out.addr, out.size) || out.size < 0x40) {   /* r19: descriptores fuera de la reserva */ LOG("[RED] audren: RequestUpdate without its buffers (in %#llx+%#llx, out %#llx+%#llx; A %d B %d X %d C %d)",
         (unsigned long long)in.addr, (unsigned long long)in.size, (unsigned long long)out.addr, (unsigned long long)out.size, q->na, q->nb, q->nx, q->nc); return RES_FAIL; }
-    const uint8_t *ib = (const uint8_t *)(uintptr_t)in.addr; uint8_t *ob = (uint8_t *)(uintptr_t)out.addr;
-    uint32_t h[16]; memcpy(h, ib, sizeof h);
+    /* r54: guest_range_ok solo prueba reserva+mapeo de heap/alias;
+     * fuera de esas regiones guest_page_mapped dice 1 aunque la
+     * página sea el texto (solo lectura), una guarda PROT_NONE o
+     * una página write-protected por dirty tracking, y otro hilo
+     * guest puede desmapear entre el chequeo y el memcpy. El
+     * descriptor B apuntando a código tumbaba el host en el
+     * memset. Como los datos de onda de r19: copia protegida a
+     * buffers host, estado sobre la copia, y vuelta protegida. */
+    uint32_t h[16];
+    if (plat_mem_read(in.addr, h, sizeof h)) { LOG("[RED] audren: RequestUpdate input %#llx is not readable", (unsigned long long)in.addr); return RES_FAIL; }
     uint32_t beh = h[1], pools = h[2], voices = h[3], vres = h[4], effects = h[5], mixes = h[6], sinks = h[7], perf = h[8], split = h[9];
     size_t o_pool = 0x40 + beh, o_vres = o_pool + pools, o_voice = o_vres + vres, o_mix = o_voice + voices + effects + split, o_sink = o_mix + mixes,
            o_end = o_sink + sinks + perf;
@@ -366,7 +428,13 @@ static Result request_update(ren_t *r, sf_req *q) {
     unsigned np = pools / IN_POOL, nvo = voices / IN_VOICE, ne = effects / IN_EFFECT, ns = sinks / IN_SINK, nres = vres / IN_VRES, nmx = mixes / IN_MIX;
     size_t total = 0x40 + np * 0x10 + nvo * 0x10 + ne * 0x10 + ns * 0x20 + OUT_PERF + OUT_BEHAVIOR;
     if (total > out.size) { LOG("[RED] audren: RequestUpdate output needs %#zx bytes, the client gave %#llx", total, (unsigned long long)out.size); return RES_FAIL; }
-    memset(ob, 0, total);
+    uint8_t *ib = malloc(o_end ? o_end : 1), *ob = calloc(1, total);
+    if (!ib || !ob || plat_mem_read(in.addr, ib, o_end)) { free(ib); free(ob); LOG("[RED] audren: RequestUpdate input %#llx+%#zx is not readable whole", (unsigned long long)in.addr, o_end); return RES_FAIL; }
+    /* La salida se prueba escribible (a ceros, como el memset de
+     * antes) antes de tocar el estado: un B de solo lectura
+     * responde fallo sin aplicar media actualización. */
+    dm_guest_write_prepare((void *)(uintptr_t)out.addr, total);
+    if (plat_mem_write(out.addr, ob, total)) { free(ib); free(ob); LOG("[RED] audren: RequestUpdate output %#llx+%#zx is not writable", (unsigned long long)out.addr, total); return RES_FAIL; }
     uint32_t oh[16] = {h[0], OUT_BEHAVIOR, np * 0x10, nvo * 0x10, 0, ne * 0x10, 0, ns * 0x20, OUT_PERF};
     oh[15] = (uint32_t)total; memcpy(ob, oh, sizeof oh);
     uint8_t *o = ob + 0x40;
@@ -376,10 +444,23 @@ static Result request_update(ren_t *r, sf_req *q) {
         st = st == 4 ? 5 : st == 2 ? 3 : st;   // attach / detach as asked
         memcpy(o, &st, 4);
     }
-    for (unsigned k = 0; k < nres; k++) {   // channel resources: 24 destination volumes each
-        const uint8_t *e = ib + o_vres + k * IN_VRES; uint32_t id; memcpy(&id, e, 4);
-        if (id >= RES_MAX) continue;
-        if (e[0x64]) memcpy(r->res[id], e + 4, sizeof r->res[id]); else memset(r->res[id], 0, sizeof r->res[id]);
+    {
+        /* r27: voice pitch/volume were sanitised, mix and channel
+         * resource volumes were not: one NaN/Inf volume poisoned
+         * every mix buffer it touched and reached the PCM16
+         * conversion. Non-finite reads as silence. A duplicated
+         * resource id was last-wins; the first stands. */
+        uint8_t seen_res[RES_MAX] = {0};
+        for (unsigned k = 0; k < nres; k++) {   // channel resources: 24 destination volumes each
+            const uint8_t *e = ib + o_vres + k * IN_VRES; uint32_t id; memcpy(&id, e, 4);
+            if (id >= RES_MAX || seen_res[id]) continue;
+            seen_res[id] = 1;
+            if (e[0x64]) {
+                memcpy(r->res[id], e + 4, sizeof r->res[id]);
+                for (int b = 0; b < MIXBUF; b++)
+                    if (!isfinite(r->res[id][b])) r->res[id][b] = 0;
+            } else memset(r->res[id], 0, sizeof r->res[id]);
+        }
     }
     for (unsigned k = 0; k < nvo; k++, o += 0x10)
         if ((int)k < r->nv) voice_update(r, (int)k, ib + o_voice + k * IN_VOICE, o);
@@ -389,7 +470,22 @@ static Result request_update(ren_t *r, sf_req *q) {
         const uint8_t *e = ib + o_mix + (size_t)k * IN_MIX; rmix *m = &r->mix[k];
         m->use = e[0xc]; memcpy(&m->vol, e, 4); memcpy(&m->nbuf, e + 8, 4); memcpy(&m->id, e + 0x10, 4); memcpy(&m->dest, e + 0x924, 4);
         for (int s = 0; s < MIXBUF; s++) memcpy(m->m[s], e + 0x24 + s * 0x60, 0x60);
+        if (!isfinite(m->vol)) m->vol = 0;
+        for (int s = 0; s < MIXBUF; s++)
+            for (int b = 0; b < MIXBUF; b++)
+                if (!isfinite(m->m[s][b])) m->m[s][b] = 0;
         if (m->nbuf > MIXBUF) m->nbuf = MIXBUF;
+        /* r27: a duplicated mix id was unreachable (mix_by_id takes
+         * the first) yet still consumed mix buffers, shifting every
+         * later mix. The first stands; the duplicate is not in use. */
+        if (m->use)
+            for (int q = 0; q < k; q++)
+                if (r->mix[q].use && r->mix[q].id == m->id) {
+                    static int told;
+                    if (!told++) LOG("[RED] audren: mix id %d appears twice in one update: the first stands", m->id);
+                    m->use = 0;
+                    break;
+                }
         m->off = off; if (m->use) off += m->nbuf;
     }
     r->sink_n = 0;
@@ -403,6 +499,10 @@ static Result request_update(ren_t *r, sf_req *q) {
     if (!r->logged++) LOG("audren: first RequestUpdate: revision %.4s, %u memory pools, %u voices, %u channel resources, %u effects, %u mixes, %u sinks (%d inputs: %d %d %d %d %d %d); output %#zx of %#llx bytes; %llu frames since the start",
         (const char *)ib, np, nvo, nres, ne, nmx, ns, r->sink_n, r->sink_in[0], r->sink_in[1], r->sink_in[2], r->sink_in[3], r->sink_in[4], r->sink_in[5], total, (unsigned long long)out.size,
         (unsigned long long)atomic_load(&r->frames));
+    dm_guest_write_prepare((void *)(uintptr_t)out.addr, total);
+    int wbad = plat_mem_write(out.addr, ob, total);
+    free(ib); free(ob);
+    if (wbad) { LOG("[RED] audren: RequestUpdate output %#llx went away during the update", (unsigned long long)out.addr); return RES_FAIL; }
     return RES_OK;   // effects, sinks, performance and behavior (no errors) stay zero
 }
 
@@ -412,36 +512,57 @@ Result dm_audren_serve(sf_req *q) {
     ren_t *r = ren_find(q->slot, q->obj);
     if (q->cmd == SF_CLOSE) {   // an object, or a whole session with its objects
         for (int i = 0; i < REN_MAX * 2; i++)
-            if (g_ren[i].used && g_ren[i].slot == q->slot && (q->obj == 0 || g_ren[i].obj == q->obj)) { ren_t *c = &g_ren[i]; pthread_mutex_unlock(&g_ren_mu); ren_close(c); pthread_mutex_lock(&g_ren_mu); }
+            if (g_ren[i].used == 1 && g_ren[i].slot == q->slot && (q->obj == 0 || g_ren[i].obj == q->obj)) {
+                ren_t *c = &g_ren[i]; c->used = 2;   /* cerrándose: ni find ni reuso hasta liberar (r20) */
+                pthread_mutex_unlock(&g_ren_mu); ren_close(c); pthread_mutex_lock(&g_ren_mu);
+                c->used = 0;
+            }
         pthread_mutex_unlock(&g_ren_mu); return RES_OK;
     }
+    if (r && r->kind == 2) { pthread_mutex_unlock(&g_ren_mu); return RES_OK; }   // the audio device object: every request succeeds with nothing
+    if (r) {
+        /* r20: el dispatch del renderer corre con g_ren_mu tomado. Antes
+         * se soltaba tras ren_find y un SF_CLOSE concurrente liberaba
+         * v/res mientras request_update los usaba (o el slot se reusaba
+         * y el cierre viejo liberaba el renderer nuevo). El tick no
+         * toma g_ren_mu y el cierre joinea sin tomarlo: sin inversión. */
+        Result res;
+        switch (q->cmd) {   // IAudioRenderer
+        case 0: put32(q, (uint32_t)r->rate); res = RES_OK; break;
+        case 1: put32(q, (uint32_t)r->samples); res = RES_OK; break;
+        case 2: put32(q, (uint32_t)r->mixbufs); res = RES_OK; break;
+        case 3: put32(q, atomic_load(&r->started) ? 0 : 1); res = RES_OK; break;
+        case 4: res = request_update(r, q); break;
+        case 5: atomic_store(&r->started, 1); res = RES_OK; break;
+        case 6: atomic_store(&r->started, 0); res = RES_OK; break;
+        case 7: q->copy = hle_dup_readable_handle(r->ev_r); res = q->copy ? RES_OK : RES_FAIL; break;
+        case 8: if (q->nin >= 4) memcpy(&r->limit, q->in, 4); res = RES_OK; break;
+        case 9: put32(q, r->limit); res = RES_OK; break;
+        default: LOG("[RED] audren: renderer command %u not served", q->cmd); res = RES_OK; break;
+        }
+        pthread_mutex_unlock(&g_ren_mu);
+        return res;
+    }
     pthread_mutex_unlock(&g_ren_mu);
-    if (r && r->kind == 2) return RES_OK;   // the audio device object: every request succeeds with nothing
     if (!r) switch (q->cmd) {   // IAudioRendererManager
         case 0: return open_renderer(q);
         case 1: { uint64_t n = 0x100000; memcpy(q->out, &n, 8); q->nout = 8; return RES_OK; }   // the work buffer: the service uses none of it here
         case 2: {
             pthread_mutex_lock(&g_ren_mu);
+            /* r20: como open_renderer, hueco antes de sesión/objeto; y si
+             * ren_new fallaba, la sesión quedaba viva sin renderer y sus
+             * comandos caían en el manager (estado a medias). */
+            if (!ren_hay_hueco()) { pthread_mutex_unlock(&g_ren_mu); LOG("[RED] audren: no slot for the audio device object"); return RES_FAIL; }
             unsigned obj = q->domain ? sf_new_object(q->slot) : 0;
             uint32_t sess = q->domain ? 0 : sf_new_session("audren:d", dm_audren_serve);
-            ren_new(q->domain ? q->slot : sf_session_slot(sess), obj, 2);
+            if ((q->domain && !obj) || (!q->domain && !sess)) { pthread_mutex_unlock(&g_ren_mu); return RES_FAIL; }   /* r54 */
+            ren_t *d = ren_new(q->domain ? q->slot : sf_session_slot(sess), obj, 2);
             pthread_mutex_unlock(&g_ren_mu);
+            if (!d) return RES_FAIL;
             if (q->domain) q->child = obj; else q->move = sess;
             return RES_OK;
         }
         default: LOG("[RED] audren: manager command %u not served", q->cmd); return RES_OK;
     }
-    switch (q->cmd) {   // IAudioRenderer
-        case 0: put32(q, (uint32_t)r->rate); return RES_OK;
-        case 1: put32(q, (uint32_t)r->samples); return RES_OK;
-        case 2: put32(q, (uint32_t)r->mixbufs); return RES_OK;
-        case 3: put32(q, atomic_load(&r->started) ? 0 : 1); return RES_OK;
-        case 4: return request_update(r, q);
-        case 5: atomic_store(&r->started, 1); return RES_OK;
-        case 6: atomic_store(&r->started, 0); return RES_OK;
-        case 7: q->copy = hle_dup_readable_handle(r->ev_r); return q->copy ? RES_OK : RES_FAIL;
-        case 8: if (q->nin >= 4) memcpy(&r->limit, q->in, 4); return RES_OK;
-        case 9: put32(q, r->limit); return RES_OK;
-        default: LOG("[RED] audren: renderer command %u not served", q->cmd); return RES_OK;
-    }
+    return RES_FAIL;   /* inalcanzable: r vivo despacha arriba, r nulo es el manager */
 }

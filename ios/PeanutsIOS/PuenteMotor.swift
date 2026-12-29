@@ -7,7 +7,7 @@ import Foundation
 /// `ArranqueJuego.preparar` (VentanaJuego.swift → ArranqueHost.c):
 /// ahí el env.txt se aplica con setenv antes de la precarga del
 /// host, así que los DM_* llegan a los getenv del motor. Este
-/// puente guarda el env por ámbito, da estado/sonda/registro y,
+/// puente da estado/sonda/registro y,
 /// con el juego en marcha, aplica en vivo lo que el motor relee
 /// (`aplicarEnVivo`) y lee los contadores reales de fotogramas
 /// (`fotogramasPresentados`, `tiemposFotograma`). Construir y
@@ -49,11 +49,12 @@ enum PuenteMotor {
     static func sonda() -> Sonda {
         var cruda = pn_motor_sonda_t()
         _ = pn_motor_sonda(&cruda)
-        let detalle = withUnsafePointer(to: &cruda.detalle) { puntero in
-            puntero.withMemoryRebound(to: CChar.self, capacity: 256) {
-                String(cString: $0)
-            }
-        }
+        // Redactado como el registro: el detalle se enseña y
+        // se comparte desde Ayuda (sonda JIT/memoria).
+        let detalle = redactar(
+            withUnsafeBytes(of: &cruda.detalle) { crudo in
+                textoDeBufferC(Array(crudo.bindMemory(to: CChar.self)))
+            })
         let jit = cruda.ejecutar != 0
         let alias = cruda.alias_rw != 0
         let texto = detalle.isEmpty
@@ -95,17 +96,15 @@ enum PuenteMotor {
         }
     }
 
-    /// Aplicar env.txt (DM_* fijados); titleID nil = ámbito global.
-    /// Cada ámbito guarda el suyo sin pisar los demás.
-    static func aplicarEnv(titleID: String?, envTxt: String) -> Resultado {
-        conCStringOpcional(titleID) { titulo in
-            envTxt.withCString { env in
-                llamar { error, capacidad in
-                    pn_motor_aplicar_env(titulo, env, error, capacidad)
-                }
-            }
-        }
-    }
+    // Sin aplicarEnv (r26, decisión con evidencia): sus
+    // únicos llamadores salieron con la integración Codex y
+    // el símbolo C del puente solo guardaba el env en una
+    // lista que nadie consulta, devolviendo SIN_ARRANQUE;
+    // el env real viaja en el envTxt de
+    // ArranqueJuego.preparar (VentanaJuego.swift) y lo aplica
+    // ArranqueHost con setenv. En r27 se retiraron también
+    // el símbolo C (engine/puente) y su raíz/exportado en
+    // project.yml, el generador y la trie del workflow.
 
     // MARK: En vivo (juego en marcha) y contadores reales
     //
@@ -146,7 +145,16 @@ enum PuenteMotor {
             nxhost_fps_decouple_set((Int32(valor) ?? 1) != 0 ? 1 : 0)
             alInstante = true
         case "DM_MOTION_SENS":
-            if let f = Float(valor), f > 0 { dm_motion_sens(f) }
+            // Coma decimal aceptada, como el lector del
+            // motor al arrancar (r21): un valor guardado
+            // «0,75» de una versión anterior llegaba aquí
+            // y Float() lo rechazaba, sin aplicar nada en
+            // vivo aunque se dijera al instante (r50).
+            let conPunto = valor.contains(".") ? valor
+                : valor.replacingOccurrences(of: ",", with: ".")
+            if let f = Float(conPunto), f.isFinite, f > 0 {
+                dm_motion_sens(f)
+            }
             alInstante = true
         default:
             break
@@ -173,12 +181,20 @@ enum PuenteMotor {
     /// los primeros presents trae el frametime real y manda
     /// sobre el muestreo del overlay.
     static func tiemposFotograma(maximo: Int = 512) -> [Float] {
+        // Un máximo negativo o mayor que Int32 atrapaba
+        // al reservar/convertir (r55).
+        let maximo = min(max(maximo, 0), 65_536)
+        guard maximo > 0 else { return [] }
         var bufer = [Float](repeating: 0, count: maximo)
         let n = bufer.withUnsafeMutableBufferPointer { puntero in
             pn_ft_read(puntero.baseAddress, Int32(maximo))
         }
         guard n > 0 else { return [] }
-        return Array(bufer.prefix(Int(n)))
+        // Un intervalo NaN/infinito/negativo del anillo llegaba
+        // a la píldora y Int(inf.rounded()) crasheaba al pintar
+        // el 1 % más bajo: solo intervalos reales de fotograma.
+        return Array(bufer.prefix(min(Int(n), maximo)))
+            .filter { $0.isFinite && $0 > 0 && $0 < 1000 }
     }
 
 
@@ -222,7 +238,12 @@ enum PuenteMotor {
     /// cacheada 5 s: la sonda completa mapea/ejecuta una página
     /// y deja línea en el registro, no es para cada redibujo.
     private static var huellaCache: (Date, UInt64)?
+    private static let cerrojoHuella = NSLock()
     static func huellaFisica() -> UInt64 {
+        // Sin cerrojo, dos hilos leían/escribían la
+        // tupla a la vez (r55).
+        cerrojoHuella.lock()
+        defer { cerrojoHuella.unlock() }
         if let (cuando, valor) = huellaCache,
            Date().timeIntervalSince(cuando) < 5 {
             return valor
@@ -235,9 +256,147 @@ enum PuenteMotor {
     static func registro() -> String {
         let necesarios = pn_motor_registro(nil, 0)
         guard necesarios > 0 else { return "" }
-        var buffer = [CChar](repeating: 0, count: necesarios + 1)
+        // Tope de reserva: un tamaño absurdo del puente
+        // intentaba reservar gigabytes desde un menú.
+        let tope = 4 << 20
+        var buffer = [CChar](repeating: 0,
+                             count: min(necesarios, tope) + 1)
         _ = pn_motor_registro(&buffer, buffer.count)
-        return String(cString: buffer)
+        let texto = redactar(textoDeBufferC(buffer))
+        return necesarios > tope
+            ? texto + "\n[registro truncado a 4 MB]"
+            : texto
+    }
+
+    /// El registro solo se lee para compartirlo (sus cuatro
+    /// llamadores son hojas de compartir) y el motor escribe
+    /// rutas absolutas y líneas de entorno: sin esto, compartir
+    /// el registro mandaba la ruta del contenedor con su UUID,
+    /// la carpeta de iCloud elegida y el DM_UID/DM_USER del
+    /// jugador a quien lo recibiera, sin que la hoja lo dijera
+    /// ni hubiera forma de verlo antes. Se oculta eso y se
+    /// conserva el resto, que es lo que sirve para diagnosticar.
+    private static func redactar(_ texto: String) -> String {
+        var salida = texto
+        let casa = NSHomeDirectory()
+        if !casa.isEmpty, salida.contains(casa) {
+            salida = salida.replacingOccurrences(
+                of: "/private" + casa, with: "~")
+            salida = salida.replacingOccurrences(of: casa, with: "~")
+        }
+        if salida.contains("/var/mobile/Containers/") {
+            salida = salida.replacingOccurrences(
+                of: "(?:/private)?/var/mobile/Containers/"
+                    // Blanco ASCII, no \\s de ICU: un NBSP
+                    // en el tramo paraba la redacción y la
+                    // cola de la ruta salía en claro (r53).
+                    + "[^/ \\t\\r\\n]+/[^/ \\t\\r\\n]+"
+                    + "/[^/ \\t\\r\\n]+",
+                with: "«contenedor»", options: .regularExpression)
+        }
+        if salida.contains("Mobile Documents/") {
+            salida = salida.replacingOccurrences(
+                of: "(?:/private)?/var/mobile/Library/"
+                    + "Mobile Documents/[^ \\t\\r\\n]+",
+                with: "«iCloud»", options: .regularExpression)
+        }
+        if salida.contains("Library/CloudStorage/")
+            || salida.contains("Library/LiveFiles/") {
+            salida = salida.replacingOccurrences(
+                of: "(?:/private)?/var/mobile/Library/"
+                    + "(?:CloudStorage|LiveFiles)/[^/ \t\r\n]+"
+                    + "(?:/[^/ \t\r\n]+)?",
+                with: "«archivos»", options: .regularExpression)
+        }
+        // DM_USERS lleva TODOS los usuarios
+        // («<uid>:<nombre>,…», lineasEntornoUsuario) y la
+        // carpeta de partida lleva el uid en la ruta
+        // (saves/<id>_user_<uid>): redactar solo
+        // DM_UID/DM_USER dejaba los ID y nombres de todos
+        // en el registro compartido, contra lo que dice
+        // la hoja («tu ID de jugador va oculto»). Hasta
+        // el fin de línea: un nombre con espacios no
+        // deja el apellido fuera.
+        // También entre comillas o con «:» («"DM_UID":
+        // "…"», «DM_UID = …»): solo CLAVE= dejaba el
+        // valor en claro en un volcado JSON o con
+        // espacios (r73).
+        for clave in ["DM_USERS", "DM_USER", "DM_UID",
+                      "PN_NEXTENDO_TOKEN", "PN_NEXTENDO_PIN",
+                      "PN_NEXTENDO_PID",
+                      "PN_NEXTENDO_SERVER",
+                      "PN_NEXTENDO_COUNTRY",
+                      "PN_NEXTENDO_NAT", "DM_COOP_ROOM",
+                      "DM_COOP_JOIN", "DM_COOP_RELAY"]
+        // Sin distinguir caja (r74): «"dm_uid": "…"» o
+        // dm_coop_join=… salían en claro; la puerta
+        // contains también va sin caja o ni se intentaba.
+        where salida.range(of: clave,
+                           options: .caseInsensitive) != nil {
+            salida = salida.replacingOccurrences(
+                of: "\"?" + clave + "\"?[ \\t]*[:=][^\\n]*",
+                with: clave + "=«oculto»",
+                options: [.regularExpression,
+                          .caseInsensitive])
+        }
+        if salida.contains("_user_") {
+            salida = salida.replacingOccurrences(
+                of: "_user_[0-9a-fA-F]{32}",
+                with: "_user_«oculto»",
+                options: .regularExpression)
+        }
+        // El motor no solo escribe el entorno: coop_ldn.c
+        // registra en claro el código de sala vigente
+        // («internet play: room code XXXX-XXXX-XXXX-XXXX» y
+        // «this session's room code is …»), el Uid
+        // («DM_COOP join <ip>, …, Uid <32 hex>»), la IP de
+        // unión y la del relay. Redactar solo las líneas
+        // CLAVE= dejaba el código vivo —quien recibiera el
+        // registro podía entrar en la sala—, el ID que la
+        // hoja promete oculto y ambas IP (r51).
+        // Sin distinguir caja y con IPv6: «Room Code
+        // abcd-…», «uid: <32 hex>» o una unión a
+        // fe80::… salían en claro (r73).
+        if salida.range(of: "room code",
+                        options: .caseInsensitive) != nil {
+            salida = salida.replacingOccurrences(
+                of: "room code( is)? [0-9A-HJKMNP-TV-Z]{4}"
+                    + "(-[0-9A-HJKMNP-TV-Z]{4}){3}",
+                with: "room code «oculto»",
+                options: [.regularExpression,
+                          .caseInsensitive])
+        }
+        if salida.range(of: "uid",
+                        options: .caseInsensitive) != nil {
+            salida = salida.replacingOccurrences(
+                of: "uid[ \\t]*[:=]?[ \\t]*[0-9a-fA-F]{32}",
+                with: "Uid «oculto»",
+                options: [.regularExpression,
+                          .caseInsensitive])
+        }
+        let direccion = "(?:\\[[0-9a-fA-F:]+\\]"
+            + "|[0-9]{1,3}(?:\\.[0-9]{1,3}){3}"
+            + "|[0-9a-fA-F]{0,4}(?::[0-9a-fA-F]{0,4}){2,7})"
+        if salida.contains("DM_COOP join ") {
+            salida = salida.replacingOccurrences(
+                of: "DM_COOP join " + direccion,
+                with: "DM_COOP join «oculto»",
+                options: .regularExpression)
+        }
+        if salida.contains("DM_COOP=join:") {
+            salida = salida.replacingOccurrences(
+                of: "DM_COOP=join:[^ \\t\\r\\n]*",
+                with: "DM_COOP=join:«oculto»",
+                options: .regularExpression)
+        }
+        if salida.contains("through the relay ") {
+            salida = salida.replacingOccurrences(
+                of: "through the relay " + direccion
+                    + "(:[0-9]+)?",
+                with: "through the relay «oculto»",
+                options: .regularExpression)
+        }
+        return salida
     }
 
     private static func conCStringOpcional<T>(
@@ -255,8 +414,16 @@ enum PuenteMotor {
         let codigo = buffer.withUnsafeMutableBufferPointer { puntero in
             funcion(puntero.baseAddress, puntero.count)
         }
-        let mensaje = String(cString: buffer)
-        return Resultado(codigo: codigo.rawValue, mensaje: mensaje)
+        let mensaje = textoDeBufferC(buffer)
+        // Mensaje vacío al fallar = alerta vacía sin qué
+        // hacer (p. ej. «Parar el juego»): motivo mínimo.
+        return Resultado(
+            codigo: codigo.rawValue,
+            mensaje: mensaje.isEmpty
+                && codigo.rawValue != PN_MOTOR_OK.rawValue
+                ? "El motor no devolvió el motivo "
+                  + "(código \(codigo.rawValue))."
+                : mensaje)
     }
 }
 

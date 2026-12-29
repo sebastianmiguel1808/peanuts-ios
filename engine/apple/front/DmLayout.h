@@ -19,7 +19,12 @@ static inline UIInterfaceOrientationMask dm_rotation_mask(const char *_Nullable 
 }
 
 static inline UIEdgeInsets dm_game_safe_insets(CGRect bounds, UIEdgeInsets insets, BOOL duo) {
-    return duo && bounds.size.height > bounds.size.width ? UIEdgeInsetsMake(insets.top, 0, 0, 0) : insets;
+    // A non-finite inset (a corrupt safe area) must not reach UIEdgeInsetsInsetRect: it poisons every rect below
+    if (!isfinite(insets.top)) insets.top = 0;
+    if (!isfinite(insets.left)) insets.left = 0;
+    if (!isfinite(insets.bottom)) insets.bottom = 0;
+    if (!isfinite(insets.right)) insets.right = 0;
+    return duo && isfinite(bounds.size.height) && isfinite(bounds.size.width) && bounds.size.height > bounds.size.width ? UIEdgeInsetsMake(insets.top, 0, 0, 0) : insets;
 }
 
 // The picture's width / height before the game's first present (front.h front_picture_shape gives the layer's shape when a game sizes its vi layer)
@@ -28,14 +33,17 @@ static inline UIEdgeInsets dm_game_safe_insets(CGRect bounds, UIEdgeInsets inset
 // The largest centered rectangle of the picture's shape (aspect = width / height) in b
 static inline CGRect dm_aspect_fit(CGRect b, CGFloat aspect) {
     CGFloat w = b.size.width, h = b.size.height;
-    if (w <= 0 || h <= 0 || aspect <= 0) return CGRectZero;
+    if (!isfinite(w) || !isfinite(h) || !isfinite(b.origin.x) || !isfinite(b.origin.y) || !isfinite(aspect) || w <= 0 || h <= 0 || aspect <= 0) return CGRectZero;
     if (w / h > aspect) w = h * aspect; else h = w / aspect;
-    w = floor(w); h = floor(h);   // tamaño entero: el borde derecho/inferior no queda a medio punto
+    w = floor(w); h = floor(h); if (w < 1 || h < 1) return CGRectZero;
     return CGRectMake(floor(CGRectGetMidX(b) - w / 2), floor(CGRectGetMidY(b) - h / 2), w, h);
 }
 
 static inline CGRect dm_horizontal_division(CGRect b, CGRect division) {
-    if (CGRectIsNull(division) || division.size.width <= division.size.height) return CGRectNull;
+    if (CGRectIsNull(division) || !isfinite(division.origin.x) || !isfinite(division.origin.y) ||
+        !isfinite(division.size.width) || !isfinite(division.size.height) ||
+        !isfinite(b.origin.x) || !isfinite(b.origin.y) || !isfinite(b.size.width) || !isfinite(b.size.height) ||
+        division.size.width <= division.size.height) return CGRectNull;
     // Preserve zero-height inactive folds and clip regions during display handoff.
     CGFloat x = MAX(CGRectGetMinX(b), CGRectGetMinX(division));
     CGFloat y = MAX(CGRectGetMinY(b), CGRectGetMinY(division));
@@ -48,17 +56,18 @@ static inline CGRect dm_horizontal_division(CGRect b, CGRect division) {
 
 static inline DmLayout dm_layout(CGRect b, UIEdgeInsets insets, BOOL partiallyOpen, CGRect division, CGFloat aspect) {
     DmLayout l = { dm_aspect_fit(b, aspect), b, NO, NO, NO };
-    if (CGRectIsEmpty(b)) return l;
+    if (CGRectIsEmpty(b) || !isfinite(b.origin.x) || !isfinite(b.origin.y) || !isfinite(b.size.width) || !isfinite(b.size.height)) return l;
     division = dm_horizontal_division(b, division);
     BOOL portrait = b.size.height > b.size.width;
     if (!portrait && (!partiallyOpen || CGRectIsNull(division))) return l;
     if (CGRectIsNull(division)) division = CGRectMake(b.origin.x, CGRectGetMidY(b), b.size.width, 0);
+    insets = dm_game_safe_insets(b, insets, NO);
     CGRect safe = UIEdgeInsetsInsetRect(b, insets);
     CGRect upper = CGRectMake(CGRectGetMinX(safe), CGRectGetMinY(safe), safe.size.width,
                              CGRectGetMinY(division) - CGRectGetMinY(safe));
     CGRect lower = CGRectMake(CGRectGetMinX(b), CGRectGetMaxY(division), b.size.width,
                              CGRectGetMaxY(b) - CGRectGetMaxY(division));
-    if (upper.size.height <= 0 || lower.size.height < 0 || CGRectGetMaxY(safe) <= CGRectGetMinY(lower)) return l;
+    if (upper.size.width <= 0 || upper.size.height <= 0 || lower.size.height < 0 || CGRectGetMaxY(safe) <= CGRectGetMinY(lower)) return l;
     l.game = dm_aspect_fit(upper, aspect); l.controls = lower; l.separated = YES;
     return l;
 }
@@ -70,7 +79,9 @@ static inline DmLayout dm_layout_pad_only(CGRect b) { return (DmLayout){ CGRectZ
 // fractions of the available travel on each axis (-1 left/top, 0 center, 1 right/bottom), keeping its aspect ratio and the overlay controls in place.
 // Portrait, tabletop/fold splits and TV pad-only layouts stay fitted.
 static inline DmLayout dm_layout_custom_picture(DmLayout l, CGRect b, CGFloat scale, CGFloat x, CGFloat y) {
-    if (l.separated || b.size.width <= b.size.height || CGRectIsEmpty(l.game)) return l;
+    if (l.separated || !isfinite(b.origin.x) || !isfinite(b.origin.y) || !isfinite(b.size.width) || !isfinite(b.size.height) ||
+        !isfinite(l.game.origin.x) || !isfinite(l.game.origin.y) || !isfinite(l.game.size.width) || !isfinite(l.game.size.height) ||
+        b.size.width <= b.size.height || CGRectIsEmpty(l.game) || CGRectGetMinX(l.game) < CGRectGetMinX(b) || CGRectGetMinY(l.game) < CGRectGetMinY(b) || CGRectGetMaxX(l.game) > CGRectGetMaxX(b) || CGRectGetMaxY(l.game) > CGRectGetMaxY(b)) return l;
     scale = isfinite(scale) ? fmin(fmax(scale, 0.6), 1) : 1;
     x = isfinite(x) ? fmin(fmax(x, -1), 1) : 0;
     y = isfinite(y) ? fmin(fmax(y, -1), 1) : 0;
@@ -94,7 +105,7 @@ static inline BOOL dm_game_touch_enters(DmLayout l, CGPoint p) { return !CGRectI
 // A point in the view as the game's touch screen sees it: normalized on the game rectangle. Clamped to [0, 0.999].
 static inline CGPoint dm_game_touch_point(CGRect game, CGPoint p) {
     CGFloat w = game.size.width, h = game.size.height;
-    if (w <= 0 || h <= 0) return CGPointZero;
+    if (!isfinite(w) || !isfinite(h) || !isfinite(game.origin.x) || !isfinite(game.origin.y) || !isfinite(p.x) || !isfinite(p.y) || w <= 0 || h <= 0) return CGPointZero;
     return CGPointMake(fmin(fmax((p.x - CGRectGetMinX(game)) / w, 0), 0.999), fmin(fmax((p.y - CGRectGetMinY(game)) / h, 0), 0.999));
 }
 

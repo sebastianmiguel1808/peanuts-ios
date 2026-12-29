@@ -1,5 +1,23 @@
 import Foundation
 
+/// Bandera de cancelación del escaneo: el trabajo va en una
+/// tarea detached (fuera del hilo principal) y cancelar la
+/// tarea de la Tienda no lo detenía.
+final class BanderaCancelacionEscaneo: @unchecked Sendable {
+    private let cerrojo = NSLock()
+    private var valor = false
+    var cancelada: Bool {
+        cerrojo.lock()
+        defer { cerrojo.unlock() }
+        return valor
+    }
+    func cancelar() {
+        cerrojo.lock()
+        valor = true
+        cerrojo.unlock()
+    }
+}
+
 /// Escaneo real de la carpeta de juegos, como el LibraryScanner del original:
 /// detecta NSP/XCI/NSZ/XCZ (y `.nup` ya construidos), subcarpetas por title ID
 /// y carpetas de juego volcadas (romfs/exefs), y lo cruza con el catálogo de
@@ -13,11 +31,21 @@ enum EscaneoBiblioteca {
         var archivos: [ArchivoJuego] = []
         var rutaCaratulaRelativa: String? = nil
         var datosCaratula: Data? = nil
+        /// Fecha del archivo base (o la más vieja de
+        /// sus partes): LibrarySort.firstSeen del
+        /// original. Sin ella todo juego importado de
+        /// una carpeta vieja salía añadido hoy, «Nuevo»
+        /// y primero en recientes (r71).
+        var fechaArchivo: Date? = nil
+        var fechaEsBase = false
     }
 
     struct Resultado {
         var detectados: [Detectado] = []
         var archivosIgnorados: Int = 0
+        /// Se alcanzó el tope de juegos o de archivos por
+        /// juego: lo aplicado es parcial y se dice.
+        var truncado = false
         /// La raíz no se pudo leer (permiso caducado, carpeta movida…):
         /// quien aplica NO debe tocar la biblioteca con este resultado,
         /// porque «no detectado» aquí no significa «ya no existe».
@@ -26,6 +54,11 @@ enum EscaneoBiblioteca {
 
     private static let extensionesJuego: Set<String> = ["nsp", "xci", "nsz", "xcz", "nup"]
     private static let extensionesImagen: Set<String> = ["jpg", "jpeg", "png"]
+    // Orden fijo al buscar la carátula gemela: iterar el
+    // Set daba jpg/png según la semilla de hash del
+    // proceso y la carátula cambiaba entre arranques
+    // cuando existían las dos (r55).
+    private static let extensionesImagenOrden = ["jpg", "jpeg", "png"]
     private static let nombresCaratula: Set<String> = [
         "cover", "caratula", "carátula", "icon", "icono", "banner", "artwork", "front"
     ]
@@ -33,7 +66,9 @@ enum EscaneoBiblioteca {
     private static let tamanoMaximoCaratula = 5 * 1024 * 1024
 
     /// Escanea `carpeta` (ya con acceso de seguridad activo si hacía falta).
-    static func escanear(carpeta: URL) -> Resultado {
+    static func escanear(carpeta: URL,
+                         cancelado: @escaping () -> Bool = { false })
+        -> Resultado {
         var resultado = Resultado()
         // Raíz ilegible = error, no biblioteca vacía: sin esto, un
         // bookmark caducado borraba todas las entradas y sus ajustes.
@@ -46,33 +81,106 @@ enum EscaneoBiblioteca {
                 + "y tus ajustes se han conservado."
             return resultado
         }
-        do {
-            _ = try FileManager.default.contentsOfDirectory(
-                at: carpeta, includingPropertiesForKeys: nil,
-                options: [.skipsHiddenFiles])
-        } catch {
-            resultado.errorRaiz = "No se pudo leer la carpeta de juegos ("
-                + motivoErrorArchivo(error) + "). Vuelve a elegirla en "
-                + "Importar; tu biblioteca y tus ajustes se han conservado."
+        guard hijosSuperficiales(carpeta, maximo: 1,
+                                 saltarOcultos: true) != nil else {
+            resultado.errorRaiz = "No se pudo leer la carpeta de "
+                + "juegos. Vuelve a elegirla en Importar; tu "
+                + "biblioteca y tus ajustes se han conservado."
             return resultado
         }
         var porClave: [String: Int] = [:]   // clave -> índice en detectados
         var visitadas: Set<String> = []     // carpetas canónicas ya recorridas
+        var entradasVisitadas = 0
+        var bytesCaratulas = 0
+        var archivosVistos: Set<String> = []
 
         func registrar(_ detectado: Detectado, archivo: ArchivoJuego,
-                       caratula: (ruta: String, datos: Data?)?) {
-            let clave = detectado.titleID ?? "sin-id:\(archivo.rutaRelativa.lowercased())"
+                       caratula: (ruta: String, datos: Data?)?,
+                       fecha: Date? = nil) {
+            // Sin bajar a minúsculas: APFS de iOS distingue
+            // mayúsculas y «Juego.nsp»/«juego.nsp» son dos
+            // copias; con la clave en minúsculas se fundían
+            // en una entrada con los archivos de ambas.
+            let clave = detectado.titleID
+                ?? "sin-id:\(archivo.rutaRelativa)"
+            // Mismos topes que al cargar el estado guardado
+            // (10.000 juegos, 4.096 archivos por juego): el
+            // escaneo admitía hasta 200.000 detectados y al
+            // aplicarlos la biblioteca quedaba enorme en el
+            // hilo principal, el guardado pasaba de 64 MiB y
+            // al reabrir desaparecía todo lo que pasara del
+            // tope de carga, sin decirlo.
             if let i = porClave[clave] {
-                if !resultado.detectados[i].archivos.contains(archivo) {
+                guard resultado.detectados[i].archivos.count < 4096
+                else {
+                    resultado.truncado = true
+                    return
+                }
+            } else {
+                guard resultado.detectados.count < 10_000 else {
+                    resultado.truncado = true
+                    return
+                }
+            }
+            // Carátulas retenidas con presupuesto: cada una
+            // tenía tope (5 MiB) pero miles de juegos las
+            // retenían todas y el escaneo moría por memoria.
+            // Pasado el presupuesto queda la ruta, sin datos.
+            // El presupuesto se gasta solo si la carátula se
+            // retiene de verdad: contarla también cuando la
+            // entrada ya tenía la suya (base/actualización/
+            // DLC comparten carpeta y carátula) lo agotaba
+            // con copias descartadas y los juegos de después
+            // se quedaban sin datos.
+            func caratulaRetenida(
+                _ caratula: (ruta: String, datos: Data?)?
+            ) -> (ruta: String, datos: Data?)? {
+                guard let caratula, let datos = caratula.datos
+                else { return caratula }
+                if bytesCaratulas + datos.count <= 64 << 20 {
+                    bytesCaratulas += datos.count
+                    return caratula
+                }
+                return (ruta: caratula.ruta, datos: nil)
+            }
+            if let i = porClave[clave] {
+                if archivosVistos.insert(
+                    clave + "\u{1}" + archivo.rutaRelativa).inserted {
                     resultado.detectados[i].archivos.append(archivo)
                 }
-                if resultado.detectados[i].rutaCaratulaRelativa == nil, let caratula {
+                // La fecha del base manda sobre la de una
+                // actualización/DLC registrada antes; entre
+                // bases, la más vieja.
+                let esBase = archivo.tipo == .base
+                    || archivo.tipo == .carpeta
+                    || archivo.tipo == .construido
+                if let fecha,
+                   resultado.detectados[i].fechaArchivo == nil
+                    || (esBase
+                        && !resultado.detectados[i].fechaEsBase)
+                    || (esBase
+                        == resultado.detectados[i].fechaEsBase
+                        && fecha
+                            < resultado.detectados[i]
+                                .fechaArchivo!) {
+                    resultado.detectados[i].fechaArchivo = fecha
+                    resultado.detectados[i].fechaEsBase = esBase
+                }
+                if resultado.detectados[i].rutaCaratulaRelativa == nil,
+                   let caratula = caratulaRetenida(caratula) {
                     resultado.detectados[i].rutaCaratulaRelativa = caratula.ruta
                     resultado.detectados[i].datosCaratula = caratula.datos
                 }
             } else {
+                let caratula = caratulaRetenida(caratula)
                 var nuevo = detectado
                 nuevo.archivos = [archivo]
+                nuevo.fechaArchivo = fecha
+                nuevo.fechaEsBase = archivo.tipo == .base
+                    || archivo.tipo == .carpeta
+                    || archivo.tipo == .construido
+                archivosVistos.insert(
+                    clave + "\u{1}" + archivo.rutaRelativa)
                 if let caratula {
                     nuevo.rutaCaratulaRelativa = caratula.ruta
                     nuevo.datosCaratula = caratula.datos
@@ -83,29 +191,65 @@ enum EscaneoBiblioteca {
         }
 
         func recorrer(_ directorio: URL, profundidad: Int, titleIDPadre: String?) {
-            guard profundidad <= profundidadMaxima else { return }
+            // Cancelar la tarea de la Tienda no cancelaba el
+            // trabajo detached: un escaneo sustituido seguía
+            // recorriendo hasta 200.000 entradas con el acceso
+            // de seguridad abierto, compitiendo con el nuevo.
+            guard !cancelado(), profundidad <= profundidadMaxima
+            else { return }
             // Sin ciclos por enlaces simbólicos ni duplicados por la
             // misma carpeta alcanzada por dos rutas.
             let canonica = directorio.resolvingSymlinksInPath().path
             guard visitadas.insert(canonica).inserted else { return }
-            let fm = FileManager.default
-            guard let entradas = try? fm.contentsOfDirectory(
-                at: directorio,
-                includingPropertiesForKeys: [.isDirectoryKey, .isHiddenKey],
-                options: [.skipsHiddenFiles]) else { return }
+            guard resultado.errorRaiz == nil,
+                  let listado = hijosSuperficiales(
+                      directorio,
+                      maximo: max(0, 200_001 - entradasVisitadas),
+                      saltarOcultos: true) else { return }
+            let entradas = listado.hijos
+            // Presupuesto de entradas: elegir una carpeta
+            // enorme (todo el disco) recorría millones de
+            // archivos y congelaba o mataba la app. Se aborta
+            // como error de raíz: la biblioteca se conserva y
+            // se pide una carpeta más concreta, en vez de
+            // aplicar un escaneo a medias como completo.
+            entradasVisitadas += entradas.count
+            guard !listado.truncado,
+                  entradasVisitadas <= 200_000 else {
+                resultado.errorRaiz = "Esa carpeta tiene "
+                    + "demasiados archivos para escanearla "
+                    + "entera. Elige la carpeta donde están "
+                    + "solo tus juegos; tu biblioteca y tus "
+                    + "ajustes se han conservado."
+                resultado.detectados = []
+                return
+            }
 
             // Carátula de esta carpeta (cover.jpg, icon.png…), si la trae.
             var caratulaCarpeta: (ruta: String, datos: Data?)? = nil
-            for entrada in entradas {
+            // Orden fijo, no el del sistema de archivos:
+            // cover.jpg e icon.png en la misma carpeta
+            // ganaban según el listado (r55).
+            for entrada in entradas.sorted(by: {
+                antesUTF16($0.lastPathComponent,
+                           $1.lastPathComponent)
+            }) {
                 let ext = entrada.pathExtension.lowercased()
                 let base = entrada.deletingPathExtension().lastPathComponent.lowercased()
-                if extensionesImagen.contains(ext), nombresCarpetaEsCaratula(base) {
+                // Solo archivo regular: una carpeta
+                // «cover.jpg» tapaba la carátula real
+                // (icon.png) y dejaba su ruta muerta (r56).
+                if extensionesImagen.contains(ext),
+                   nombresCarpetaEsCaratula(base),
+                   (try? entrada.resourceValues(
+                       forKeys: [.isRegularFileKey]))?
+                       .isRegularFile == true {
                     caratulaCarpeta = (relativa(entrada, desde: carpeta), leerCaratula(entrada))
                     break
                 }
             }
 
-            for entrada in entradas.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+            for entrada in entradas.sorted(by: { antesUTF16($0.lastPathComponent, $1.lastPathComponent) }) {
                 let esCarpeta = (try? entrada.resourceValues(forKeys: [.isDirectoryKey]))?
                     .isDirectory ?? false
                 let nombre = entrada.lastPathComponent
@@ -129,7 +273,10 @@ enum EscaneoBiblioteca {
                         registrar(Detectado(titleID: id,
                                             nombreVisible: nombreLimpio(nombre)),
                                   archivo: archivo,
-                                  caratula: caratulaEn(entrada, raiz: carpeta) ?? caratulaCarpeta)
+                                  caratula: caratulaEn(entrada, raiz: carpeta) ?? caratulaCarpeta,
+                                  fecha: (try? entrada.resourceValues(
+                                      forKeys: [.contentModificationDateKey]))?
+                                      .contentModificationDate)
                     } else if esCarpetaDeJuego(entrada) {
                         // Carpeta de juego volcada: romfs/ o exefs/ dentro.
                         let id = idCarpeta ?? titleIDPadre
@@ -142,7 +289,17 @@ enum EscaneoBiblioteca {
                         registrar(Detectado(titleID: id,
                                             nombreVisible: nombreLimpio(nombre)),
                                   archivo: archivo,
-                                  caratula: caratulaEn(entrada, raiz: carpeta) ?? caratulaCarpeta)
+                                  caratula: caratulaEn(entrada, raiz: carpeta) ?? caratulaCarpeta,
+                                  fecha: (try? entrada.resourceValues(
+                                      forKeys: [.contentModificationDateKey]))?
+                                      .contentModificationDate)
+                    } else if profundidad >= profundidadMaxima {
+                        // Más hondo no se baja: sin decirlo,
+                        // un juego a 7 carpetas de profundidad
+                        // faltaba en silencio y su entrada
+                        // anterior quedaba huérfana oculta
+                        // como si el archivo ya no estuviera.
+                        resultado.truncado = true
                     } else {
                         recorrer(entrada, profundidad: profundidad + 1,
                                  titleIDPadre: idCarpeta ?? titleIDPadre)
@@ -189,10 +346,12 @@ enum EscaneoBiblioteca {
                     versionDetectada: version(en: nombre))
                 // Carátula con el mismo nombre que el juego, si existe.
                 var caratula = caratulaCarpeta
-                for extImagen in extensionesImagen {
+                for extImagen in extensionesImagenOrden {
                     let candidata = entrada.deletingPathExtension()
                         .appendingPathExtension(extImagen)
-                    if fm.fileExists(atPath: candidata.path) {
+                    if (try? candidata.resourceValues(
+                           forKeys: [.isRegularFileKey]))?
+                           .isRegularFile == true {
                         caratula = (relativa(candidata, desde: carpeta),
                                     leerCaratula(candidata))
                         break
@@ -201,7 +360,10 @@ enum EscaneoBiblioteca {
                 registrar(Detectado(titleID: id,
                                     nombreVisible: nombreLimpio(
                                         entrada.deletingPathExtension().lastPathComponent)),
-                          archivo: archivo, caratula: caratula)
+                          archivo: archivo, caratula: caratula,
+                          fecha: (try? entrada.resourceValues(
+                              forKeys: [.contentModificationDateKey]))?
+                              .contentModificationDate)
             }
         }
 
@@ -214,13 +376,20 @@ enum EscaneoBiblioteca {
     /// Carátula en la raíz de una carpeta de juego (cover.jpg, icon.png…).
     private static func caratulaEn(_ carpetaJuego: URL, raiz: URL)
         -> (ruta: String, datos: Data?)? {
-        guard let entradas = try? FileManager.default.contentsOfDirectory(
-            at: carpetaJuego, includingPropertiesForKeys: nil,
-            options: [.skipsHiddenFiles]) else { return nil }
-        for entrada in entradas {
+        guard let entradas = hijosSuperficiales(
+            carpetaJuego, maximo: 4096,
+            saltarOcultos: true)?.hijos else { return nil }
+        for entrada in entradas.sorted(by: {
+            antesUTF16($0.lastPathComponent,
+                       $1.lastPathComponent)
+        }) {
             let ext = entrada.pathExtension.lowercased()
             let base = entrada.deletingPathExtension().lastPathComponent.lowercased()
-            if extensionesImagen.contains(ext), nombresCaratula.contains(base) {
+            if extensionesImagen.contains(ext),
+               nombresCaratula.contains(base),
+               (try? entrada.resourceValues(
+                   forKeys: [.isRegularFileKey]))?
+                   .isRegularFile == true {
                 return (relativa(entrada, desde: raiz), leerCaratula(entrada))
             }
         }
@@ -249,12 +418,16 @@ enum EscaneoBiblioteca {
             }
         }
         let updates = url.appendingPathComponent("updates", isDirectory: true)
-        if let versiones = try? fm.contentsOfDirectory(
-            at: updates, includingPropertiesForKeys: nil,
-            options: [.skipsHiddenFiles]),
+        if let versiones = hijosSuperficiales(
+            updates, maximo: 4096, saltarOcultos: true)?.hijos,
            versiones.contains(where: {
                !$0.lastPathComponent.isEmpty
-                   && $0.lastPathComponent.allSatisfy(\.isNumber)
+                   // Dígitos ASCII: isNumber acepta «²» y una
+                   // carpeta updates/² contaba como versión
+                   // (r50; el original mira dígitos decimales).
+                   && $0.lastPathComponent.allSatisfy {
+                       $0.isASCII && $0.isNumber
+                   }
            }) {
             return true
         }
@@ -274,35 +447,70 @@ enum EscaneoBiblioteca {
     }
 
     private static func leerCaratula(_ url: URL) -> Data? {
-        guard let valores = try? url.resourceValues(forKeys: [.fileSizeKey]),
-              let tamano = valores.fileSize, tamano <= tamanoMaximoCaratula
-        else { return nil }
-        return try? Data(contentsOf: url)
+        // Por trozos con tope y solo archivo regular: mirar
+        // el tamaño y luego Data(contentsOf:) dejaba pasar
+        // un FIFO (tamaño 0, lectura que bloquea el escaneo)
+        // y un archivo que crece entre medias.
+        url.datosSiNoPasaDe(tamanoMaximoCaratula)
     }
 
     private static func relativa(_ url: URL, desde raiz: URL) -> String {
-        // Por componentes y con enlaces resueltos: el prefijo de
-        // texto fallaba con /var vs /private/var y dejaba solo el
-        // nombre, apuntando el constructor a una ruta que no existe.
-        let destino = url.resolvingSymlinksInPath().pathComponents
-        let base = raiz.resolvingSymlinksInPath().pathComponents
-        guard destino.count > base.count,
-              Array(destino.prefix(base.count)) == base else {
-            return url.lastPathComponent
+        rutaRelativa(url, desde: raiz)
+    }
+
+    /// Ruta relativa a la carpeta de juegos. Primero
+    /// léxica, sin resolver enlaces: una subcarpeta
+    /// enlazada a fuera de la carpeta daba rutas de su
+    /// destino, que no cuelgan de la raíz, y quedaba solo
+    /// el nombre — el constructor apuntaba a una ruta
+    /// que no existe y la vía 04… no casaba con la
+    /// entrada SINID del mismo archivo. Si la léxica no
+    /// cuelga de la raíz (/var frente a /private/var),
+    /// se resuelven enlaces como antes.
+    static func rutaRelativa(_ url: URL, desde raiz: URL)
+        -> String {
+        func relativa(_ destino: [String],
+                      _ base: [String]) -> String? {
+            guard destino.count > base.count,
+                  Array(destino.prefix(base.count)) == base
+            else { return nil }
+            return destino.dropFirst(base.count)
+                .joined(separator: "/")
         }
-        return destino.dropFirst(base.count).joined(separator: "/")
+        if let lexico = relativa(url.pathComponents,
+                                 raiz.pathComponents) {
+            return lexico
+        }
+        return relativa(
+            url.resolvingSymlinksInPath().pathComponents,
+            raiz.resolvingSymlinksInPath().pathComponents)
+            ?? url.lastPathComponent
     }
 
     /// Title ID de 16 hex en el nombre, p. ej. `Juego [0100C49025D3E000][v1.0].nsp`.
     static func titleID(en texto: String) -> String? {
         // Con límites: 16 hex dentro de un hash más largo no es un
-        // title ID.
+        // title ID. Se miran todos, no solo el primero: un
+        // hash de 16 hex antes del title ID («Juego
+        // [DEADBEEFDEADBEEF] [0100…000].nsp») lo tapaba y el
+        // juego quedaba sin id. Y 04… también es title ID
+        // (programa 1 de una edición Switch 2, ver
+        // tipoPorTitleID): exigir 01 dejaba esa rama muerta
+        // y su carpeta/archivo nunca se detectaba (r59).
         let patron = "(?<![0-9A-Fa-f])[0-9A-Fa-f]{16}(?![0-9A-Fa-f])"
-        guard let rango = texto.range(of: patron, options: .regularExpression)
-        else { return nil }
-        let id = String(texto[rango]).uppercased()
-        // Los title ID de Switch 1 empiezan por 01; evita confundir hashes.
-        return id.hasPrefix("01") ? id : nil
+        guard let regex = try? NSRegularExpression(
+            pattern: patron) else { return nil }
+        for m in regex.matches(
+            in: texto,
+            range: NSRange(texto.startIndex..., in: texto)) {
+            guard let rango = Range(m.range, in: texto)
+            else { continue }
+            let id = String(texto[rango]).uppercased()
+            if id.hasPrefix("01") || id.hasPrefix("04") {
+                return id
+            }
+        }
+        return nil
     }
 
     /// Versión en el nombre: `[v1.2.0]`, `[v65536]` (número de versión
@@ -310,7 +518,11 @@ enum EscaneoBiblioteca {
     static func version(en texto: String) -> String? {
         for patron in ["\\[v([0-9]+(?:\\.[0-9]+)+)\\]",
                        "\\[v([0-9]+)\\]",
-                       "\\bv([0-9]+(?:\\.[0-9]+)+)\\b",
+                       // Boundary ASCII, no \\b de ICU (Unicode):
+                       // «v1.2é» no tenía versión y «év1.2»
+                       // tampoco, por la é pegada (r53).
+                       "(?<![0-9A-Za-z_])v([0-9]+(?:\\.[0-9]+)+)"
+                           + "(?![0-9A-Za-z_])",
                        "\\[([0-9]+(?:\\.[0-9]+)+)\\]"] {
             if let regex = try? NSRegularExpression(pattern: patron),
                let m = regex.firstMatch(in: texto,
@@ -386,6 +598,15 @@ enum EscaneoBiblioteca {
         while nombre.contains("  ") {
             nombre = nombre.replacingOccurrences(of: "  ", with: " ")
         }
-        return nombre.isEmpty ? texto : nombre
+        // Invisibles/bidi fuera, como el nombre de
+        // usuario/Mii: una carpeta «Juego\u{202E}[UPD]»
+        // se pintaba disfrazada en la biblioteca y su
+        // SINID-… llevaba el bidi a rutas y registros.
+        let seguro = ModsYTrucosAplicados
+            .nombreVisibleSeguro(nombre)
+            .trimmingCharacters(in: .whitespaces)
+        return seguro.isEmpty
+            ? ModsYTrucosAplicados.nombreVisibleSeguro(texto)
+            : seguro
     }
 }

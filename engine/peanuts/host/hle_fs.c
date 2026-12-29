@@ -17,6 +17,7 @@
 #include "nup_image.h"
 #include "../peanuts/peanuts_nsp.h"   // DM_ROMFS=nsp:<dump>[|<dump>]: the RomFS read straight from the player's dumps (an image whose file entries have IMG_ENT_NSP)
 #include "save_sync.h"
+#include "../../apple/host/programs_tsv.h"   /* DM_PROGRAMS: el RomFS de cada programa de una aplicación multiprograma */
 
 // Every take-over in this file runs on the big host stack (hle_bigstack.c): path buffers are sized by PATH_MAX and one file open takes 6-7 KB of stack, while a game's save thread can have as little as 8 KB (Super Mario 3D World + Bowser's Fury)
 #undef HLE_FORCE
@@ -94,6 +95,10 @@ static void path_unlock(pthread_mutex_t **m) { pthread_mutex_unlock(*m); }
 #define PATH_LOCK() pthread_mutex_t *path_guard __attribute__((cleanup(path_unlock))) = &g_path_lock; pthread_mutex_lock(path_guard)
 static uint8_t g_fmode[65536];              // fd → open mode
 static _Atomic uint16_t g_ftxn[65536];       // fd → 1-based canonical transaction index, or 0
+// A guest file handle that is not an image entry is only the fd OpenFile gave it: a forged or stale value must not read, write, truncate or close a host descriptor
+// the game never opened (the log, an image, another service). g_fmode is set at OpenFile and cleared at CloseFile, so it is the record of which fds are the game's.
+static int fs_fd_ok(uint64_t h) { return h > 0 && h < sizeof g_fmode && g_fmode[h] != 0; }
+static uint8_t fs_mode_stored(int mode) { int m = mode & (MODE_READ | MODE_WRITE | MODE_APPEND); return (uint8_t)(m ? m : MODE_READ); }   // mode 0 opens O_RDONLY below
 static _Atomic int g_save_writes;           // number of writes on the save mount (shared by the injection point and the commit log)
 static pthread_once_t g_save_test_once = PTHREAD_ONCE_INIT;
 static int g_save_kill_n, g_save_fail_n, g_save_fail_e;
@@ -396,7 +401,9 @@ static Result mount_rom_ex(const char *name, const char *dir, int ro, int txn, i
         if (!used) s = f;
     }
 
-    if (s == g_nmnt && g_nmnt >= MAX_MOUNT) die("mount table full");
+    /* r54: saturación cara al guest = error, no die (r20): montar
+     * 512 nombres distintos mataba el host en el siguiente. */
+    if (s == g_nmnt && g_nmnt >= MAX_MOUNT) { pthread_mutex_unlock(&g_lock); LOG("[RED] fs mount %s: mount table full (%d)", name, MAX_MOUNT); return RES_FAIL; }
     strlcpy(g_mnt[s].name, name, sizeof g_mnt[0].name);
     g_mnt[s].ro = ro; g_mnt[s].overlay[0] = 0; g_mnt[s].commit[0] = 0;
     g_mnt[s].txn_root = -1; g_mnt[s].save = txn; g_mnt[s].scratch = scratch; g_mnt[s].held = txn;
@@ -750,9 +757,17 @@ HLE_FORCE("_ZN2nn2fs8MountRomEPKcPvm", "fsp-srv; rom → host RomFS directory", 
 // mounts its own as "content" and the original's as "conorig"). Index n mounts DM_ROMFS_PROGRAM_<n> (a directory or a RomFS / .nup spec, as DM_ROMFS); without one, index 0
 // is DM_ROMFS (one program, as before), and another index fails as a missing target, rather than mounting this program's files under the other's name (PR #1639 upstream)
 HLE_FORCE("_ZN2nn2fs8MountRomEPKciPvm", "fsp-srv; rom of program index n → DM_ROMFS_PROGRAM_<n> (DM_ROMFS for 0)", Result, h_fs_MountRomIdx, const char *name, int idx, void *cache, size_t sz) {
+    if (idx < 0) { LOG("[RED] fs::MountRom(%s, program index %d): no such program", name, idx); return RES_TARGET_NOT_FOUND; }
     char key[64]; snprintf(key, sizeof key, "DM_ROMFS_PROGRAM_%d", idx);
     const char *dir = getenv(key);
-    if (dir && *dir) { dm_thread_service_request(); return mount(name, dir, 1); }
+    char prog[1024];
+    if ((!dir || !*dir) && dm_programs_lookup(idx, "DM_ROMFS", prog, sizeof prog)) dir = prog;   // DM_PROGRAMS (programs.tsv), as programs_tsv.h promises this file reads it
+    if (dir && *dir) {
+        // This program's own RomFS mounted by its index is still the game's RomFS: the mods' overlay attaches and DM_NSP_ROMFS applies, as in the plain MountRom. mount() alone attached the overlay only under the name "rom", so a game mounting its own index as "content" lost its mods (r22)
+        const char *own = getenv("DM_ROMFS");
+        if (own && !strcmp(dir, own)) return h_fs_MountRom(name, cache, sz);
+        dm_thread_service_request(); return mount(name, dir, 1);
+    }
     if (!idx) return h_fs_MountRom(name, cache, sz);
     LOG("[RED] fs::MountRom(%s, program index %d): %s is unset", name, idx, key);
     return RES_TARGET_NOT_FOUND;
@@ -1396,7 +1411,7 @@ static int labels_open(const char *path, int mode);
 static void img_ref_cleanup(int *si) { if (*si >= 0) img_put_ref(*si); }
 HLE_FORCE("_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci", "fsp-srv → open(2)", Result, h_fs_OpenFile, uint64_t *out, const char *path, int mode) { dm_thread_service_request();
     int mi, si = -1; uint16_t gen = 0; int64_t k; uint64_t fst0 = now_ns();
-    { int lf = labels_open(path, mode); if (lf >= 0) { g_fmode[lf] = (uint8_t)mode; *out = FH_OUT(lf); return RES_OK; } }
+    { int lf = labels_open(path, mode); if (lf >= 0) { g_fmode[lf] = fs_mode_stored(mode); *out = FH_OUT(lf); return RES_OK; } }
     if (img_path_ref(path, &mi, &k, &si, &gen)) {
         if (k < 0) return err_res("open", path);
         romfs_img *m = g_imgs[si].img;
@@ -1426,8 +1441,8 @@ HLE_FORCE("_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci", "fsp-srv → open(2)", Re
     if (fd < 0) return err_res("open", hp);
     struct stat st; fstat(fd, &st);
     if (S_ISDIR(st.st_mode)) { close(fd); return RES_PATH_NOT_FOUND; }
-    if (fd >= (int)sizeof g_fmode) die("fd beyond the table");
-    g_fmode[fd] = (uint8_t)mode; *out = FH_OUT(fd);
+    if (fd >= (int)sizeof g_fmode) { close(fd); errno = EMFILE; return err_res("open", hp); }   /* r81: fd>=65536 mataba el host; EMFILE al guest, como labels_open */
+    g_fmode[fd] = fs_mode_stored(mode); *out = FH_OUT(fd);
     { const char *c = strchr(path, ':'); size_t ln = c ? (size_t)(c - path) : 0; uint16_t token = 0;
       for (int i = 0; c && i < g_nmnt; i++) if (strlen(g_mnt[i].name) == ln && !strncmp(g_mnt[i].name, path, ln) && g_mnt[i].txn_root >= 0) { token = (uint16_t)(g_mnt[i].txn_root + 1); break; }
       atomic_store(&g_ftxn[fd], token); }
@@ -1439,6 +1454,7 @@ HLE_FORCE("_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci", "fsp-srv → open(2)", Re
 }
 HLE_FORCE("_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", "fsp-srv → pread(2)", Result, h_fs_ReadFile, size_t *out, uint64_t h, int64_t off, void *buf, size_t sz) { dm_thread_service_request(); h = FH_IN(h);
     if (!h) { *out = 0; return RES_FAIL; }   // a file handle is an fd; 0 is stdin and never a file the game opened: the null handle the game keeps using after a failed open
+    if (!IMG_H(h) && !fs_fd_ok(h)) { *out = 0; return RES_FAIL; }   // a forged/stale handle names no file the game opened
     size_t got = 0; int reprep = 0, fd = (int)h; int64_t base = 0;
     int img_si __attribute__((cleanup(img_ref_cleanup))) = -1;   // detached image slot ref
     if (IMG_H(h)) {   // an image entry: read the image's descriptor at the entry's offset, never past its end
@@ -1476,7 +1492,7 @@ HLE_FORCE("_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", "fsp-srv → pread(2)", 
         }
 
     }
-    if (!IMG_H(h) && atomic_load(&g_ftxn[(int)h & 0xffff])) dm_thread_save_request();   // save fd only (#299)
+    if (!IMG_H(h) && atomic_load(&g_ftxn[(int)h])) dm_thread_save_request();   // save fd only (#299)
     uint64_t fst0 = now_ns();
     dm_guest_write_prepare(buf, sz);   // The destination may be a texture pool page write-protected by the graphics layer: a kernel write to a read-only page returns EFAULT instead of page-faulting, so unprotect and mark dirty first
     while (got < sz) {
@@ -1501,7 +1517,7 @@ HLE_FORCE("_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", "fsp-srv → pread(2)", 
     *out = got;
     fs_stat_note(1, fst0, got);
     if (g_fslog) { pthread_mutex_lock(&g_fslog_lock);
-        static int hash_on = -1; if (hash_on < 0) hash_on = getenv("DM_FSLOG_HASH") != NULL;   // DM_FSLOG_HASH=1: append a column with the FNV-1a 64 of the content read (to compare whether the bytes read from two resource packs match)
+        static int hash_on = -1; if (hash_on < 0) { const char *e = getenv("DM_FSLOG_HASH"); hash_on = e && *e && strcmp(e, "0"); }   /* r21: =0 apaga */   // DM_FSLOG_HASH=1: append a column with the FNV-1a 64 of the content read (to compare whether the bytes read from two resource packs match)
         uint64_t fh = 0xcbf29ce484222325ull; if (hash_on) for (size_t i = 0; i < got; i++) fh = (fh ^ ((uint8_t *)buf)[i]) * 0x100000001b3ull;
         if (hash_on) fprintf(g_fslog, "%.4f\t%s\t%lld\t%zu\t%p\t%016llx\n", (now_ns() - g_t0_ns) / 1e9, IMG_H(h) ? fslog_img_path(h) : (int)h < 4096 && g_fdpath[(int)h] ? g_fdpath[(int)h] : "?", (long long)off, got, buf, (unsigned long long)fh);   // image paths (fslog_img_path)
         else fprintf(g_fslog, "%.4f\t%s\t%lld\t%zu\t%p\n", (now_ns() - g_t0_ns) / 1e9, IMG_H(h) ? fslog_img_path(h) : (int)h < 4096 && g_fdpath[(int)h] ? g_fdpath[(int)h] : "?", (long long)off, got, buf);   // image paths (fslog_img_path)
@@ -1515,8 +1531,8 @@ HLE_FORCE("_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", "fsp-srv → pread(2)", 
     return RES_OK;
 }
 HLE_FORCE("_ZN2nn2fs9WriteFileENS0_10FileHandleElPKvmRKNS0_11WriteOptionE", "fsp-srv → pwrite(2)", Result, h_fs_WriteFile, uint64_t h, int64_t off, const void *buf, size_t sz, const void *opt) { dm_thread_service_request(); h = FH_IN(h);
-    if (!h || IMG_H(h)) return RES_FAIL;
-    int fd = (int)h & 0xffff; uint16_t token = atomic_load(&g_ftxn[fd]); int txn = token ? token - 1 : -1;
+    if (!h || IMG_H(h) || !fs_fd_ok(h)) return RES_FAIL;
+    int fd = (int)h; uint16_t token = atomic_load(&g_ftxn[fd]); int txn = token ? token - 1 : -1;
     if (txn >= 0) dm_thread_save_request();   // save fd only, before txn_guard lock (#299)
     pthread_rwlock_t *txn_guard __attribute__((cleanup(txn_unlock))) = NULL;
     if (txn >= 0) { txn_guard = &g_txn_lock[txn]; pthread_rwlock_rdlock(txn_guard); }
@@ -1531,7 +1547,7 @@ HLE_FORCE("_ZN2nn2fs9WriteFileENS0_10FileHandleElPKvmRKNS0_11WriteOptionE", "fsp
         if (g_save_fail_n && n == g_save_fail_n) { LOG("DM_TEST_FS_FAIL: save write #%d returns failure errno=%d", n, g_save_fail_e); errno = g_save_fail_e; save_poison_txn(txn, g_save_fail_e); return err_res("pwrite (injected)", "fd"); }
     }
     while (put < sz) {
-        ssize_t r = pwrite((int)h, (const uint8_t *)buf + put, sz - put, off + put);
+        ssize_t r = pwrite(fd, (const uint8_t *)buf + put, sz - put, off + put);
         if (r < 0) { if (errno == EINTR) continue; if (txn >= 0) save_poison_txn(txn, errno); return err_res("pwrite", "fd"); }
         if (r == 0) { errno = ENOSPC; if (txn >= 0) save_poison_txn(txn, ENOSPC); return err_res("pwrite (wrote 0 bytes)", "fd"); }   // This used to loop forever here
         put += r;
@@ -1547,22 +1563,24 @@ HLE_FORCE("_ZN2nn2fs11GetFileSizeEPlNS0_10FileHandleE", "fsp-srv → fstat(2)", 
         *out = (int64_t)g_imgs[si].img->e[k].b; return RES_OK;
     }
 
-    if (atomic_load(&g_ftxn[(int)h & 0xffff])) dm_thread_save_request();   // save fd only (#299)
+    if (!fs_fd_ok(h)) return RES_FAIL;
+    if (atomic_load(&g_ftxn[(int)h])) dm_thread_save_request();   // save fd only (#299)
     struct stat st; if (fstat((int)h, &st)) return err_res("fstat", "fd");
     *out = st.st_size; return RES_OK;
 }
 HLE_FORCE("_ZN2nn2fs11SetFileSizeENS0_10FileHandleEl", "fsp-srv → ftruncate(2)", Result, h_fs_SetFileSize, uint64_t h, int64_t sz) { dm_thread_service_request(); h = FH_IN(h);
-    if (!h || IMG_H(h)) return RES_FAIL;
-    int fd = (int)h & 0xffff; uint16_t token = atomic_load(&g_ftxn[fd]); int txn = token ? token - 1 : -1;
+    if (!h || IMG_H(h) || !fs_fd_ok(h)) return RES_FAIL;
+    int fd = (int)h; uint16_t token = atomic_load(&g_ftxn[fd]); int txn = token ? token - 1 : -1;
     if (txn >= 0) dm_thread_save_request();   // save fd only, before txn_guard lock (#299)
     pthread_rwlock_t *txn_guard __attribute__((cleanup(txn_unlock))) = NULL;
     if (txn >= 0) { txn_guard = &g_txn_lock[txn]; pthread_rwlock_rdlock(txn_guard); }
-    if (!ftruncate((int)h, sz)) return RES_OK;
+    if (!ftruncate(fd, sz)) return RES_OK;
     if (txn >= 0) save_poison_txn(txn, errno);
     return err_res("ftruncate", "fd");
 }
 HLE_FORCE("_ZN2nn2fs9FlushFileENS0_10FileHandleE", "fsp-srv; host writes are already in the page cache, flushing is a no-op", Result, h_fs_FlushFile, uint64_t h) { dm_thread_service_request();
-    uint64_t fh = FH_IN(h); if (fh && !IMG_H(fh) && atomic_load(&g_ftxn[(int)fh & 0xffff])) dm_thread_save_request();   // save fd only (#299)
+    uint64_t fh = FH_IN(h); if (!IMG_H(fh) && !fs_fd_ok(fh)) return RES_FAIL;
+    if (!IMG_H(fh) && atomic_load(&g_ftxn[(int)fh])) dm_thread_save_request();   // save fd only (#299)
     return RES_OK;
 }
 HLE_FORCE("_ZN2nn2fs9CloseFileENS0_10FileHandleE", "fsp-srv → close(2)", void, h_fs_CloseFile, uint64_t h) { dm_thread_service_request(); h = FH_IN(h);
@@ -1578,11 +1596,11 @@ HLE_FORCE("_ZN2nn2fs9CloseFileENS0_10FileHandleE", "fsp-srv → close(2)", void,
         }
         return; }
 
-    if (!h) return;   // the null handle after a failed open (see ReadFile): do not touch fd 0
-    if (atomic_load(&g_ftxn[(int)h & 0xffff])) dm_thread_save_request();   // save fd only (#299)
-    g_fmode[(int)h & 0xffff] = 0; atomic_store(&g_ftxn[(int)h & 0xffff], 0);
+    if (!h || !fs_fd_ok(h)) return;   // the null handle after a failed open, a forged one, or a second close: do not touch a descriptor that is not this handle's
+    if (atomic_load(&g_ftxn[(int)h])) dm_thread_save_request();   // save fd only (#299)
+    g_fmode[(int)h] = 0; atomic_store(&g_ftxn[(int)h], 0);
     close((int)h); }
-HLE_FORCE("_ZN2nn2fs15GetFileOpenModeENS0_10FileHandleE", "fsp-srv; the open mode is recorded by the host", int, h_fs_GetFileOpenMode, uint64_t h) { h = FH_IN(h); return IMG_H(h) ? MODE_READ : g_fmode[(int)h & 0xffff]; }
+HLE_FORCE("_ZN2nn2fs15GetFileOpenModeENS0_10FileHandleE", "fsp-srv; the open mode is recorded by the host", int, h_fs_GetFileOpenMode, uint64_t h) { h = FH_IN(h); return IMG_H(h) ? MODE_READ : fs_fd_ok(h) ? g_fmode[(int)h] : 0; }
 
 // ---------- Xbox button labels (DM_XBOX_LABELS=1; off by default) ----------
 // The button prompts are drawn with Nintendo's NinDev-HardKey font: U+E0E0..E0E3 are A, B, X, Y. With an Xbox-style pad the labels on the buttons are the other way
@@ -1613,17 +1631,17 @@ static int lb_gid(const uint8_t *f, size_t n, uint32_t cp) {   // the glyph of a
     uint32_t co, cl; if (!lb_table(f, n, "cmap", &co, &cl, NULL) || cl < 4) return 0;
     const uint8_t *c = f + co; uint16_t ns = lb_be16(c + 2);
     for (uint16_t i = 0; i < ns && 4 + 8u * (i + 1u) <= cl; i++) {
-        uint32_t so = lb_be32(c + 4 + 8 * i + 4); if (so + 8 > cl) continue;
+        uint32_t so = lb_be32(c + 4 + 8 * i + 4); if ((uint64_t)so + 8 > cl) continue;
         const uint8_t *t = c + so; uint16_t fmt = lb_be16(t);
-        if (fmt == 12 && so + 16 <= cl) {
+        if (fmt == 12 && (uint64_t)so + 16 <= cl) {
             uint32_t ng = lb_be32(t + 12);
-            for (uint32_t g = 0; g < ng && so + 16 + 12 * (g + 1) <= cl; g++) {
+            for (uint32_t g = 0; g < ng && (uint64_t)so + 16 + 12ull * (g + 1ull) <= cl; g++) {
                 const uint8_t *e = t + 16 + 12 * g; uint32_t a = lb_be32(e), b = lb_be32(e + 4);
                 if (cp >= a && cp <= b) return (int)(lb_be32(e + 8) + cp - a);
             }
         } else if (fmt == 4) {
             uint16_t sx = lb_be16(t + 6) / 2; const uint8_t *ends = t + 14, *starts = ends + 2 * sx + 2, *deltas = starts + 2 * sx, *ranges = deltas + 2 * sx;
-            if (so + 16 + 8u * sx > cl) continue;
+            if ((uint64_t)so + 16 + 8ull * sx > cl) continue;
             for (uint16_t k = 0; k < sx; k++) {
                 uint16_t e = lb_be16(ends + 2 * k), st = lb_be16(starts + 2 * k); if (cp < st || cp > e) continue;
                 uint16_t d = lb_be16(deltas + 2 * k), ro = lb_be16(ranges + 2 * k);
@@ -1635,6 +1653,7 @@ static int lb_gid(const uint8_t *f, size_t n, uint32_t cp) {   // the glyph of a
     }
     return 0;
 }
+static uint32_t lb_off(const uint8_t *offs, uint8_t osz, uint32_t k) { uint32_t v = 0; for (int b = 0; b < osz; b++) v = v << 8 | offs[k * osz + b]; return v; }
 static int lb_index(const uint8_t *p, const uint8_t *end, uint16_t *count, uint8_t *osz, const uint8_t **offs, const uint8_t **data, const uint8_t **after) {   // a CFF INDEX
     if (p + 2 > end) return 0;
     *count = lb_be16(p);
@@ -1643,12 +1662,17 @@ static int lb_index(const uint8_t *p, const uint8_t *end, uint16_t *count, uint8
     *osz = p[2];
     if (*osz < 1 || *osz > 4) return 0;
     *offs = p + 3; *data = *offs + (*count + 1) * *osz - 1; if (*data + 1 > end) return 0;
-    uint32_t last = 0; for (int b = 0; b < *osz; b++) last = last << 8 | (*offs)[*count * *osz + b];
-    *after = *data + last; return *after <= end;
+    // The offsets are 1-based and non-decreasing, the first exactly 1 (CFF INDEX): a damaged font whose offsets run backwards or past the last one would make the
+    // swap copy a wrapped length out of the new CharStrings buffer, so the whole INDEX is checked before any of it is used
+    if (lb_off(*offs, *osz, 0) != 1) return 0;
+    for (uint32_t k = 1; k <= *count; k++) if (lb_off(*offs, *osz, k) < lb_off(*offs, *osz, k - 1)) return 0;
+    uint32_t last = lb_off(*offs, *osz, *count);
+    if ((uint64_t)(*data - p) + last > (uint64_t)(end - p)) return 0;
+    *after = *data + last; return 1;
 }
-static uint32_t lb_off(const uint8_t *offs, uint8_t osz, uint32_t k) { uint32_t v = 0; for (int b = 0; b < osz; b++) v = v << 8 | offs[k * osz + b]; return v; }
 static int lb_charstrings(const uint8_t *cff, size_t n, uint32_t *at) {   // the Top DICT's CharStrings offset (operator 17)
     const uint8_t *end = cff + n, *offs, *data, *after; uint16_t cnt; uint8_t osz;
+    if (n < 3 || cff[2] > n) return 0;   // the header size byte names where the Name INDEX starts; a truncated CFF table has neither
     const uint8_t *p = cff + cff[2];
     if (!lb_index(p, end, &cnt, &osz, &offs, &data, &after)) return 0;   // Name INDEX
     if (!lb_index(after, end, &cnt, &osz, &offs, &data, &after) || !cnt) return 0;   // Top DICT INDEX
@@ -1656,12 +1680,12 @@ static int lb_charstrings(const uint8_t *cff, size_t n, uint32_t *at) {   // the
     while (d < de) {
         uint8_t b = *d++;
         if (b >= 32 && b <= 246) { if (no < 48) ops[no++] = b - 139; }
-        else if (b >= 247 && b <= 250) { if (no < 48) ops[no++] = (b - 247) * 256 + *d + 108; d++; }
-        else if (b >= 251 && b <= 254) { if (no < 48) ops[no++] = -(b - 251) * 256 - *d - 108; d++; }
-        else if (b == 28) { if (no < 48) ops[no++] = (int16_t)lb_be16(d); d += 2; }
-        else if (b == 29) { if (no < 48) ops[no++] = (int32_t)lb_be32(d); d += 4; }
-        else if (b == 30) { while (d < de && (*d & 0x0f) != 0x0f && (*d & 0xf0) != 0xf0) d++; d++; if (no < 48) ops[no++] = 0; }
-        else { if (b == 12) d++; else if (b == 17 && no) { *at = (uint32_t)ops[no - 1]; return *at < n; } no = 0; }
+        else if (b >= 247 && b <= 250) { if (d >= de) return 0; if (no < 48) ops[no++] = (b - 247) * 256 + *d + 108; d++; }
+        else if (b >= 251 && b <= 254) { if (d >= de) return 0; if (no < 48) ops[no++] = -(b - 251) * 256 - *d - 108; d++; }
+        else if (b == 28) { if (de - d < 2) return 0; if (no < 48) ops[no++] = (int16_t)lb_be16(d); d += 2; }
+        else if (b == 29) { if (de - d < 4) return 0; if (no < 48) ops[no++] = (int32_t)lb_be32(d); d += 4; }
+        else if (b == 30) { while (d < de && (*d & 0x0f) != 0x0f && (*d & 0xf0) != 0xf0) d++; if (d >= de) return 0; d++; if (no < 48) ops[no++] = 0; }
+        else { if (b == 12) { if (d >= de) return 0; d++; } else if (b == 17 && no) { *at = (uint32_t)ops[no - 1]; return *at < n; } no = 0; }
     }
     return 0;
 }
@@ -1787,13 +1811,18 @@ static int rm_entry(const char *c) {
 }
 static int empty_dir(const char *p) {   // the folder itself stays; what cannot be deleted is left, the rest goes all the same, and errno is the first failure's
     DIR *d = opendir(p); if (!d) return -1;
-    struct dirent *e; char c[1024]; int err = 0;
+    /* r81: c en heap, no en pila: la recursión a/a/a... (ruta <1024) son ~500 niveles
+       y 1 KiB/nivel desborda la pila bigstack de 512 KiB del handler */
+    struct dirent *e; char *c = malloc(1024); int err = 0;
+    if (!c) { int e0 = errno; closedir(d); errno = e0; return -1; }
     while ((e = readdir(d))) {
         if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
-        snprintf(c, sizeof c, "%s/%s", p, e->d_name);
+        /* r53: sin guarda, con p de 1023 (o 1022) c truncado es p (o p/): rm_entry
+           volvía a rm_tree(p) y la recursión no terminaba nunca (pila). */
+        if (snprintf(c, 1024, "%s/%s", p, e->d_name) >= 1024) { if (!err) err = ENAMETOOLONG; continue; }
         if (rm_entry(c) && !err) err = errno;
     }
-    closedir(d);
+    free(c); closedir(d);
     if (err) errno = err;
     return err ? -1 : 0;
 }
@@ -1883,6 +1912,65 @@ HLE_FORCE("_ZN2nn2fs12GetEntryTypeEPNS0_18DirectoryEntryTypeEPKc", "fsp-srv → 
 
 // ---------- Directories ----------
 typedef struct { DIR *d; char path[1024]; DIR *od; char opath[1024]; DirectoryEntry *snap; int64_t nsnap, psnap; int mode; } dirh_t;
+/* r98: el DirectoryHandle devuelto al guest era el puntero host tal cual
+ * y Read/Close/DirCount lo desreferenciaban sin validar (DirCount ni el
+ * nulo): handle forjado = desreferencia host arbitraria, doble Close =
+ * doble free, uso tras cerrar = UAF. FileHandle ya se valida así en este
+ * archivo. Registro de directorios abiertos bajo g_path_lock (el mismo
+ * que ya toman Read/DirCount); el valor devuelto no cambia. */
+static dirh_t **g_dirs;
+static size_t g_ndirs, g_capdirs;
+static int dir_register(dirh_t *h) {   // caller holds PATH_LOCK
+    if (g_ndirs == g_capdirs) {
+        size_t ncap = g_capdirs ? g_capdirs * 2 : 16;
+        dirh_t **nd = realloc(g_dirs, ncap * sizeof *nd);
+        if (!nd) return 0;
+        g_dirs = nd; g_capdirs = ncap;
+    }
+    g_dirs[g_ndirs++] = h;
+    return 1;
+}
+static dirh_t *dir_lookup(uint64_t hh) {   // caller holds PATH_LOCK; hh never dereferenced
+    for (size_t i = 0; i < g_ndirs; i++)
+        if ((uint64_t)g_dirs[i] == hh) return g_dirs[i];
+    return NULL;
+}
+static dirh_t *dir_unregister(uint64_t hh) {   // caller holds PATH_LOCK
+    for (size_t i = 0; i < g_ndirs; i++)
+        if ((uint64_t)g_dirs[i] == hh) {
+            dirh_t *h = g_dirs[i];
+            g_dirs[i] = g_dirs[--g_ndirs];
+            return h;
+        }
+    return NULL;
+}
+/* r54: el dup-check de dir_snapshot era lineal por entrada: un
+ * directorio de 38.000 entradas (los bancos de voz de Engage)
+ * con overlay costaba ~1,4·10^9 strcmp bajo PATH_LOCK. Conjunto
+ * hash abierto sobre índices de names[] (el realloc de names no
+ * invalida índices); 1 = ya visto, 0 = insertado en el índice nn
+ * que el llamador va a ocupar. */
+static int snap_seen(uint32_t **slots, size_t *scap, char (*names)[0x301], size_t nn, const char *guest, int insert) {
+    if (!insert && !*slots) return 0;
+    if (insert && (nn + 1) * 2 > *scap) {
+        size_t ncap = *scap ? *scap * 2 : 4096;
+        uint32_t *ns = calloc(ncap, sizeof *ns);
+        if (!ns) die("rom overlay directory snapshot allocation failed");
+        for (size_t j = 0; j < nn; j++) {
+            size_t i = (size_t)fnv1a(names[j]) & (ncap - 1);
+            while (ns[i]) i = (i + 1) & (ncap - 1);
+            ns[i] = (uint32_t)(j + 1);
+        }
+        free(*slots); *slots = ns; *scap = ncap;
+    }
+    size_t i = (size_t)fnv1a(guest) & (*scap - 1);
+    while ((*slots)[i]) {
+        if (!strcmp(names[(*slots)[i] - 1], guest)) return 1;
+        i = (i + 1) & (*scap - 1);
+    }
+    if (insert) (*slots)[i] = (uint32_t)(nn + 1);
+    return 0;
+}
 static void dir_snapshot(dirh_t *h, const mount_t *m, const char *rest) {
     char fwd[1024]; rest = fwd_slashes(rest, fwd, sizeof fwd);
     char *roots = strdup(m->overlay);
@@ -1891,6 +1979,7 @@ static void dir_snapshot(dirh_t *h, const mount_t *m, const char *rest) {
     char *parent = malloc(1024), *guest = malloc(0x301), *rel = malloc(2048), *resolved = malloc(1024);
     if (!roots || !names || !all || !parent || !guest || !rel || !resolved) die("rom overlay directory snapshot allocation failed");
     size_t nn = 0; int nr = 0;
+    uint32_t *seen = NULL; size_t seen_cap = 0;   /* r54 */
     all[nr++] = m->dir;
     char *save = NULL;
     for (char *root = strtok_r(roots, ":", &save); root && nr < 65; root = strtok_r(NULL, ":", &save)) all[nr++] = root;
@@ -1901,8 +1990,7 @@ static void dir_snapshot(dirh_t *h, const mount_t *m, const char *rest) {
         while ((e = readdir(x))) {
             if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
             if (!guest_name(parent, e->d_name, guest, 0x301)) continue;
-            int dup = 0; for (size_t j = 0; j < nn; j++) if (!strcmp(names[j], guest)) { dup = 1; break; }
-            if (dup) continue;
+            if (snap_seen(&seen, &seen_cap, names, nn, guest, 1)) continue;   /* r54 */
             if (nn == cap && !(names = realloc(names, (cap *= 2) * sizeof *names))) die("rom overlay directory snapshot allocation failed");
             strlcpy(names[nn++], guest, sizeof names[0]);
         }
@@ -1913,8 +2001,7 @@ static void dir_snapshot(dirh_t *h, const mount_t *m, const char *rest) {
         for (uint64_t j = 0; j < m->img->e[dk].b; j++) {
             const img_ent *c = &m->img->e[m->img->e[dk].a + j]; size_t l = c->nlen < 0x300 ? c->nlen : 0x300;
             memcpy(guest, m->img->names + c->name, l); guest[l] = 0;
-            int dup = 0; for (size_t i = 0; i < nov; i++) if (!strcmp(names[i], guest)) { dup = 1; break; }
-            if (dup) continue;
+            if (snap_seen(&seen, &seen_cap, names, nov, guest, 0)) continue;   /* r54: solo contra el overlay, como antes */
             if (nn == cap && !(names = realloc(names, (cap *= 2) * sizeof *names))) die("rom overlay directory snapshot allocation failed");
             strlcpy(names[nn++], guest, sizeof names[0]);
         }
@@ -1927,9 +2014,10 @@ static void dir_snapshot(dirh_t *h, const mount_t *m, const char *rest) {
         if (rom_overlay_path(m, rel, resolved, 1024)) { if (!stat(resolved, &st)) { h->snap[j].type = S_ISDIR(st.st_mode) ? ENT_DIR : ENT_FILE; h->snap[j].size = S_ISDIR(st.st_mode) ? 0 : st.st_size; } }
         else if (m->img && (k = img_find(m->img, rel)) >= 0) { h->snap[j].type = m->img->e[k].type ? ENT_FILE : ENT_DIR; h->snap[j].size = m->img->e[k].type ? (int64_t)m->img->e[k].b : 0; }
     }
-    free(resolved); free(rel); free(guest); free(parent); free(all); free(names); free(roots);
+    free(resolved); free(rel); free(guest); free(parent); free(all); free(names); free(roots); free(seen);
 }
 HLE_FORCE("_ZN2nn2fs13OpenDirectoryEPNS0_15DirectoryHandleEPKci", "fsp-srv → opendir(3)", Result, h_fs_OpenDirectory, uint64_t *out, const char *path, int mode) { dm_thread_service_request();
+    if (!out || !path) return RES_FAIL;
     // hold image slot ref while snapshotting directory entries
     int mi, si = -1; int64_t k;
     if (img_path_ref(path, &mi, &k, &si, NULL)) {   // an image directory: its children are one run of entries, listed from a snapshot like the overlay's
@@ -1946,6 +2034,7 @@ HLE_FORCE("_ZN2nn2fs13OpenDirectoryEPNS0_15DirectoryHandleEPKci", "fsp-srv → o
             memcpy(o->name, m->names + c->name, c->nlen < sizeof o->name ? c->nlen : sizeof o->name - 1);
             o->type = c->type ? ENT_FILE : ENT_DIR; o->size = c->type ? (int64_t)c->b : 0;
         }
+        { PATH_LOCK(); if (!dir_register(h)) { free(h->snap); free(h); return RES_FAIL; } }
         *out = (uint64_t)h; return RES_OK;
     }
     if (is_save_path(path)) dm_thread_save_request();   // save mounts only, after RomFS/image fast path (#299)
@@ -1958,11 +2047,14 @@ HLE_FORCE("_ZN2nn2fs13OpenDirectoryEPNS0_15DirectoryHandleEPKci", "fsp-srv → o
     if (c) for (int i = 0; i < g_nmnt; i++) if (g_mnt[i].overlay[0] && strlen(g_mnt[i].name) == (size_t)(c - path) && !strncmp(g_mnt[i].name, path, (size_t)(c - path))) {
         dir_snapshot(h, &g_mnt[i], c + 1); break;
     }
+    if (!dir_register(h)) { closedir(d); free(h->snap); free(h); errno = ENOMEM; return err_res("directory allocation", hp); }
     *out = (uint64_t)h; return RES_OK;
 }
 HLE_FORCE("_ZN2nn2fs13ReadDirectoryEPlPNS0_14DirectoryEntryENS0_15DirectoryHandleEl", "fsp-srv → readdir(3)", Result, h_fs_ReadDirectory, int64_t *count, DirectoryEntry *ents, uint64_t hh, int64_t max) { dm_thread_service_request();
-    if (!hh) { *count = 0; return RES_FAIL; }
-    PATH_LOCK(); dirh_t *h = (dirh_t *)hh; int64_t n = 0; struct dirent *e;
+    if (!count) return RES_FAIL;
+    if (!hh || (max > 0 && !ents)) { *count = 0; return RES_FAIL; }   // the null handle after a failed OpenDirectory
+    PATH_LOCK(); dirh_t *h = dir_lookup(hh); int64_t n = 0; struct dirent *e;
+    if (!h) { *count = 0; return RES_FAIL; }   /* r98: forjado/cerrado */
     if (h->snap) { while (n < max && h->psnap < h->nsnap) { DirectoryEntry *src = &h->snap[h->psnap++]; if (!(h->mode & (src->type == ENT_DIR ? DIRMODE_DIR : DIRMODE_FILE))) continue; ents[n++] = *src; } *count = n; return RES_OK; }
     int dfd = dirfd(h->d);
     while (n < max && (e = readdir(h->d))) {
@@ -1980,7 +2072,9 @@ HLE_FORCE("_ZN2nn2fs13ReadDirectoryEPlPNS0_14DirectoryEntryENS0_15DirectoryHandl
 }
 HLE_FORCE("_ZN2nn2fs14CloseDirectoryENS0_15DirectoryHandleE", "fsp-srv → closedir(3)", void, h_fs_CloseDirectory, uint64_t hh) { dm_thread_service_request();
     if (!hh) return;   // the game also closes after a failed open (handle 0): nothing to do in the original either
-    dirh_t *h = (dirh_t *)hh; if (h->d) closedir(h->d); if (h->od) closedir(h->od); free(h->snap); free(h);
+    PATH_LOCK(); dirh_t *h = dir_unregister(hh);   /* r98: segundo Close = no-op */
+    if (!h) return;
+    if (h->d) closedir(h->d); if (h->od) closedir(h->od); free(h->snap); free(h);
 }
 
 // ---------- Overloads from newer SDKs (SDK 16: MountRom without a cache, ReadFile without the bytes-read output / with read options, directory entry count) ----------
@@ -2005,7 +2099,9 @@ HLE_FORCE("_ZN2nn2fs8ReadFileENS0_10FileHandleElPvmRKNS0_10ReadOptionE",
     return h_fs_ReadFileExact(h, off, buf, sz);
 }
 HLE_FORCE("_ZN2nn2fs22GetDirectoryEntryCountEPlNS0_15DirectoryHandleE", "fsp-srv; directory entry count (filtered by the mode given at open, read position untouched)", Result, h_fs_DirCount, int64_t *out, uint64_t hh) { dm_thread_service_request();
-    PATH_LOCK(); dirh_t *h = (dirh_t *)hh; int64_t n = 0;
+    if (!out) return RES_FAIL;
+    PATH_LOCK(); dirh_t *h = dir_lookup(hh); int64_t n = 0;
+    if (!h) return RES_FAIL;   /* r98: ni el nulo se rechazaba */
     if (h->snap) { for (int64_t i = 0; i < h->nsnap; i++) if (h->mode & (h->snap[i].type == ENT_DIR ? DIRMODE_DIR : DIRMODE_FILE)) n++; *out = n; return RES_OK; }
     DIR *d = opendir(h->path); if (!d) return err_res("opendir", h->path);
     struct dirent *e;

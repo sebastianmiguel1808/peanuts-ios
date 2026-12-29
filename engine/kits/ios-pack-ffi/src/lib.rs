@@ -71,6 +71,158 @@ fn app_support() -> AppSupport<'static> {
     AppSupport::new(EPOCH_FLOOR, EPOCH_CURRENT, FEATURES)
 }
 
+/// Temporales de una sesión muerta a mitad (copia de kit,
+/// profile.bin, .pnk convertido): sin poda quedaban junto al
+/// destino para siempre, hasta 64-256 MB cada uno. Solo los
+/// de otro proceso y con más de una hora: uno vivo de otra
+/// instalación en curso no se toca.
+/// Pid/seq de un temporal nuestro o del vendor: decimal
+/// canónico (sin ceros a la izquierda), pid de proceso real
+/// y seq que cabe en el contador. Un .pnk-copia-0-1 o
+/// -000123-999... no es de ningún proceso y no se poda.
+fn pid_seq_temporal(resto: &str, permitir_propio: bool) -> bool {
+    let Some((pid, seq)) = resto.split_once('-') else {
+        return false;
+    };
+    let canonico = |v: &str| {
+        !v.is_empty()
+            && v.bytes().all(|b| b.is_ascii_digit())
+            && (v.len() == 1 || !v.starts_with('0'))
+    };
+    canonico(pid)
+        && canonico(seq)
+        // Seq del contador u64 de verdad: 19 dígitos por
+        // encima de u64::MAX no salió de ningún contador y
+        // no se poda como temporal de otro proceso.
+        && seq.parse::<u64>().is_ok()
+        && pid
+            .parse::<u32>()
+            .is_ok_and(|n| n >= 1 && n <= i32::MAX as u32)
+        && (permitir_propio
+            || pid.parse::<u32>().ok() != Some(std::process::id()))
+}
+
+pub(crate) fn podar_temporales(padre: &Path, prefijo: &str) {
+    let Ok(entradas) = std::fs::read_dir(padre) else {
+        return;
+    };
+    for entrada in entradas.flatten() {
+        let nombre = entrada.file_name();
+        let Some(resto) = nombre.to_str().and_then(|n| n.strip_prefix(prefijo))
+        else {
+            continue;
+        };
+        if !pid_seq_temporal(resto, false) {
+            continue;
+        }
+        let Ok(meta) = entrada.metadata() else {
+            continue;
+        };
+        let vieja = meta
+            .modified()
+            .ok()
+            .and_then(|m| m.elapsed().ok())
+            .is_some_and(|e| e.as_secs() > 3600);
+        if vieja && meta.is_file() && !meta.file_type().is_symlink() {
+            let _ = std::fs::remove_file(entrada.path());
+        }
+    }
+}
+
+/// Identidad (dispositivo, inodo) de un temporal recién creado:
+/// si entre crearlo y usarlo alguien lo cambia por un enlace u
+/// otro archivo, el rename/instalación no debe seguirlo.
+#[cfg(unix)]
+pub(crate) fn identidad_temporal(ruta: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(ruta)
+        .ok()
+        .filter(|m| m.is_file())
+        .map(|m| (m.dev(), m.ino()))
+}
+
+#[cfg(not(unix))]
+pub(crate) fn identidad_temporal(ruta: &Path) -> Option<(u64, u64)> {
+    std::fs::symlink_metadata(ruta)
+        .ok()
+        .filter(|m| m.is_file())
+        .map(|_| (0, 0))
+}
+
+pub(crate) fn temporal_intacto(ruta: &Path, identidad: Option<(u64, u64)>) -> bool {
+    identidad.is_some() && identidad_temporal(ruta) == identidad
+}
+
+/// La identidad no ve una escritura en el sitio (mismo
+/// inodo): la copia verificada se compara por huella antes
+/// de instalar/comparar, o un kit cambiado en su temporal
+/// se instalaba con la política/ficha del de antes.
+fn temporal_con_huella(ruta: &Path, huella: &str) -> bool {
+    crate::trust::read_kit(ruta)
+        .is_ok_and(|bytes| pnk_format::sha256_hex(&bytes) == huella)
+}
+
+/// El instalador del vendor crea su staging con nombre
+/// predecible (.pnk-install-<pid>-<seq>) y create_dir_all: un
+/// enlace plantado con ese nombre hacía que desempaquetara el
+/// kit fuera del destino. Los enlaces con ese patrón se retiran
+/// antes de instalar (una carpeta real de otro proceso, no).
+/// Staging/respaldo del vendor de una sesión muerta a mitad de
+/// instalar: podar_temporales solo retira archivos y
+/// retirar_staging_enlace solo enlaces, así que las carpetas
+/// .pnk-install-*/.pnk-bak-* (hasta el kit entero) quedaban
+/// junto al destino para siempre. Solo otro proceso y >1 h,
+/// como los temporales.
+fn podar_staging_vendor(padre: &Path) {
+    let Ok(entradas) = std::fs::read_dir(padre) else {
+        return;
+    };
+    for entrada in entradas.flatten() {
+        let nombre = entrada.file_name();
+        let Some(nombre) = nombre.to_str() else { continue };
+        let Some(resto) = nombre
+            .strip_prefix(".pnk-install-")
+            .or_else(|| nombre.strip_prefix(".pnk-bak-"))
+        else {
+            continue;
+        };
+        if !pid_seq_temporal(resto, false) {
+            continue;
+        }
+        let Ok(meta) = entrada.metadata() else { continue };
+        let vieja = meta
+            .modified()
+            .ok()
+            .and_then(|m| m.elapsed().ok())
+            .is_some_and(|e| e.as_secs() > 3600);
+        if vieja && meta.is_dir() && !meta.file_type().is_symlink() {
+            let _ = std::fs::remove_dir_all(entrada.path());
+        }
+    }
+}
+
+fn retirar_staging_enlace(padre: &Path) {
+    let Ok(entradas) = std::fs::read_dir(padre) else {
+        return;
+    };
+    for entrada in entradas.flatten() {
+        let nombre = entrada.file_name();
+        let Some(nombre) = nombre.to_str() else { continue };
+        // Solo el patrón pid-seq del vendor: un enlace del
+        // usuario .pnk-install-mio no se retira como staging.
+        let resto = nombre
+            .strip_prefix(".pnk-install-")
+            .or_else(|| nombre.strip_prefix(".pnk-bak-"));
+        if resto.is_some_and(|r| pid_seq_temporal(r, true))
+            && entrada
+                .file_type()
+                .is_ok_and(|t| t.is_symlink())
+        {
+            let _ = std::fs::remove_file(entrada.path());
+        }
+    }
+}
+
 pub(crate) fn app_baseline_window() -> BaselineWindow {
     BaselineWindow::new(EPOCH_FLOOR, EPOCH_CURRENT)
 }
@@ -78,11 +230,38 @@ pub(crate) fn app_baseline_window() -> BaselineWindow {
 /// `{"ok":true,…}`: los campos del resultado `pnk` tras la bandera que la
 /// app lee primero.
 pub(crate) fn with_ok(json: String) -> String {
+    // Solo un objeto JSON entero: un texto que empieza por
+    // { sin cerrar salía con ok:true delante de basura.
+    if !json.ends_with('}') {
+        return json;
+    }
+    // Ya trae ok: anteponer otro dejaba claves duplicadas
+    // (Swift se queda con la última, el packer las rechaza).
+    // ok en cualquier clave de primer nivel, no solo la
+    // primera: {"a":1,"ok":false} recibía otro ok delante
+    // y las claves duplicadas volvían. Se parsea: un "ok"
+    // dentro de un texto no cuenta.
+    if serde_json::from_str::<serde_json::Value>(&json)
+        .is_ok_and(|v| v.get("ok").is_some())
+    {
+        return json;
+    }
     match json.strip_prefix('{') {
         Some("}") => "{\"ok\":true}".to_string(),
         Some(rest) => format!("{{\"ok\":true,{rest}"),
         None => json,
     }
+}
+
+/// Lista de textos estricta: un elemento no texto en
+/// needs/missing se descartaba en silencio y el kit parecía
+/// no pedir nada (missing []).
+fn textos_estrictos(valor: Option<&serde_json::Value>) -> Option<Vec<String>> {
+    let lista = valor?.as_array()?;
+    lista
+        .iter()
+        .map(|v| v.as_str().map(str::to_string))
+        .collect()
 }
 
 /// Las características de `needs` que esta app no tiene.
@@ -114,15 +293,18 @@ pub fn verificar_kit(pnk_path: &Path) -> Result<String, PnkError> {
     let json = trust::probe_kit_file_trusted(pnk_path)?;
     let mut answer: serde_json::Value =
         serde_json::from_str(&json).map_err(|e| PnkError::new("json", e.to_string()))?;
-    let needs: Vec<String> = answer
-        .get("needs")
-        .and_then(|n| n.as_array())
-        .map(|a| {
-            a.iter()
-                .filter_map(|v| v.as_str().map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default();
+    // Sin objeto no hay donde poner missing: asignarlo a un
+    // valor que no es objeto panica en serde_json y la ficha
+    // salía como error interno en vez de motivo en español.
+    if !answer.is_object() {
+        return Err(PnkError::new(
+            "json",
+            "la ficha del kit no es un objeto JSON",
+        ));
+    }
+    let needs = textos_estrictos(answer.get("needs")).ok_or_else(|| {
+        PnkError::new("json", "la ficha del kit trae needs que no son textos")
+    })?;
     answer["missing"] = missing_features(&needs).into();
     to_json_string(&answer)
 }
@@ -130,6 +312,9 @@ pub fn verificar_kit(pnk_path: &Path) -> Result<String, PnkError> {
 /// Lo mismo sin confianza cargada (todo kit es tier 2), como el
 /// `probe_kit_file` del original; lo usan los tests y el ejemplo.
 pub fn probe_kit_file(pnk_path: &Path, policy: &TrustPolicy) -> Result<String, PnkError> {
+    // Nombres disfrazados fuera también sin confianza
+    // cargada (r90): el guard del vendor es exacto.
+    trust::revisar_nombres_kit(&trust::read_kit(pnk_path)?)?;
     let probe = kit_ops::probe_kit_file(pnk_path, policy, Some(app_baseline_window()))?;
     let missing = missing_features(&probe.needs);
     let mut answer =
@@ -148,6 +333,24 @@ pub fn instalar_kit(
     dest_dir: &Path,
     allow_tier2: bool,
 ) -> Result<String, PnkError> {
+    // Dos instalaciones a la vez sobre el mismo destino se
+    // mezclaban archivo a archivo (el vendor desempaqueta en
+    // el destino, no en staging): kit de una con el registro
+    // de la otra. Instalar es raro: se serializa entero.
+    static INSTALANDO: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _cerrojo = INSTALANDO
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Un destino enlace instalaba el kit fuera de su carpeta
+    // siguiendo el enlace, como oldkit ya rechaza al guardar.
+    if std::fs::symlink_metadata(dest_dir)
+        .is_ok_and(|m| m.file_type().is_symlink())
+    {
+        return Err(PnkError::new(
+            "io",
+            "el kit no se puede instalar sobre un enlace",
+        ));
+    }
     // Una sola lectura y una copia de trabajo junto al destino:
     // verificar el archivo y luego instalarlo por ruta dejaba una
     // ventana para que cambiara entre medias (otro kit, con otras
@@ -160,29 +363,82 @@ pub fn instalar_kit(
     std::fs::create_dir_all(padre).map_err(|e| {
         PnkError::new("io", format!("no se pudo preparar la instalación: {e}"))
     })?;
+    podar_temporales(padre, ".pnk-copia-");
+    podar_staging_vendor(padre);
     static SECUENCIA: std::sync::atomic::AtomicU64 =
         std::sync::atomic::AtomicU64::new(0);
-    let copia = padre.join(format!(
-        ".pnk-copia-{}-{}",
-        std::process::id(),
-        SECUENCIA.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ));
-    let resultado = (|| {
-        std::fs::write(&copia, &bytes).map_err(|e| {
-            PnkError::new("io", format!("no se pudo preparar la instalación: {e}"))
-        })?;
-        let probe_json = verificar_kit(&copia)?;
+    // create_new con reintento de nombre: un enlace plantado con el
+    // nombre predecible de la copia hacía que write siguiera el
+    // enlace y escribiera el kit sobre otro archivo, y una copia
+    // vieja de un corte hacía fallar la instalación sin motivo.
+    let mut copia = None;
+    for _ in 0..16 {
+        let candidata = padre.join(format!(
+            ".pnk-copia-{}-{}",
+            std::process::id(),
+            SECUENCIA.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        use std::io::Write;
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidata)
+        {
+            Ok(mut f) => {
+                if let Err(e) = f.write_all(&bytes).and_then(|()| f.sync_all()) {
+                    let _ = std::fs::remove_file(&candidata);
+                    return Err(PnkError::new(
+                        "io",
+                        format!("no se pudo preparar la instalación: {e}"),
+                    ));
+                }
+                copia = Some(candidata);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(PnkError::new(
+                    "io",
+                    format!("no se pudo preparar la instalación: {e}"),
+                ))
+            }
+        }
+    }
+    let copia = copia.ok_or_else(|| {
+        PnkError::new("io", "no se pudo preparar la instalación: sin nombre libre")
+    })?;
+    let copia_identidad = identidad_temporal(&copia);
+    retirar_staging_enlace(padre);
+    // catch_unwind propio: si verificar/instalar panica, la copia
+    // de trabajo no queda tirada junto al destino (el catch de la
+    // FFI llega tarde para limpiarla).
+    // La política y la ficha salen de los bytes ya leídos; la
+    // copia solo la necesita el instalador del vendor. Soltar
+    // los bytes antes de instalar libera hasta 64 MB mientras
+    // el kit se desempaqueta (hasta 256 MB).
+    let previo = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        trust::policy_y_probe_kit_bytes(&bytes)
+    }));
+    let (policy, probe_json) = match previo {
+        Ok(v) => v,
+        Err(panico) => {
+            let _ = std::fs::remove_file(&copia);
+            std::panic::resume_unwind(panico);
+        }
+    };
+    let huella_copia = pnk_format::sha256_hex(&bytes);
+    drop(bytes);
+    let resultado = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let probe_json = probe_json?;
         let probe: serde_json::Value = serde_json::from_str(&probe_json)
             .map_err(|e| PnkError::new("json", e.to_string()))?;
-        let missing: Vec<String> = probe
-            .get("missing")
-            .and_then(|m| m.as_array())
-            .map(|a| {
-                a.iter()
-                    .filter_map(|v| v.as_str().map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default();
+        // La ficha del probe trae `needs`; `missing` lo calcula
+        // verificar_kit y aquí no viene: leerlo rechazaba toda
+        // instalación como «respuesta sin missing legible» (r49).
+        let needs = textos_estrictos(probe.get("needs")).ok_or_else(|| {
+            PnkError::new("json", "la ficha del kit trae needs que no son textos")
+        })?;
+        let missing = missing_features(&needs);
         if !missing.is_empty() {
             return Err(PnkError::new(
                 "needs_newer_app",
@@ -192,11 +448,35 @@ pub fn instalar_kit(
                 ),
             ));
         }
-        let policy = trust::policy_for_kit_bytes(&bytes);
+        // La copia es la de los bytes verificados, no un enlace
+        // u otro kit puesto en su sitio entre medias.
+        if !temporal_intacto(&copia, copia_identidad)
+            || !temporal_con_huella(&copia, &huella_copia)
+        {
+            return Err(PnkError::new(
+                "io",
+                "el kit cambió mientras se instalaba: inténtalo otra vez",
+            ));
+        }
+        retirar_staging_enlace(padre);
+        // El destino pudo cambiarse por un enlace mientras se
+        // leía/verificaba el kit: instalar seguiría el enlace
+        // fuera de su carpeta.
+        if std::fs::symlink_metadata(dest_dir)
+            .is_ok_and(|m| m.file_type().is_symlink())
+        {
+            return Err(PnkError::new(
+                "io",
+                "el kit no se puede instalar sobre un enlace",
+            ));
+        }
         install_kit_file(&copia, dest_dir, &policy, allow_tier2)
-    })();
+    }));
     let _ = std::fs::remove_file(&copia);
-    resultado
+    match resultado {
+        Ok(r) => r,
+        Err(panico) => std::panic::resume_unwind(panico),
+    }
 }
 
 /// La instalación del original, con la política ya cortada para el kit.
@@ -206,6 +486,9 @@ pub fn install_kit_file(
     policy: &TrustPolicy,
     allow_tier2: bool,
 ) -> Result<String, PnkError> {
+    // Antes de desempaquetar (r90): un prod.keys.txt o
+    // un evil.py no quedan en el árbol instalado.
+    trust::revisar_nombres_kit(&trust::read_kit(pnk_path)?)?;
     to_json_string(&kit_ops::install_kit_file(
         pnk_path,
         dest_dir,
@@ -220,12 +503,160 @@ pub fn compile_profile_file(
     runtime_toml: &Path,
     out_profile_bin: &Path,
 ) -> Result<String, PnkError> {
-    to_json_string(&kit_ops::compile_profile_file(
-        runtime_toml,
-        out_profile_bin,
-        None,
-    )?)
-    .map(with_ok)
+    if std::fs::symlink_metadata(out_profile_bin)
+        .is_ok_and(|m| m.file_type().is_symlink())
+    {
+        return Err(PnkError::new(
+            "io",
+            "el profile.bin no se puede guardar sobre un enlace",
+        ));
+    }
+    // A un temporal hermano y rename con fsync: el vendor
+    // borra la salida antes de renombrar la suya y no hace
+    // fsync, así que morir en ese hueco dejaba sin profile.bin
+    // (o con uno truncado tras un corte) el que ya valía.
+    let padre = out_profile_bin
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(padre).map_err(|e| {
+        PnkError::new("io", format!("no se pudo preparar profile.bin: {e}"))
+    })?;
+    podar_temporales(padre, ".profile-bin-");
+    // Una sola lectura acotada sin seguir enlaces y compilación
+    // en memoria: el vendor escribía el temporal por ruta, y un
+    // temporal cambiado por un enlace entre crearlo y escribir
+    // hacía que profile.bin cayera sobre otro archivo (las
+    // claves del jugador, si el enlace apuntaba ahí).
+    let bytes = {
+        use std::io::Read;
+        let meta = std::fs::symlink_metadata(runtime_toml).map_err(|e| {
+            PnkError::new("io", format!("no se pudo leer el perfil: {e}"))
+        })?;
+        if !meta.is_file() || meta.len() > pnk_format::MAX_MANIFEST_BYTES as u64 {
+            return Err(PnkError::new(
+                "size",
+                "el perfil no es un archivo válido para compilar",
+            ));
+        }
+        // Sin seguir enlaces ni bloquear: symlink_metadata +
+        // File::open dejaba sustituirlo por un FIFO (cuelgue)
+        // o un enlace entre medias.
+        let mut archivo = crate::oldkit::abrir_sin_enlace(runtime_toml)
+            .map_err(|e| {
+                PnkError::new("io", format!("no se pudo leer el perfil: {e}"))
+            })?;
+        if !archivo.metadata().is_ok_and(|m| m.is_file()) {
+            return Err(PnkError::new(
+                "io",
+                "el perfil no es un archivo válido para compilar",
+            ));
+        }
+        let mut datos = Vec::new();
+        archivo
+            .by_ref()
+            .take(pnk_format::MAX_MANIFEST_BYTES as u64 + 1)
+            .read_to_end(&mut datos)
+            .map_err(|e| PnkError::new("io", format!("no se pudo leer el perfil: {e}")))?;
+        if datos.len() > pnk_format::MAX_MANIFEST_BYTES {
+            return Err(PnkError::new(
+                "size",
+                "el perfil pasa del tamaño admitido para compilar",
+            ));
+        }
+        datos
+    };
+    let runtime = pnk_profile::parse_runtime_toml(&bytes)?;
+    let baseline = runtime.metadata.baseline;
+    let bin = pnk_profile::compile_profile_bin(&runtime, baseline);
+    let hdr = pnk_profile::verify_profile_bin(&bin)
+        .map_err(|e| PnkError::new("profile", e.to_string()))?;
+    static SECUENCIA: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+    let mut temporal = None;
+    for _ in 0..16 {
+        let candidata = padre.join(format!(
+            ".profile-bin-{}-{}",
+            std::process::id(),
+            SECUENCIA.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        use std::io::Write;
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidata)
+        {
+            Ok(mut f) => {
+                // Por el descriptor ya abierto, nunca por ruta.
+                if let Err(e) = f.write_all(&bin).and_then(|()| f.sync_all()) {
+                    let _ = std::fs::remove_file(&candidata);
+                    return Err(PnkError::new(
+                        "io",
+                        format!("no se pudo preparar profile.bin: {e}"),
+                    ));
+                }
+                temporal = Some(candidata);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(PnkError::new(
+                    "io",
+                    format!("no se pudo preparar profile.bin: {e}"),
+                ));
+            }
+        }
+    }
+    let temporal = temporal.ok_or_else(|| {
+        PnkError::new("io", "no se pudo preparar profile.bin: sin nombre libre")
+    })?;
+    let identidad = identidad_temporal(&temporal);
+    let resultado = (|| -> Result<String, PnkError> {
+        // Por contenido tambien: escrito en el sitio (mismo
+        // inodo) renombraba un profile.bin no verificado.
+        let contenido_ok = crate::oldkit::abrir_sin_enlace(&temporal)
+            .and_then(|f| {
+                use std::io::Read;
+                let mut datos = Vec::new();
+                f.take(bin.len() as u64 + 1)
+                    .read_to_end(&mut datos)
+                    .map(|_| datos)
+            })
+            .is_ok_and(|datos| datos == bin);
+        if !temporal_intacto(&temporal, identidad) || !contenido_ok {
+            return Err(PnkError::new(
+                "io",
+                "profile.bin cambió mientras se compilaba: inténtalo otra vez",
+            ));
+        }
+        std::fs::rename(&temporal, out_profile_bin)
+            .map_err(|e| PnkError::new("io", format!("profile.bin: {e}")))?;
+        // Rename hecho: profile.bin nuevo ya está puesto y
+        // verificado; el fsync de la carpeta es durabilidad,
+        // no motivo para devolver error con lo nuevo en su
+        // sitio (el llamante reintentaba o lo daba por malo).
+        #[cfg(unix)]
+        {
+            if let Ok(dir) = std::fs::File::open(padre) {
+                let _ = dir.sync_all();
+            }
+        }
+        Ok(with_ok(
+            serde_json::json!({
+                "title_id": hdr.title_id,
+                "engine_preset": hdr.engine_preset,
+                "engine_baseline": baseline,
+                "bytes_written": bin.len(),
+                "rule_count": hdr.rule_count,
+                "option_count": hdr.option_count,
+            })
+            .to_string(),
+        ))
+    })();
+    if resultado.is_err() {
+        let _ = std::fs::remove_file(&temporal);
+    }
+    resultado
 }
 
 /// Qué cambia instalar el kit sobre el ya desempaquetado en
@@ -235,6 +666,7 @@ pub fn diff_kit_impact_files(
     current_pack_dir: &Path,
     policy: &TrustPolicy,
 ) -> Result<String, PnkError> {
+    trust::revisar_nombres_kit(&trust::read_kit(pnk_path)?)?;
     to_json_string(&kit_ops::diff_kit_impact_files(
         pnk_path,
         current_pack_dir,
@@ -245,8 +677,80 @@ pub fn diff_kit_impact_files(
 
 /// La diferencia bajo la confianza activa, como hacía el JNI del original.
 pub fn diferencia_kit(pnk_path: &Path, current_pack_dir: &Path) -> Result<String, PnkError> {
-    let policy = trust::policy_for_kit_file(pnk_path)?;
-    diff_kit_impact_files(pnk_path, current_pack_dir, &policy)
+    // Una sola lectura: la política salía del kit de antes y
+    // la diferencia se calculaba sobre el archivo de después
+    // si el kit se actualizaba entre medias (política de un
+    // juego aplicada a otro). La diferencia va sobre una
+    // copia temporal de los bytes ya leídos.
+    let bytes = trust::read_kit(pnk_path)?;
+    let policy = trust::policy_for_kit_bytes(&bytes);
+    let padre = std::env::temp_dir();
+    podar_temporales(&padre, ".pnk-diferencia-");
+    static SECUENCIA: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+    let mut copia = None;
+    for _ in 0..16 {
+        let candidata = padre.join(format!(
+            ".pnk-diferencia-{}-{}",
+            std::process::id(),
+            SECUENCIA.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        use std::io::Write;
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidata)
+        {
+            Ok(mut f) => {
+                if f.write_all(&bytes).is_err() {
+                    let _ = std::fs::remove_file(&candidata);
+                    return Err(PnkError::new(
+                        "io",
+                        "no se pudo preparar la comparación del kit",
+                    ));
+                }
+                copia = Some(candidata);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => {
+                return Err(PnkError::new(
+                    "io",
+                    "no se pudo preparar la comparación del kit",
+                ))
+            }
+        }
+    }
+    let copia = copia.ok_or_else(|| {
+        PnkError::new("io", "no se pudo preparar la comparación del kit")
+    })?;
+    let huella_copia = pnk_format::sha256_hex(&bytes);
+    // Los bytes ya están en la copia: soltarlos libera hasta
+    // 64 MB mientras el vendor compara.
+    drop(bytes);
+    let copia_identidad = identidad_temporal(&copia);
+    // catch_unwind propio, como instalar_kit: si la diferencia
+    // panica, la copia (hasta 64 MB en temp) no queda tirada;
+    // la poda la salta por ser de este proceso.
+    let resultado = std::panic::catch_unwind(
+        std::panic::AssertUnwindSafe(|| {
+            if temporal_intacto(&copia, copia_identidad)
+                && temporal_con_huella(&copia, &huella_copia)
+            {
+                diff_kit_impact_files(&copia, current_pack_dir, &policy)
+            } else {
+                Err(PnkError::new(
+                    "io",
+                    "el kit cambió mientras se comparaba: inténtalo otra vez",
+                ))
+            }
+        }),
+    );
+    let _ = std::fs::remove_file(&copia);
+    match resultado {
+        Ok(r) => r,
+        Err(panico) => std::panic::resume_unwind(panico),
+    }
 }
 
 /// La GPU bajo los nombres que usan los informes de prueba. En iOS el
@@ -258,25 +762,71 @@ fn gpu_metal_json(name: &str) -> String {
 
 /// Verifica y filtra un feed JSON contra una clave pública explícita o
 /// (si viene vacía) contra todas las claves de feed de confianza activas
-/// cargadas con `pnk_fijar_confianza`. Verificar el feed no descarga nada:
-/// el JSON ya lo trajo la app con permiso del jugador.
+/// cargadas con `pnk_fijar_confianza`. Una clave explícita solo vale si
+/// sigue entre las activas: pasarla a mano no resucita una clave
+/// revocada, caducada o nunca delegada. Verificar el feed no descarga
+/// nada: el JSON ya lo trajo la app con permiso del jugador.
 pub fn verify_and_filter_feed_trusted(
     feed_json: &str,
     sig_hex: &str,
     pubkey_hex: &str,
     installed_json: &str,
 ) -> String {
-    let trimmed = pubkey_hex.trim();
+    let trimmed = pubkey_hex.trim().to_ascii_lowercase();
     if !trimmed.is_empty() {
-        return verify_and_filter_feed_with_keys(
+        if !trust::active_feed_pubkeys_hex().contains(&trimmed) {
+            return serde_json::json!({
+                "ok": false,
+                "error": "la clave del feed no está entre las de confianza activas",
+                "signature_verified": false,
+                "channel": "",
+                "generated_at": "",
+                "entries": []
+            })
+            .to_string();
+        }
+        let respuesta = verify_and_filter_feed_with_keys(
             feed_json,
             sig_hex,
-            &[trimmed.to_string()],
+            &[trimmed.clone()],
             installed_json,
         );
+        // Como la rama sin clave: si la confianza cambió
+        // mientras se verificaba y la clave ya no está
+        // activa, el feed no vale con la de antes.
+        if !trust::active_feed_pubkeys_hex().contains(&trimmed) {
+            return serde_json::json!({
+                "ok": false,
+                "error": "la confianza del feed cambió mientras se verificaba: inténtalo otra vez",
+                "signature_verified": false,
+                "channel": "",
+                "generated_at": "",
+                "entries": []
+            })
+            .to_string();
+        }
+        return respuesta;
     }
-    let keys = trust::active_feed_pubkeys_hex();
-    verify_and_filter_feed_with_keys(feed_json, sig_hex, &keys, installed_json)
+    // Si la confianza cambia a mitad (revocación cargada
+    // mientras se verifica), el feed no vale con las claves
+    // de antes: se reverifica con las de ahora, una vez.
+    for _ in 0..2 {
+        let keys = trust::active_feed_pubkeys_hex();
+        let respuesta =
+            verify_and_filter_feed_with_keys(feed_json, sig_hex, &keys, installed_json);
+        if trust::active_feed_pubkeys_hex() == keys {
+            return respuesta;
+        }
+    }
+    serde_json::json!({
+        "ok": false,
+        "error": "la confianza del feed cambió mientras se verificaba: inténtalo otra vez",
+        "signature_verified": false,
+        "channel": "",
+        "generated_at": "",
+        "entries": []
+    })
+    .to_string()
 }
 
 fn verify_and_filter_feed_with_keys(
@@ -315,7 +865,7 @@ fn verify_and_filter_feed_with_keys(
             });
         }
         if let Some(err) = res.error {
-            last_err = err;
+            last_err = crate::ffi::sanear_texto_error(&err);
         }
     }
     serde_json::json!({
@@ -369,6 +919,10 @@ mod tests {
     fn answers_put_ok_first() {
         assert_eq!(with_ok("{}".into()), "{\"ok\":true}");
         assert_eq!(with_ok("{\"a\":1}".into()), "{\"ok\":true,\"a\":1}");
+        assert_eq!(
+            with_ok("{\"a\":1,\"ok\":false}".into()),
+            "{\"a\":1,\"ok\":false}"
+        );
     }
 
     #[test]
@@ -380,6 +934,186 @@ mod tests {
             missing_features(&["kit.options".into(), "kit.next".into()]),
             ["kit.next"]
         );
+    }
+
+    #[test]
+    fn clave_explicita_de_feed_fuera_de_confianza_no_verifica() {
+        // Una clave pasada a mano que no está entre las activas
+        // (revocada/caducada/nunca delegada) no da signature_verified.
+        let respuesta = verify_and_filter_feed_trusted(
+            "{}",
+            "00",
+            &"ab".repeat(32),
+            "{}",
+        );
+        let valor: serde_json::Value = serde_json::from_str(&respuesta).unwrap();
+        assert_eq!(valor["ok"], false);
+        assert_eq!(valor["signature_verified"], false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staging_enlace_se_retira_y_temporal_cambiado_no_vale() {
+        let dir = std::env::temp_dir().join(format!(
+            "pnk-staging-enlace-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("fuera")).unwrap();
+        std::os::unix::fs::symlink(
+            dir.join("fuera"),
+            dir.join(".pnk-install-123-1"),
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.join(".pnk-install-123-2")).unwrap();
+        retirar_staging_enlace(&dir);
+        assert!(!dir.join(".pnk-install-123-1").exists());
+        assert!(dir.join(".pnk-install-123-2").is_dir());
+
+        let temporal = dir.join(".profile-bin-1-0");
+        std::fs::write(&temporal, b"bin").unwrap();
+        let identidad = identidad_temporal(&temporal);
+        assert!(temporal_intacto(&temporal, identidad));
+        std::fs::remove_file(&temporal).unwrap();
+        std::os::unix::fs::symlink(dir.join("fuera"), &temporal).unwrap();
+        assert!(!temporal_intacto(&temporal, identidad));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn instalar_y_compilar_rechazan_destino_enlace() {
+        let dir = std::env::temp_dir().join(format!(
+            "pnk-destino-enlace-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("real")).unwrap();
+        std::os::unix::fs::symlink(dir.join("real"), dir.join("enlace"))
+            .unwrap();
+        std::fs::write(dir.join("real/profile.bin"), b"antes").unwrap();
+        std::os::unix::fs::symlink(
+            dir.join("real/profile.bin"),
+            dir.join("profile.bin"),
+        )
+        .unwrap();
+        assert_eq!(
+            instalar_kit(
+                Path::new("no/such.pnk"),
+                &dir.join("enlace"),
+                true,
+            )
+            .unwrap_err()
+            .code,
+            "io"
+        );
+        assert_eq!(
+            compile_profile_file(
+                Path::new("no/runtime.toml"),
+                &dir.join("profile.bin"),
+            )
+            .unwrap_err()
+            .code,
+            "io"
+        );
+        assert_eq!(
+            std::fs::read(dir.join("real/profile.bin")).unwrap(),
+            b"antes"
+        );
+        // Instalar de verdad un kit sin firmar con el sí: la
+        // ficha del probe trae `needs`, no `missing` (eso lo
+        // añade verificar_kit), y leer `missing` aquí rechazaba
+        // toda instalación como «respuesta sin missing legible»
+        // (r49).
+        let viejo = dir.join("viejo");
+        let id = "0100000000010000";
+        for (rel, texto) in [
+            (
+                "kit.tsv",
+                format!("format\t1\ntitle_id\t{id}\nversion\t1.2.3\n"),
+            ),
+            (
+                &format!("dm/games/{id}/game.tsv"),
+                format!(
+                    "title_id\t{id}\nname\tJuego\npackage\ttest\n\
+                     baseline\t2\nbuild\t0\t1.0.0\tmain=aa11\n"
+                ),
+            ),
+            (&format!("dm/games/{id}/shader_map.tsv"), "a\tb\n".into()),
+        ] {
+            let ruta = viejo.join(rel);
+            std::fs::create_dir_all(ruta.parent().unwrap()).unwrap();
+            std::fs::write(ruta, texto).unwrap();
+        }
+        let pnk = dir.join("kit.pnk");
+        crate::oldkit::pnk_from_folder(&viejo, &pnk).unwrap();
+        let destino = dir.join("instalado");
+        let respuesta = instalar_kit(&pnk, &destino, true).unwrap();
+        assert!(respuesta.contains("\"ok\":true"), "{respuesta}");
+        assert!(destino.join("profile/game.tsv").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn podar_temporales_solo_viejos_de_otro_proceso() {
+        let dir = std::env::temp_dir().join(format!(
+            "pnk-poda-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let vieja = dir.join(".pnk-copia-999999-0");
+        let reciente = dir.join(".pnk-copia-999998-0");
+        let nuestra = dir.join(format!(".pnk-copia-{}-0", std::process::id()));
+        for f in [&vieja, &reciente, &nuestra] {
+            std::fs::write(f, b"x").unwrap();
+        }
+        for f in [&vieja, &nuestra] {
+            std::process::Command::new("touch")
+                .args(["-t", "202001010000"])
+                .arg(f)
+                .status()
+                .unwrap();
+        }
+        podar_temporales(&dir, ".pnk-copia-");
+        assert!(!vieja.exists());
+        assert!(reciente.exists());
+        assert!(nuestra.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn podar_staging_vendor_solo_carpetas_viejas_de_otro_proceso() {
+        let dir = std::env::temp_dir().join(format!(
+            "pnk-poda-staging-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let vieja = dir.join(".pnk-install-999999-0");
+        let bak_vieja = dir.join(".pnk-bak-999999-0");
+        let reciente = dir.join(".pnk-install-999998-0");
+        let nuestra = dir.join(format!(
+            ".pnk-bak-{}-0",
+            std::process::id()
+        ));
+        for d in [&vieja, &bak_vieja, &reciente, &nuestra] {
+            std::fs::create_dir_all(d).unwrap();
+            std::fs::write(d.join("kit.bin"), b"x").unwrap();
+        }
+        for d in [&vieja, &bak_vieja, &nuestra] {
+            std::process::Command::new("touch")
+                .args(["-t", "202001010000"])
+                .arg(d)
+                .status()
+                .unwrap();
+        }
+        podar_staging_vendor(&dir);
+        assert!(!vieja.exists());
+        assert!(!bak_vieja.exists());
+        assert!(reciente.exists());
+        assert!(nuestra.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

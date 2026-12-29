@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import UIKit
 
@@ -95,23 +96,87 @@ enum MiiCharInfo {
     static let maxMiis = 100
 
     static func nombreLimpio(_ texto: String) -> String {
-        var t = texto.unicodeScalars.map {
-            CharacterSet.controlCharacters.contains($0)
-                ? " " : String($0)
-        }.joined().trimmingCharacters(in: .whitespaces)
-        if t.isEmpty { t = "Mii" }
-        // 10 caracteres y 10 unidades UTF-16: un emoji cuenta
-        // dos y cortarlo a 10 grafemas partía el par
-        // sustituto en el CharInfo.
-        var salida = ""
+        // Por escalares y unidades UTF-16, como
+        // MiiStore.cleanName (trim() de Java y corte a 10
+        // unidades, sin recortar tras cortar): por grafemas
+        // un « \u{301}x» conservaba el espacio inicial que
+        // allí se recorta, y dos emoji con ZWJ se cortaban
+        // al primero entero donde allí entran 10 unidades.
+        // Invisibles/bidi y controles a espacio antes, como
+        // antes: un nombre solo BOM/ZWJ quedaba en el
+        // CharInfo y en la lista se pintaba vacío o como
+        // otro. Solo el principio útil: transformar un
+        // nombre guardado enorme entero colgaba cada lista.
+        var t = ""
         var unidades = 0
-        for caracter in t {
-            let n = String(caracter).utf16.count
-            if salida.count >= 10 || unidades + n > 10 { break }
-            salida.append(caracter)
-            unidades += n
+        var examinados = 0
+        var excede = false
+        for escalar in texto.unicodeScalars {
+            examinados += 1
+            if examinados > 8192 { break }
+            let esEspacio = escalar.value <= 0x20
+                || CharacterSet.controlCharacters
+                    .contains(escalar)
+                || ModsYTrucosAplicados.esInvisible(escalar)
+            if t.isEmpty, esEspacio { continue }
+            t += esEspacio ? " " : String(escalar)
+            unidades += escalar.value > 0xFFFF ? 2 : 1
+            if unidades > 10 { excede = true; break }
+        }
+        if !excede { t = ModKits.recortarJava(t) }
+        if t.isEmpty { t = "Mii" }
+        var salida = ""
+        var puestas = 0
+        for escalar in t.unicodeScalars {
+            let n = escalar.value > 0xFFFF ? 2 : 1
+            if puestas + n > 10 { break }
+            salida += String(escalar)
+            puestas += n
         }
         return salida.isEmpty ? "Mii" : salida
+    }
+
+    /// Nombre de un duplicado (MiiStore.copyName): el
+    /// nombre y « 2», recortado para que el 2 quepa en
+    /// las 10 unidades del CharInfo (r62).
+    static func nombreCopia(_ nombre: String) -> String {
+        var base = nombreLimpio(nombre)
+        while base.utf16.count > 8 {
+            base.removeLast()
+        }
+        return nombreLimpio(base + " 2")
+    }
+
+    /// Aleatorio como MiiStore.random: campos de cara al
+    /// azar en su rango, colores clásicos, altura y
+    /// complexión cerca del centro; nombre e ID quedan
+    /// los del Mii editado (r62).
+    static func aleatorizar(_ mii: inout Mii) {
+        let defecto = Int.random(in: 0...5)
+        var nuevo = nuevo(nombre: mii.nombre, defecto: defecto)
+        for clave in ["gender", "favorite_color",
+                      "faceline_type", "faceline_color",
+                      "hair_type", "hair_flip", "eye_type",
+                      "eyebrow_type", "nose_type",
+                      "mouth_type"] {
+            if let campo = campos.first(where: {
+                $0.clave == clave
+            }) {
+                nuevo.campos[clave] = Int.random(
+                    in: campo.minimo...campo.maximo)
+            }
+        }
+        let pelo = Int.random(in: 0...7)
+        nuevo.campos["hair_color"] = pelo
+        nuevo.campos["eyebrow_color"] = pelo
+        nuevo.campos["eye_color"] = 8 + Int.random(in: 0...5)
+        nuevo.campos["height"] = 32 + Int.random(in: 0...63)
+        nuevo.campos["build"] = 32 + Int.random(in: 0...63)
+        nuevo.id = mii.id
+        nuevo.createID = mii.createID
+        nuevo.origen = mii.origen
+        sincronizarVistaPrevia(&nuevo)
+        mii = nuevo
     }
 
     static func createIDNuevo() -> String {
@@ -122,13 +187,18 @@ enum MiiCharInfo {
     }
 
     static func hex(_ bytes: [UInt8]) -> String {
-        bytes.map { String(format: "%02x", $0) }.joined()
+        ModKits.hexMinusculas(bytes)
     }
 
     static func bytesHex(_ texto: String) -> [UInt8]? {
+        // Tope antes de copiar (r86): lowercased()
+        // de un texto guardado de megas se copiaba
+        // entero para rechazarlo después; el uso
+        // real es el create ID de 32.
+        guard texto.utf8.count <= 4096 else { return nil }
         let limpio = texto.lowercased()
         guard limpio.count % 2 == 0,
-              limpio.allSatisfy({ $0.isHexDigit }) else { return nil }
+              limpio.allSatisfy({ $0.isASCII && $0.isHexDigit }) else { return nil }
         var salida: [UInt8] = []
         var i = limpio.startIndex
         while i < limpio.endIndex {
@@ -139,6 +209,83 @@ enum MiiCharInfo {
         }
         return salida
     }
+
+    /// Mii dueño de un amiibo para un usuario sin Mii: el
+    /// create ID sale del ID del usuario, estable entre
+    /// colocaciones. Sin él, `charInfo` inventaba uno
+    /// aleatorio en cada colocación y el juego veía un
+    /// dueño distinto cada vez (los datos guardados en el
+    /// amiibo quedaban de otro).
+    static func dueno(nombre: String, usuarioID: String?) -> Mii {
+        var mii = nuevo(nombre: nombre)
+        // Longitud antes de transformar (r87): un ID
+        // guardado de megas se copiaba dos veces
+        // —quitar guiones y bajar a minúsculas— en
+        // cada colocación antes de descubrir que no
+        // era UUID; la semilla de abajo ya acotaba.
+        let hex32 = (usuarioID?.utf8.count ?? 0) <= 36
+            ? (usuarioID ?? "")
+                .replacingOccurrences(of: "-", with: "")
+                .lowercased()
+            : ""
+        if hex32.count == 32,
+           hex32.allSatisfy({ $0.isASCII && $0.isHexDigit }),
+           hex32 != String(repeating: "0", count: 32) {
+            mii.createID = hex32
+        } else {
+            // Sin usuario o con un ID guardado que no es
+            // UUID (datos viejos/tocados): el aleatorio de
+            // `nuevo` cambiaba en cada colocación, el mismo
+            // fallo que el dueño estable venía a cerrar.
+            // Derivado del ID (o del nombre si no hay
+            // usuario): siempre el mismo dueño.
+            // Acotada (r85): un nombre guardado de megas
+            // se copiaba a Data y se hasheaba entero en
+            // cada colocación.
+            let semilla = "peanuts-mii-dueno\0"
+                + textoAcotado(usuarioID ?? nombre,
+                               maximo: 1024)
+            var bytes = Array(SHA256.hash(
+                data: Data(semilla.utf8)).prefix(16))
+            bytes[6] = (bytes[6] & 0x0F) | 0x40
+            bytes[8] = (bytes[8] & 0x3F) | 0x80
+            mii.createID = hex(bytes)
+        }
+        return mii
+    }
+
+    /// Colores favoritos del CharInfo (favorite_color
+    /// 0–11, MiiLook.FAVORITE_COLOR del original), en su
+    /// orden. El selector usaba los 8 fondos de avatar de
+    /// usuario y su índice como favorite_color: «Azul»
+    /// escribía 0 (rojo) y «Rosa» 2 (amarillo).
+    static let coloresFavoritos: [String] = [
+        "Rojo", "Naranja", "Amarillo", "Verde claro", "Verde",
+        "Azul", "Azul claro", "Rosa", "Morado", "Marrón",
+        "Blanco", "Negro",
+    ]
+
+    /// Piel de la vista previa → faceline_color, por la
+    /// tabla FACELINE_COLOR (no es monótona: 6 es clara y
+    /// 2 es morena; el mapa anterior 0/2/4/6/8 hacía que
+    /// «Morena» escribiera una piel clara en el juego).
+    static let pielACampo: [String: Int] = [
+        "Muy clara": 0, "Clara": 7, "Media": 2,
+        "Morena": 8, "Oscura": 9,
+    ]
+
+    /// Color de pelo de la vista previa → hair_color, por
+    /// COMMON_COLOR (antes Rubio=3 era castaño, Rojo=1
+    /// marrón oscuro y Gris=7 rubio).
+    static let peloACampo: [String: Int] = [
+        "Negro": 8, "Castaño": 6, "Rubio": 7,
+        "Rojo": 15, "Gris": 9,
+        // El selector ofrece Azul y Rosa: sin índice, la
+        // vista previa cambiaba y el CharInfo se quedaba
+        // con el color anterior (el juego veía otro pelo
+        // y al tocar otro campo la previa volvía sola).
+        "Azul": 50, "Rosa": 35,
+    ]
 
     /// Un Mii nuevo desde uno por defecto, con create ID nuevo.
     static func nuevo(nombre: String, defecto: Int = 0) -> Mii {
@@ -155,12 +302,46 @@ enum MiiCharInfo {
     /// Que un Mii guardado por la versión anterior (solo opciones de
     /// la vista previa) gane su CharInfo sin perder su cara.
     static func asegurarCharInfo(_ mii: inout Mii) {
-        // Hex de verdad: un create ID guardado con tab o
-        // salto inyectaba líneas en miis.tsv y en el CharInfo
-        // salía el ID a cero.
-        if mii.createID.count != 32
-            || !mii.createID.allSatisfy({ $0.isHexDigit }) {
-            mii.createID = createIDNuevo()
+        // Hex ASCII de verdad: un create ID guardado con
+        // tab o salto inyectaba líneas en miis.tsv, uno de
+        // ancho completo pasaba isHexDigit y en el CharInfo
+        // salía el ID a cero, y el de ceros no es un Mii.
+        // Y estable, no aleatorio: guardarBase y charInfo
+        // aseguran sobre una copia que no se persiste, así
+        // que un Mii viejo sin create ID (o con uno malo)
+        // estrenaba identidad en la base del motor en cada
+        // guardado hasta que el editor lo tocaba. Sale de
+        // su id de app (UUID) o de su huella, como el dueño
+        // de amiibo: siempre el mismo.
+        // Longitud en bytes primero (r87): contar
+        // grafemas y recorrer un create ID guardado
+        // de megas, y copiar el id entero dos veces
+        // para descubrir que no era UUID, en cada
+        // guardado/colocación. Un create ID válido
+        // son 32 bytes hex ASCII; un UUID, 36.
+        if mii.createID.utf8.count != 32
+            || !mii.createID.allSatisfy({ $0.isASCII && $0.isHexDigit })
+            || mii.createID.allSatisfy({ $0 == "0" }) {
+            let hex32 = mii.id.utf8.count <= 36
+                ? mii.id
+                    .replacingOccurrences(of: "-", with: "")
+                    .lowercased()
+                : ""
+            if hex32.count == 32,
+               hex32.allSatisfy({ $0.isASCII && $0.isHexDigit }),
+               !hex32.allSatisfy({ $0 == "0" }) {
+                mii.createID = hex32
+            } else {
+                let semilla = "peanuts-mii-create\0"
+                    + textoAcotado(mii.id, maximo: 128)
+                    + "\0"
+                    + textoAcotado(mii.nombre, maximo: 1024)
+                var bytes = Array(SHA256.hash(
+                    data: Data(semilla.utf8)).prefix(16))
+                bytes[6] = (bytes[6] & 0x0F) | 0x40
+                bytes[8] = (bytes[8] & 0x3F) | 0x80
+                mii.createID = hex(bytes)
+            }
         } else {
             mii.createID = mii.createID.lowercased()
         }
@@ -173,13 +354,17 @@ enum MiiCharInfo {
             for (i, campo) in campos.enumerated() {
                 mii.campos[campo.clave] = d[i]
             }
-            mii.campos["faceline_color"] = ["Muy clara": 0, "Clara": 2,
-                "Media": 4, "Morena": 6, "Oscura": 8][mii.piel] ?? 2
-            mii.campos["hair_color"] = ["Negro": 8, "Castaño": 6,
-                "Rubio": 3, "Rojo": 1, "Gris": 7][mii.peloColor] ?? 8
+            mii.campos["faceline_color"] = pielACampo[mii.piel] ?? 7
+            mii.campos["hair_color"] = peloACampo[mii.peloColor] ?? 8
             mii.campos["eyebrow_color"] = mii.campos["hair_color"]
-            mii.campos["height"] = Int(mii.altura * 127)
-            mii.campos["build"] = Int(mii.complexion * 127)
+            // Redondeando, como el editor y el defecto de
+            // consola (64): truncar dejaba la altura 0,5
+            // en 63 al crear el CharInfo y en 64 al tocar
+            // el deslizador sin moverlo (r59).
+            mii.campos["height"] =
+                Int((mii.altura * 127).rounded())
+            mii.campos["build"] =
+                Int((mii.complexion * 127).rounded())
             if mii.gafas != "Sin gafas" { mii.campos["glass_type"] = 1 }
             if mii.barba != "Sin barba" { mii.campos["beard_type"] = 1 }
         }
@@ -195,8 +380,25 @@ enum MiiCharInfo {
     /// La vista previa sigue al CharInfo en lo que sabe dibujar.
     static func sincronizarVistaPrevia(_ mii: inout Mii) {
         if let piel = mii.campos["faceline_color"] {
-            mii.piel = piel <= 1 ? "Muy clara" : piel <= 3 ? "Clara"
-                : piel <= 5 ? "Media" : piel <= 7 ? "Morena" : "Oscura"
+            // Por FACELINE_COLOR, no por rangos: 3 y 6 son
+            // claras aunque van tras valores morenos.
+            mii.piel = [0: "Muy clara", 6: "Muy clara",
+                        3: "Clara", 7: "Clara", 1: "Clara",
+                        2: "Media", 4: "Morena", 8: "Morena",
+                        5: "Oscura", 9: "Oscura"][piel] ?? "Clara"
+        }
+        // Pelo y favorito también siguen al CharInfo: sin
+        // esto un Mii importado se dibujaba con el pelo y
+        // el favorito por defecto y el selector enseñaba
+        // un valor que no era el suyo (tocarlo lo pisaba).
+        if let pelo = mii.campos["hair_color"],
+           let nombre = peloACampo.first(
+               where: { $0.value == pelo })?.key {
+            mii.peloColor = nombre
+        }
+        if let favorito = mii.campos["favorite_color"],
+           coloresFavoritos.indices.contains(favorito) {
+            mii.colorFavorito = coloresFavoritos[favorito]
         }
         if let altura = mii.campos["height"] {
             mii.altura = Double(altura) / 127
@@ -224,6 +426,20 @@ enum MiiCharInfo {
     static func charInfo(de mii: Mii) -> [UInt8] {
         var copia = mii
         asegurarCharInfo(&copia)
+        return charInfoAsegurado(de: copia)
+    }
+
+    /// Como charInfo con el Mii ya asegurado
+    /// (r95): guardarBase aseguraba su copia
+    /// y charInfo la copiaba y aseguraba otra
+    /// vez por Mii. asegurarCharInfo es
+    /// idempotente tras la primera pasada
+    /// (create ID válido en minúsculas,
+    /// altura/complexión acotadas, campos
+    /// completos y acotados), así que los
+    /// bytes son los mismos.
+    private static func charInfoAsegurado(
+        de copia: Mii) -> [UInt8] {
         var b = [UInt8](repeating: 0, count: 0x58)
         if let id = bytesHex(copia.createID), id.count == 16 {
             b.replaceSubrange(0..<16, with: id)
@@ -252,40 +468,206 @@ enum MiiCharInfo {
     /// Lee un archivo elegido: zip con MiiDatabase.dat, la base NFDB,
     /// un StoreData o un CharInfo. Nada más se acepta como Mii.
     static func leer(_ datos: Data) -> Encontrados {
-        let b = [UInt8](datos)
-        if b.count >= 4, b[0] == 0x50, b[1] == 0x4B, b[2] == 3, b[3] == 4 {
+        // Sin copiar a [UInt8] antes del tope: un archivo
+        // de decenas de MiB se duplicaba en memoria solo
+        // para rechazarlo por grande.
+        let magia = [UInt8](datos.prefix(4))
+        if magia == [0x50, 0x4B, 0x03, 0x04] {
             return deZip(datos)
         }
         guard datos.count <= 1 << 20 else {
             return Encontrados(miis: [], queEs: "demasiado grande")
         }
-        return analizar(b)
+        return analizar([UInt8](datos))
     }
 
     private static func deZip(_ datos: Data) -> Encontrados {
-        guard let entradas = try? ZipPnc.leer(datos) else {
-            return Encontrados(miis: [], queEs: "un zip que no se puede leer")
+        // Solo se infla MiiDatabase.dat, como el
+        // ZipInputStream del original: inflar el zip
+        // entero con tope de 16 MiB y 1.025 entradas
+        // rechazaba la exportación de datos de usuario
+        // de otro emulador en cuanto pasaba de ahí, y
+        // esa es justo la que trae la base. Se recorre
+        // el directorio central y solo la candidata
+        // (0x1A98 bytes exactos, como allí: una de otro
+        // tamaño no es la base y no tapa a la buena) se
+        // descomprime, con su CRC comprobado.
+        // Sin duplicar a [UInt8] (r91): el archivo
+        // elegido admite 20 MiB y se copiaba entero
+        // solo para recorrer el directorio central
+        // e inflar una base de 0x1A98 bytes. Data se
+        // indexa desde su startIndex, que en una
+        // porción no es cero.
+        let b = datos
+        func byte(_ en: Int) -> UInt8 { b[b.startIndex + en] }
+        func u16(_ en: Int) -> Int {
+            Int(byte(en)) | Int(byte(en + 1)) << 8
+        }
+        func u32(_ en: Int) -> Int {
+            Int(byte(en)) | Int(byte(en + 1)) << 8
+                | Int(byte(en + 2)) << 16
+                | Int(byte(en + 3)) << 24
+        }
+        guard b.count >= 22 else {
+            return Encontrados(miis: [],
+                               queEs: "un zip que no se puede leer")
+        }
+        var fin: Int?
+        var cursor = b.count - 22
+        let desde = max(0, b.count - 22 - 65535)
+        while cursor >= desde {
+            if u32(cursor) == 0x0605_4B50,
+               cursor + 22 + u16(cursor + 20) == b.count {
+                fin = cursor
+                break
+            }
+            cursor -= 1
+        }
+        guard let fin,
+              u16(fin + 4) == 0, u16(fin + 6) == 0,
+              u32(fin + 12) != 0xFFFF_FFFF,
+              u32(fin + 16) != 0xFFFF_FFFF
+        else {
+            return Encontrados(miis: [],
+                               queEs: "un zip que no se puede leer")
+        }
+        let entradas = u16(fin + 10)
+        let centralEn = u32(fin + 16)
+        let centralBytes = u32(fin + 12)
+        guard centralEn + centralBytes == fin else {
+            return Encontrados(miis: [],
+                               queEs: "un zip que no se puede leer")
         }
         var mejor: Data?
         var mejorEnPartida = false
         var ambiguo = false
-        for entrada in entradas {
-            let nombre = entrada.nombre.replacingOccurrences(
+        var intentos = 0
+        var en = centralEn
+        for _ in 0..<entradas {
+            guard en + 46 <= fin, u32(en) == 0x0201_4B50
+            else {
+                return Encontrados(
+                    miis: [], queEs: "un zip que no se puede leer")
+            }
+            let nombreLargo = u16(en + 28)
+            let extraLargo = u16(en + 30)
+            let comentarioLargo = u16(en + 32)
+            guard en + 46 + nombreLargo + extraLargo
+                    + comentarioLargo <= fin
+            else {
+                return Encontrados(
+                    miis: [], queEs: "un zip que no se puede leer")
+            }
+            defer { en += 46 + nombreLargo + extraLargo
+                + comentarioLargo }
+            guard nombreLargo <= 1024,
+                  u32(en + 24) == 0x1A98,
+                  // Comprimido acotado como en datosEnZip:
+                  // una base de 0x1A98 no comprime a megas,
+                  // y sin tope 128 candidatas al mismo
+                  // local de ~19 MiB copiaban ~4,8 GiB
+                  // (crudo y su [UInt8] al inflar) en el
+                  // hilo principal antes de rechazarlas
+                  // por tamaño/CRC (r69).
+                  u32(en + 20) <= 0x1A98 + (64 << 10),
+                  u32(en + 42) != 0xFFFF_FFFF,
+                  u32(en + 42) != 0xFFFF_FFFF,
+                  u16(en + 34) == 0,
+                  u16(en + 8) & 0x01 == 0,
+                  [0, 8].contains(u16(en + 10))
+            else { continue }
+            // Nombre con reemplazo, como el
+            // ZipInputStream del original: una carpeta
+            // con un byte Latin-1 («caf\xE9/…») tumbaba
+            // la candidata entera y la base no se
+            // importaba, aunque MiiDatabase.dat se lee
+            // igual. La igualdad local/central sigue
+            // siendo de bytes, abajo.
+            let nombreCrudo = String(
+                decoding: b[(b.startIndex + en + 46)
+                            ..<(b.startIndex + en + 46
+                                + nombreLargo)],
+                as: UTF8.self)
+            let nombre = nombreCrudo.replacingOccurrences(
                 of: "\\", with: "/").lowercased()
             // Nombre exacto: «fakemiidatabase.dat» no es la base.
             guard nombre == "miidatabase.dat"
-                    || nombre.hasSuffix("/miidatabase.dat"),
-                  entrada.datos.count <= 1 << 20 else { continue }
+                    || nombre.hasSuffix("/miidatabase.dat")
+            else { continue }
             let enPartida = nombre.contains("/8000000000000030/")
                 || nombre.hasPrefix("8000000000000030/")
+            // La de la partida manda; entre iguales, dos
+            // bases distintas no se eligen en silencio.
+            if mejor != nil, mejorEnPartida, !enPartida {
+                continue
+            }
+            // Su cabecera local tiene que ser esta entrada.
+            let local = u32(en + 42)
+            guard local + 30 <= centralEn,
+                  u32(local) == 0x0403_4B50,
+                  u16(local + 8) == u16(en + 10),
+                  u16(local + 6) & 0x01 == 0
+            else { continue }
+            let inicioDatos = local + 30 + u16(local + 26)
+                + u16(local + 28)
+            let comprimido = u32(en + 20)
+            // Largo local igual antes de copiar (r91):
+            // el nombre local puede medir 64 KiB y se
+            // copiaba entero por candidata —antes del
+            // tope de intentos— para compararlo con
+            // uno central de ≤1.024 bytes.
+            guard inicioDatos + comprimido <= centralEn,
+                  u16(local + 26) == nombreLargo,
+                  // Rebanadas de Data, sin copiar
+                  // a [UInt8] (r95).
+                  b[(b.startIndex + local + 30)
+                    ..<(b.startIndex + local + 30
+                        + nombreLargo)]
+                      == b[(b.startIndex + en + 46)
+                           ..<(b.startIndex + en + 46
+                               + nombreLargo)]
+            else { continue }
+            // Trabajo intentado acotado, como datosEnZip
+            // (r62): 65.535 candidatas del mismo nombre
+            // apuntando al mismo deflate (zip de ~4 MiB)
+            // inflaban y hasheaban 446 MiB en el hilo
+            // principal antes de declarar ambiguo. Pasado
+            // el tope se rechaza entero, no se elige una
+            // a medias; una exportación real trae unas
+            // pocas bases (una por usuario).
+            intentos += 1
+            guard intentos <= 128 else {
+                return Encontrados(
+                    miis: [],
+                    queEs: "un zip con demasiadas bases de Miis")
+            }
+            let crudo = Data(
+                b[(b.startIndex + inicioDatos)
+                  ..<(b.startIndex + inicioDatos
+                      + comprimido)])
+            let contenido: Data?
+            if u16(en + 10) == 0 {
+                contenido = crudo
+            } else {
+                contenido = try? Inflar.descomprimir(
+                    crudo, maximo: 0x1A98)
+            }
+            guard let contenido, contenido.count == 0x1A98,
+                  ZipPnc.crc32(contenido)
+                      == UInt32(u32(en + 16))
+            else { continue }
             if mejor == nil || (enPartida && !mejorEnPartida) {
-                mejor = entrada.datos
+                mejor = contenido
                 mejorEnPartida = enPartida
                 ambiguo = false
             } else if enPartida == mejorEnPartida,
-                      entrada.datos != mejor {
+                      contenido != mejor {
                 ambiguo = true
             }
+        }
+        guard en == fin else {
+            return Encontrados(miis: [],
+                               queEs: "un zip que no se puede leer")
         }
         if ambiguo {
             return Encontrados(
@@ -397,11 +779,44 @@ enum MiiCharInfo {
     /// Los que entran: create ID nuevo para ti y sitio bajo el tope;
     /// uno que ya tienes se salta, no se reemplaza.
     static func nuevos(mios: [Mii], encontrados: [Mii]) -> [Mii] {
-        var vistos = Set(mios.map { $0.createID.lowercased() })
+        // Clave acotada (r89): un create ID guardado
+        // de megas se bajaba a minúsculas entero y
+        // quedaba retenido en el conjunto en cada
+        // importación, aunque nunca casa con el
+        // hex32 de un Mii importado; el absurdo se
+        // resume por huella, sin copiarlo ni
+        // retenerlo, y dos absurdos iguales siguen
+        // contando como el mismo.
+        func clave(_ createID: String) -> String {
+            if createID.utf8.count <= 64 {
+                return createID.lowercased()
+            }
+            // Hash por trozos (r94): map creaba el
+            // array de megas entero antes de
+            // hashear. Mismos bytes en minúsculas
+            // ASCII.
+            var hash = SHA256()
+            var trozo: [UInt8] = []
+            trozo.reserveCapacity(8192)
+            for byte in createID.utf8 {
+                trozo.append(byte >= 65 && byte <= 90
+                    ? byte + 32 : byte)
+                if trozo.count == 8192 {
+                    hash.update(data: Data(trozo))
+                    trozo.removeAll(keepingCapacity: true)
+                }
+            }
+            if !trozo.isEmpty {
+                hash.update(data: Data(trozo))
+            }
+            return "sha256:"
+                + ModKits.hexMinusculas(hash.finalize())
+        }
+        var vistos = Set(mios.map { clave($0.createID) })
         var salida: [Mii] = []
         for mii in encontrados {
             if mios.count + salida.count >= maxMiis { break }
-            if vistos.insert(mii.createID.lowercased()).inserted {
+            if vistos.insert(clave(mii.createID)).inserted {
                 salida.append(mii)
             }
         }
@@ -415,8 +830,20 @@ enum MiiCharInfo {
             for: .applicationSupportDirectory, in: .userDomainMask).first
         else { return nil }
         let carpeta = base.appendingPathComponent("mii", isDirectory: true)
+        // Como enlace, miis.tsv/database.bin se escribían
+        // en la carpeta apuntada y DM_MII_DB apuntaba ahí;
+        // y crear antes de mirar hacía nacer el destino
+        // de un enlace colgante fuera de su sitio.
+        guard !PartidasJuegoView.esEnlace(carpeta) else { return nil }
         try? FileManager.default.createDirectory(
             at: carpeta, withIntermediateDirectories: true)
+        // Carpeta de verdad, no un archivo en su sitio:
+        // guardarBase escribía miis.tsv «dentro» del
+        // archivo y fallaba sin decir dónde.
+        guard !PartidasJuegoView.esEnlace(carpeta),
+              (try? carpeta.resourceValues(
+                  forKeys: [.isDirectoryKey]))?.isDirectory == true
+        else { return nil }
         return carpeta
     }
 
@@ -433,7 +860,12 @@ enum MiiCharInfo {
         base.append(Data([UInt8(cuenta & 0xFF), UInt8(cuenta >> 8),
                           UInt8(cuenta >> 16), UInt8(cuenta >> 24)]))
         var createIDs: Set<String> = []
-        for mii in miis.prefix(maxMiis) {
+        // El tope es de Miis que salen, no de filas
+        // miradas: con duplicados entre los primeros 100
+        // de un estado viejo, un Mii único en la fila 101
+        // quedaba fuera aunque la base llevara menos.
+        for mii in miis {
+            if lineas.count >= maxMiis { break }
             var copia = mii
             asegurarCharInfo(&copia)
             guard createIDs.insert(copia.createID).inserted
@@ -442,7 +874,8 @@ enum MiiCharInfo {
                 "\($0.clave)=\(copia.campos[$0.clave] ?? $0.minimo)"
             }.joined(separator: ",")
             lineas.append("\(copia.createID)\t\(nombreLimpio(copia.nombre))\t\(valores)")
-            base.append(Data(charInfo(de: copia)))
+            base.append(Data(
+                charInfoAsegurado(de: copia)))
         }
         // La cuenta de la cabecera es la de las líneas que
         // salen (sin duplicados), no la de la lista.
@@ -450,17 +883,46 @@ enum MiiCharInfo {
         base.replaceSubrange(8..<12, with: Data([
             UInt8(cuentaReal & 0xFF), UInt8(cuentaReal >> 8),
             UInt8(cuentaReal >> 16), UInt8(cuentaReal >> 24)]))
-        // Sin fingir: si una escritura falla, nil y la base
-        // vieja no se presenta como la nueva.
+        // Sin fingir y sin mezclar: si la segunda escritura
+        // falla, miis.tsv nuevo con database.bin viejo dejaba
+        // al motor leyendo otra lista que la pantalla. Se
+        // guarda lo anterior y se repone al fallar.
+        let urlTsv = carpeta.appendingPathComponent("miis.tsv")
+        let destino = carpeta.appendingPathComponent("database.bin")
+        // Acotados: la base de verdad son 100 Miis; un
+        // archivo enorme puesto ahí se cargaba entero en
+        // cada cambio de la lista solo para poder reponerlo.
+        let tsvAnterior = urlTsv.datosSiNoPasaDe(1 << 20)
+        let binAnterior = destino.datosSiNoPasaDe(1 << 20)
+        // Si un archivo anterior existe pero no se pudo leer
+        // entero (enorme o ilegible), no hay rollback posible:
+        // escribir encima y fallar en el segundo borraba el
+        // anterior en el rollback (nil se leía como «no había»)
+        // o dejaba la pareja mezclada. Sin tocar nada y nil,
+        // como cualquier otro fallo de guardado.
+        let fm = FileManager.default
+        guard (tsvAnterior != nil
+               || !fm.fileExists(atPath: urlTsv.path)),
+              (binAnterior != nil
+               || !fm.fileExists(atPath: destino.path))
+        else { return nil }
         do {
             try (lineas.joined(separator: "\n")
                  + (lineas.isEmpty ? "" : "\n"))
-                .write(to: carpeta.appendingPathComponent("miis.tsv"),
-                       atomically: true, encoding: .utf8)
-            let destino = carpeta.appendingPathComponent("database.bin")
+                .write(to: urlTsv, atomically: true, encoding: .utf8)
             try base.write(to: destino, options: .atomic)
             return destino
         } catch {
+            if let tsvAnterior {
+                try? tsvAnterior.write(to: urlTsv, options: .atomic)
+            } else {
+                try? FileManager.default.removeItem(at: urlTsv)
+            }
+            if let binAnterior {
+                try? binAnterior.write(to: destino, options: .atomic)
+            } else {
+                try? FileManager.default.removeItem(at: destino)
+            }
             return nil
         }
     }
@@ -473,7 +935,10 @@ enum MiiCharInfo {
         // se apunta al motor a un archivo que no está.
         guard let carpeta = carpeta() else { return nil }
         let base = carpeta.appendingPathComponent("database.bin")
-        guard FileManager.default.fileExists(atPath: base.path)
+        // Como enlace, DM_MII_DB apuntaba a un archivo de
+        // fuera y el motor leía esa base, no la guardada.
+        guard FileManager.default.fileExists(atPath: base.path),
+              !PartidasJuegoView.esEnlace(base)
         else { return nil }
         return "DM_MII_DB=\(base.path)"
     }
@@ -483,32 +948,38 @@ enum MiiCharInfo {
     /// Yaz0 deshecho (Yaz0.java): se rechaza lo que no es Yaz0, lo
     /// que pasa del tope y las referencias antes del principio.
     static func yaz0(_ datos: Data, maximo: Int) -> Data? {
-        let b = [UInt8](datos)
-        guard b.count >= 16, b[0] == 0x59, b[1] == 0x61,
-              b[2] == 0x7A, b[3] == 0x30 else { return nil }
-        let tamano = Int(b[4]) << 24 | Int(b[5]) << 16
-            | Int(b[6]) << 8 | Int(b[7])
+        // Sin duplicar a [UInt8] (r91): la foto de
+        // firmware admite 4 MiB y se copiaba entera
+        // para deshacer 256 KiB.
+        let b = datos
+        func byte(_ en: Int) -> UInt8 { b[b.startIndex + en] }
+        guard b.count >= 16, byte(0) == 0x59,
+              byte(1) == 0x61, byte(2) == 0x7A,
+              byte(3) == 0x30 else { return nil }
+        let tamano = Int(byte(4)) << 24 | Int(byte(5)) << 16
+            | Int(byte(6)) << 8 | Int(byte(7))
         guard tamano <= maximo else { return nil }
         var salida: [UInt8] = []
         salida.reserveCapacity(tamano)
         var s = 16
         while salida.count < tamano {
             guard s < b.count else { return nil }
-            let banderas = b[s]; s += 1
+            let banderas = byte(s); s += 1
             for bit in stride(from: 7, through: 0, by: -1)
             where salida.count < tamano {
                 if (banderas >> UInt8(bit)) & 1 != 0 {
                     guard s < b.count else { return nil }
-                    salida.append(b[s]); s += 1
+                    salida.append(byte(s)); s += 1
                     continue
                 }
                 guard s + 1 < b.count else { return nil }
-                let b1 = Int(b[s]), b2 = Int(b[s + 1]); s += 2
+                let b1 = Int(byte(s)), b2 = Int(byte(s + 1))
+                s += 2
                 let distancia = ((b1 & 0x0F) << 8 | b2) + 1
                 var n = b1 >> 4
                 if n == 0 {
                     guard s < b.count else { return nil }
-                    n = Int(b[s]) + 0x12; s += 1
+                    n = Int(byte(s)) + 0x12; s += 1
                 } else {
                     n += 2
                 }
@@ -561,12 +1032,16 @@ enum MiiCharInfo {
                 let tamano = (try? url.resourceValues(
                     forKeys: [.fileSizeKey]))?.fileSize ?? 0
                 guard tamano >= minimo, tamano <= 64 << 20,
-                      let lector = try? FileHandle(
-                          forReadingFrom: url),
-                      let cabecera = try? lector.read(upToCount: 4),
+                      let lector = ModKits.lectorRegular(url)
+                else { continue }
+                // Cerrar también al rechazar: la rama de
+                // magia distinta dejaba el descriptor
+                // abierto en cada comprobación.
+                let cabecera = try? lector.read(upToCount: 4)
+                try? lector.close()
+                guard let cabecera,
                       [UInt8](cabecera) == magia
                 else { continue }
-                try? lector.close()
                 return nombre
             }
             return nil

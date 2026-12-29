@@ -7,27 +7,66 @@ import UniformTypeIdentifiers
 /// Adaptaciones forzadas: GPU = fila informativa Metal (sin Turnip),
 /// MetalFX en vez de SGSR/FSR, Online (Apagado también en Android: Nextendo cerró sus servidores), actualización
 /// = comprobar + descargar IPA (sin autoactualización fingida).
+/// Trabajo de kits del feed compartido entre las dos
+/// instancias de Ajustes (pestaña y hoja desde
+/// Biblioteca, r96): con el estado por instancia, bajar
+/// un kit en la pestaña y abrir la hoja dejaba bajar el
+/// mismo kit otra vez en paralelo —dos descargas, dos
+/// segundos sí y dos instalaciones pisándose— y buscar
+/// en una enseñaba «Buscando…» solo ahí. El kit sin
+/// firmar pendiente sigue en su instancia (su diálogo
+/// la atrapa si es hoja); aquí solo va que hay trabajo
+/// y que un sí está esperando, para que la otra
+/// instancia no arranque otro.
+final class TrabajoKitsUI: ObservableObject {
+    static let compartido = TrabajoKitsUI()
+    @Published var buscando = false
+    @Published var instalando: String?
+    @Published var esperandoSi = false
+}
+
 struct AjustesView: View {
     @EnvironmentObject var tienda: Tienda
+    private var tema: TemaPeanuts { TemaPeanuts.efectivo(tienda.ajustes) }
     @Environment(\.dismiss) private var cerrar
     var esHoja: Bool = false
-    @State private var seccion = "Biblioteca"
+    /// nil al abrir: en ancho compacto (iPhone en vertical)
+    /// la barra lateral manda y tocar una sección empuja su
+    /// detalle; con una sección ya elegida al abrir, el
+    /// detalle tapaba la lista. En ancho regular el detalle
+    /// enseña Biblioteca hasta que se elige otra.
+    @State private var seccion: String?
     @State private var busqueda = ""
     @State private var aviso: String?
     @State private var mostrandoAyuda = false
     @State private var resultadoSonda: PuenteMotor.Sonda?
-    @State private var buscandoKits = false
+    @ObservedObject private var trabajoKits =
+        TrabajoKitsUI.compartido
+    /// Esta instancia arrancó la instalación en curso:
+    /// solo ella queda atrapada si es hoja; la otra
+    /// instancia enseña «Descargando…» pero se puede
+    /// cerrar (r96, como buscar en r95).
+    @State private var instalandoAqui = false
+    /// Reabrir el asistente destruye esta vista y el
+    /// segundo sí de un kit sin firmar se perdería
+    /// (r97): sus botones se apagan con el motivo en
+    /// pantalla, porque el aviso global de la guarda
+    /// quedaría retenido bajo esta hoja si es hoja.
+    private var reabrirBloqueado: Bool {
+        trabajoKits.instalando != nil
+            || trabajoKits.esperandoSi
+    }
     @State private var feedKits: FeedKits.Instantanea?
     /// Kit del feed a la espera del sí del diálogo de descarga, kit
     /// tier 2 ya bajado a la espera de su sí, y el que se está
     /// bajando/instalando ahora (uno cada vez, como KitWork).
     @State private var kitPendiente: FeedKits.Entrada?
     @State private var kitSinFirmarPendiente: FeedKits.KitPreparado?
-    @State private var instalandoKit: String?
     @State private var mostrandoCatalogo = false
     @State private var mostrandoCambios = false
     @State private var importandoTema = false
     @State private var muestraAvisos = false
+    @State private var exportandoRegistro = false
     /// `kits_next` (encendido por defecto) y
     /// `companions_auto` (apagado) del original: se guardan
     /// con las mismas claves que usa el feed; el motor de
@@ -37,6 +76,15 @@ struct AjustesView: View {
             as? Bool ?? true
     @State private var companionsAutomaticos =
         UserDefaults.standard.bool(forKey: "pnk_feed.companions_auto")
+    /// Espejos del permiso del feed, como fotos amiibo y
+    /// kits de mods: ligados directos a UserDefaults, el
+    /// interruptor cambiaba el valor guardado pero la
+    /// vista no se enteraba y «Kits por adelantado» /
+    /// «Usar datos móviles» no aparecían (o no se iban)
+    /// hasta salir y volver a Ajustes.
+    @State private var buscarKitsFeed = FeedKits.permitido
+    @State private var modoKitsFeed = FeedKits.modo
+    @State private var datosMovilesFeed = FeedKits.datosMoviles
 
     static let secciones = ["Biblioteca", "Consola", "Gráficos", "Controles",
                             "Pantallas", "Usuarios", "App", "Ayuda",
@@ -94,6 +142,10 @@ struct AjustesView: View {
         ("Avanzado", "Desarrollador"), ("Interruptores DM_", "Desarrollador"),
         ("Vista de desarrollador", "Desarrollador"),
         ("Mostrar fps", "Gráficos"), ("Filtro CRT en el panel companion", "Gráficos"),
+        ("Gráfico de fotogramas", "Gráficos"),
+        ("1 % más bajo", "Gráficos"),
+        ("Estado térmico", "Gráficos"), ("Batería", "Gráficos"),
+        ("RAM", "Gráficos"),
         ("Sonido del aviso", "App"), ("Lugar en los juegos", "App"),
         ("Tiempo del aviso", "App"), ("Tamaño del aviso", "App"),
         ("Avisos a la vez", "App"), ("Importar tema", "App"),
@@ -102,64 +154,343 @@ struct AjustesView: View {
         ("Cuenta", "App"), ("Mandos conectados", "Controles"),
         ("Juegos con perfil", "Acerca de"), ("Versión", "Acerca de"),
         ("Créditos", "Acerca de"), ("Licencias", "Acerca de"),
+        ("Buscar kits ahora", "App"), ("Kits por adelantado", "App"),
+        ("Acento", "App"), ("Fondo", "App"),
+        ("Mostrar opciones de desarrollador", "Desarrollador"),
+        // Filas reales que el buscador no encontraba:
+        // avisos de Experiencia suave, colección amiibo,
+        // configuración inicial y packs (r62).
+        ("Aviso de preparación de gráficos", "App"),
+        ("Aviso del driver de gráficos", "App"),
+        ("Colección amiibo", "Usuarios"),
+        ("Configuración inicial", "Biblioteca"),
+        ("Cambiar en la configuración inicial", "Consola"),
+        ("Packs construidos", "Biblioteca"),
+        ("Fecha y hora", "Consola"),
+        // Censo resto de r63: la fila de Usuarios, la
+        // de Biblioteca y las de la sonda no salían
+        // buscando su título (r64).
+        ("Preguntar «¿Quién juega?» al abrir", "Usuarios"),
+        ("Juegos encontrados", "Biblioteca"),
+        ("JIT ejecutable", "Ayuda"),
+        ("Alias escribible (vm_remap)", "Ayuda"),
+        ("Memoria disponible", "Ayuda"),
+        ("Huella física", "Ayuda"),
+        // Censo resto r65: títulos reales que buscar
+        // por sus palabras no encontraba.
+        ("Compartir resultado de la sonda", "Ayuda"),
+        ("Configuración inicial (carpetas, claves, firmware)",
+         "Biblioteca"),
+        // Grupos reales que buscar por su nombre no
+        // encontraba: SettingsSearch busca el grupo
+        // (r66).
+        ("Carpetas", "Biblioteca"), ("Construcción", "Biblioteca"),
+        ("Claves y firmware", "Consola"),
+        ("Imagen", "Gráficos"), ("Velocidad", "Gráficos"),
+        ("Táctil", "Controles"), ("Menú en el juego", "Controles"),
+        ("Imagen", "Pantallas"),
+        ("Para tus juegos", "App"),
+        ("Aspecto", "App"), ("Sensación", "App"),
+        ("Extras", "App"),
+        ("Comprobaciones", "Ayuda"),
+        ("Preguntas y registros", "Ayuda"),
+        ("Pruebas", "Desarrollador"),
+        ("Créditos y licencias", "Acerca de"),
+        // Grupo Acerca de y títulos con paréntesis
+        // exactos no salían (r67).
+        ("Peanuts Native", "Acerca de"),
+        // Grupos que faltaban y «Para tus juegos»
+        // mandaba a Usuarios estando en App (r68).
+        ("PC", "Biblioteca"), ("Espacio", "Biblioteca"),
+        ("Idioma", "Consola"), ("Reloj", "Consola"),
+        ("Driver", "Gráficos"),
+        ("En el juego", "Controles"),
+        ("Companion", "Pantallas"),
+        ("Pantalla", "Pantallas"),
+        ("Panel en el juego", "App"),
+        ("Actualizaciones", "App"),
+        // Censo r69: filas reales sin título en el
+        // índice («Forma»/«Posición» de Pantallas solo
+        // salían por su alias «…de la imagen», y
+        // «Jugado» por el grupo «Tiempo jugado»).
+        ("Forma", "Pantallas"), ("Posición", "Pantallas"),
+        ("Jugado", "Biblioteca"),
+    ]
+
+    /// Palabras de la ayuda/valor de cada fila, como el
+    /// texto que SettingsSearch del original también
+    /// busca (título, sección, grupo, valor y ayuda):
+    /// «prod.keys», «metal», «jit» o «invierno» no
+    /// encontraban su fila buscando solo el título (r30).
+    private static let clavesBusqueda: [String: String] = [
+        "Claves": "prod.keys title.keys (prod.keys) claves de tu consola",
+        "Firmware": "firmware de tu consola",
+        "Driver de GPU": "metal turnip vulkan graficos",
+        "Reescalador": "metalfx sgsr fsr bilineal vecino",
+        "Nitidez": "fsr nitidez reescalador",
+        "Filtro CRT": "crt pantalla antigua",
+        "Resolución dinámica": "drs resolucion dinamica",
+        "Límite de fps": "fps fotogramas limite velocidad",
+        "Generación de fotogramas": "framegen fotogramas",
+        "Superposición": "overlay pildora fps temperatura bateria ram",
+        "Mostrar fps": "fps pildora overlay",
+        "Companion junto al juego": "companion segunda pantalla panel",
+        "Rotación de pantalla": "rotacion airplay tv espejo pantalla",
+        "Juegos sin companion": "companion estadisticas caratula",
+        "Kits de construcción": "pnk (.pnk) kit construir",
+        "Buscar kits nuevos": "pnk kit feed github descargar",
+        "Companions automáticos": "companion automatico descargar",
+        "Tema": "tema invierno personalizado aspecto",
+        // El título real lleva «…» («Importar tema…»,
+        // «Elegir fecha y hora…»): buscarlo tal cual
+        // partía la última palabra con los puntos y
+        // no casaba con el título sin ellos.
+        "Importar tema": "tema tema… invierno desbloquear",
+        "Fecha y hora": "elegir fecha y hora… reloj el reloj del telefono",
+        // Valores de picker que SettingsSearch busca
+        // como valor de la fila y aquí no salían.
+        "Kits por adelantado": "para mis juegos para todos los juegos solo al construir",
+        "Avisos a la vez": "hasta cuatro hasta dos de uno en uno",
+        "Tamaño del aviso": "pequeno normal grande",
+        "Tiempo del aviso": "segundos",
+        "Sonda JIT y memoria": "jit memoria livecontainer sonda",
+        "Compartir registro": "registro log informe",
+        // El título real lleva el conteo entre
+        // paréntesis («Juegos con perfil (282)»):
+        // buscar el paréntesis no lo encontraba (r69,
+        // gemelo de los de r67/r68).
+        "Juegos con perfil": "catalogo juegos perfil companion (282)",
+        "Hora del día": "reloj hora fecha dm_time",
+        "Idioma de la consola": "idioma lenguaje consola",
+        "Mandos": "mando bluetooth usb gamepad",
+        "Mando en pantalla": "tactil controles pantalla disposicion (disposicion global)",
+        "Avisos emergentes": "avisos popups notificaciones",
+        "Experiencia suave": "suave pantalla de inicio carga",
+        "Comprobar actualizaciones": "actualizar version ipa",
+        "Avanzado": "dm interruptores entorno env (interruptores dm_)",
+        "Interruptores DM_": "dm interruptores entorno env",
+        "Carpeta de juegos": "carpeta juegos archivos escanear",
+        "Almacenamiento": "espacio disco almacenamiento",
+        "amiibo": "amiibo nfc figura",
+        "Usuarios": "usuarios quien juega partida (usuarios)",
+        "Miis": "mii avatar usuario (miis)",
+        "Colección amiibo": "amiibo coleccion (coleccion amiibo)",
     ]
 
     var body: some View {
-        NavigationStack {
+        // Sin NavigationStack envolviendo: el split ya navega, y
+        // sin selección ligada las filas-botón no empujaban el
+        // detalle en ancho compacto — en el iPhone en vertical
+        // tocar una sección solo la pintaba y Ajustes quedaba
+        // en la lista, sin llegar a ninguna sección. El
+        // buscador va en la barra lateral y sus resultados
+        // ocupan la propia barra: en el detalle no se veían
+        // en compacto hasta empujarlo, que es justo lo que
+        // no pasaba.
             NavigationSplitView {
-                List {
-                    ForEach(Array(Self.secciones.enumerated()), id: \.offset) { i, nombre in
-                        Button {
-                            seccion = nombre; busqueda = ""
-                        } label: {
-                            Label(nombre, systemImage: Self.iconos[i])
-                                .foregroundStyle(seccion == nombre && busqueda.isEmpty
-                                                 ? Color.accentColor : .primary)
+                List(selection: $seccion) {
+                    // Solo blancos ASCII no es búsqueda
+                    // (trim() de Java, r68): salía «Sin
+                    // resultados para « »» sin secciones.
+                    if ModKits.recortarJava(busqueda).isEmpty {
+                        ForEach(Array(Self.secciones.enumerated()),
+                                id: \.offset) { i, nombre in
+                            Label(nombre,
+                                  systemImage: Self.iconos[i])
+                                .foregroundStyle(
+                                    seccion == nombre
+                                        ? tema.acento : .primary)
+                                .tag(nombre)
+                        }
+                    } else if resultados.isEmpty {
+                        Text("Sin resultados para «\(consultaAcotada(busqueda))»")
+                            .foregroundStyle(.secondary)
+                        // Salida en pantalla (r93): sin
+                        // esto había que reenfocar el
+                        // campo para que saliera su
+                        // «Cancelar».
+                        Button("Limpiar búsqueda") {
+                            busqueda = ""
+                        }
+                    } else {
+                        ForEach(Array(resultados.enumerated()),
+                                id: \.offset) { _, fila in
+                            Button {
+                                seccion = fila.1; busqueda = ""
+                            } label: {
+                                VStack(alignment: .leading) {
+                                    Text(fila.0)
+                                        .foregroundStyle(.primary)
+                                    Text(fila.1).font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                // Objetivo 44 pt (r91).
+                                .frame(minHeight: 44,
+                                       alignment: .leading)
+                                .contentShape(Rectangle())
+                            }
                         }
                     }
                 }.temaFormulario()
                 .navigationTitle("Ajustes")
+                .searchable(text: $busqueda,
+                            prompt: "Buscar en todos los ajustes")
             } detail: {
-                if busqueda.isEmpty {
-                    Form { contenido(seccion) }.temaFormulario()
-                        .navigationTitle(seccion)
-                } else {
-                    List(Array(resultados.enumerated()), id: \.offset) { _, fila in
-                        Button {
-                            seccion = fila.1; busqueda = ""
-                        } label: {
-                            VStack(alignment: .leading) {
-                                Text(fila.0).foregroundStyle(.primary)
-                                Text(fila.1).font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                    }
+                Form { contenido(seccion ?? "Biblioteca") }
                     .temaFormulario()
-                    .navigationTitle("Buscar ajustes")
-                    .overlay {
-                        if resultados.isEmpty {
-                            Text("Sin resultados para «\(busqueda)»")
-                                .foregroundStyle(.secondary)
-                        }
-                    }
+                    .navigationTitle(seccion ?? "Biblioteca")
+            }
+            .onChange(of: busqueda) { _, nuevo in
+                if nuevo.utf8.count > 256 {
+                    busqueda = textoAcotado(nuevo, maximo: 256)
                 }
             }
-            .searchable(text: $busqueda, prompt: "Buscar en todos los ajustes")
+            .onAppear {
+                // Espejos del feed releídos al aparecer: esta
+                // vista vive dos veces (pestaña y hoja desde
+                // Biblioteca) y el espejo de la que quedó
+                // detrás enseñaba el permiso de antes —p. ej.
+                // «Buscar kits» encendido ya apagado en la
+                // hoja, o apagado mientras el feed bajaba—.
+                // Reescribir el mismo valor no cambia nada.
+                buscarKitsFeed = FeedKits.permitido
+                modoKitsFeed = FeedKits.modo
+                datosMovilesFeed = FeedKits.datosMoviles
+                kitsSiguientes = UserDefaults.standard
+                    .object(forKey: "pnk_feed.kits_next")
+                    as? Bool ?? true
+                companionsAutomaticos = UserDefaults.standard
+                    .bool(forKey: "pnk_feed.companions_auto")
+            }
             .toolbar {
                 if esHoja {
                     ToolbarItem(placement: .confirmationAction) {
                         Button("Cerrar") { cerrar() }
+                            .disabled((instalandoAqui
+                                       && trabajoKits.instalando != nil)
+                                      || kitSinFirmarPendiente != nil)
                     }
                 }
             }
+            // Cerrar la hoja con un kit del feed bajando
+            // destruía el estado: el aviso de fin se
+            // perdía y un kit tier 2 quedaba preparado
+            // esperando un segundo sí que ya no se podía
+            // enseñar (r35). En pestaña no aplica.
+            // Buscar kits no atrapa la hoja (r95): solo
+            // deja una instantánea guardada que al volver
+            // se relee, y con reintentos y timeouts la
+            // búsqueda podía encerrar al jugador minutos
+            // sin cancelar ni salir.
+            .interactiveDismissDisabled(
+                esHoja && ((instalandoAqui
+                            && trabajoKits.instalando != nil)
+                           || kitSinFirmarPendiente != nil))
             .sheet(isPresented: $mostrandoAyuda) { AyudaBibliotecaView() }
             .sheet(isPresented: $mostrandoCatalogo) { CatalogoView() }
             .sheet(isPresented: $mostrandoCambios) { novedades }
+            .sheet(isPresented: $exportandoRegistro) {
+                NavigationStack {
+                    Form {
+                        ShareLink(item: textoRegistro) {
+                            Label("Compartir registro",
+                                  systemImage: "square.and.arrow.up")
+                        }
+                        Text("Incluye el registro del motor. Las rutas de tu "
+                             + "iPhone y tu ID de jugador van ocultos; "
+                             + "compártelo solo con quien quieras que "
+                             + "lo vea.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }.temaFormulario()
+                    .navigationTitle("Compartir registro")
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("Cerrar") {
+                                exportandoRegistro = false
+                            }
+                        }
+                    }
+                }
+                .presentationDetents([.medium])
+            }
             .alert("Ajustes", isPresented: Binding(
                         get: { aviso != nil }, set: { if !$0 { aviso = nil } })) {
                 Button("Vale", role: .cancel) {}
             } message: { Text(aviso ?? "") }
+            // Los dos diálogos de kit cuelgan de la raíz, no
+            // de la sección App (r91): la descarga puede
+            // terminar con el jugador en otra sección (o
+            // buscando en la barra lateral) y el anfitrión
+            // ya no estaba en pantalla; con «Cerrar»
+            // deshabilitado y el gesto de cierre bloqueado
+            // mientras kitSinFirmarPendiente espera, la hoja
+            // quedaba atrapada sin diálogo visible. Antes se
+            // forzaba seccion = "App" al terminar, que
+            // arrancaba al jugador de donde estaba.
+            // Permiso antes de descargar: sin este sí no se toca la red
+            // para este kit, esté el feed permitido o no.
+            .confirmationDialog("¿Descargar e instalar este kit?",
+                                isPresented: Binding(
+                                    get: { kitPendiente != nil },
+                                    set: { if !$0 { kitPendiente = nil } }),
+                                titleVisibility: .visible) {
+                Button("Descargar e instalar") {
+                    if let entrada = kitPendiente {
+                        kitPendiente = nil
+                        descargarKitDelFeed(entrada)
+                    }
+                }
+                Button("Cancelar", role: .cancel) { kitPendiente = nil }
+            } message: {
+                Text(textoPermisoKit(kitPendiente))
+            }
+            // Tier 2: el kit bajado no está firmado; solo se instala con
+            // este sí explícito, como el «Confío en este archivo» del
+            // original. Decir no descarta la descarga.
+            .confirmationDialog("Este kit no está firmado",
+                                isPresented: Binding(
+                                    get: { kitSinFirmarPendiente != nil },
+                                    set: {
+                                        // Cerrar sin responder también es
+                                        // un no: la descarga se descarta.
+                                        if !$0, let preparado = kitSinFirmarPendiente {
+                                            FeedKits.descartarKitPreparado(preparado)
+                                            kitSinFirmarPendiente = nil
+                                            trabajoKits.esperandoSi = false
+                                        }
+                                    }),
+                                titleVisibility: .visible) {
+                Button("Confío en este archivo: instalar") {
+                    if let preparado = kitSinFirmarPendiente {
+                        kitSinFirmarPendiente = nil
+                        // esperandoSi se apaga al pasar a
+                        // instalando: apagarlo aquí dejaba
+                        // un hueco para arrancar otra
+                        // descarga desde la otra instancia.
+                        Task {
+                            await instalarKitDelFeed(preparado,
+                                                     permitirSinFirmar: true)
+                        }
+                    }
+                }
+                Button("No instalar", role: .cancel) {
+                    if let preparado = kitSinFirmarPendiente {
+                        FeedKits.descartarKitPreparado(preparado)
+                        aviso = "No se ha instalado el kit de "
+                            + "\(preparado.entrada.nombre) y la descarga "
+                            + "se ha descartado."
+                    }
+                    kitSinFirmarPendiente = nil
+                    trabajoKits.esperandoSi = false
+                }
+            } message: {
+                Text("«\(kitSinFirmarPendiente?.entrada.nombre ?? "")», kit "
+                     + "\(kitSinFirmarPendiente?.versionKit ?? ""). Puede "
+                     + "cambiar los ajustes y las listas de shaders de este "
+                     + "juego. No puede cambiar el código del juego: la app "
+                     + "lo rechaza sin firma. Solo este archivo; la app "
+                     + "pregunta por cada uno.")
+            }
             .onChange(of: tienda.ajustes.avisosEmergentes) { _, _ in
                 muestraAvisos = true
             }
@@ -175,8 +506,10 @@ struct AjustesView: View {
             .onChange(of: tienda.ajustes.avisosALaVez) { _, _ in
                 muestraAvisos = true
             }
-            .onChange(of: tienda.ajustes.sonidoAviso) { _, _ in
-                muestraAvisos = true
+            .onChange(of: tienda.ajustes.sonidoAviso) { _, nuevo in
+                // El toggle del original solo muestra la
+                // muestra al encender (r60).
+                if nuevo { muestraAvisos = true }
             }
             .fileImporter(isPresented: $importandoTema,
                           allowedContentTypes: [.zip, .item],
@@ -199,7 +532,9 @@ struct AjustesView: View {
                 defer {
                     if accediendo { url.stopAccessingSecurityScopedResource() }
                 }
-                let datos = try? Data(contentsOf: url)
+                // La entrada de desbloqueo son 4 KB; un archivo
+                // de gigas no es un tema y no se carga entero.
+                let datos = url.datosSiNoPasaDe(16 * 1024 * 1024)
                 if let datos,
                    let nombre = TemaPeanuts.temaDesbloqueado(
                     porArchivo: datos) {
@@ -210,7 +545,6 @@ struct AjustesView: View {
                     aviso = "Ese archivo no desbloquea ningún tema."
                 }
             }
-        }
     }
 
     /// Códigos de consola del original (`GameLanguage.CODES`,
@@ -227,8 +561,13 @@ struct AjustesView: View {
             texto.folding(options: [.diacriticInsensitive,
                                     .caseInsensitive], locale: nil)
         }
-        let palabras = plano(busqueda)
-            .split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        // SettingsSearch.words parte por \s ASCII: un
+        // NBSP entre palabras es una sola allí y aquí
+        // partía en dos con isWhitespace (r58).
+        let palabras = plano(consultaAcotada(busqueda))
+            .split(whereSeparator: {
+                " \t\n\u{B}\u{C}\r".contains($0)
+            }).map(String.init)
         guard !palabras.isEmpty else { return [] }
         let consulta = palabras.joined(separator: " ")
         var empiezan: [(String, String)] = []
@@ -236,7 +575,8 @@ struct AjustesView: View {
         var resto: [(String, String)] = []
         for fila in Self.indice {
             let titulo = plano(fila.0)
-            let todo = titulo + " " + plano(fila.1)
+            let todo = titulo + " " + plano(fila.1) + " "
+                + plano(Self.clavesBusqueda[fila.0] ?? "")
             guard palabras.allSatisfy({ todo.contains($0) })
             else { continue }
             if titulo.hasPrefix(consulta) {
@@ -258,6 +598,11 @@ struct AjustesView: View {
                 }
             }.temaFormulario()
             .navigationTitle("Novedades")
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Cerrar") { mostrandoCambios = false }
+                }
+            }
         }
     }
 
@@ -270,6 +615,8 @@ struct AjustesView: View {
             return "Inicio del mando"
         case "− y + mantenidos":
             return "− y + mantenidos"
+        case "Apagado":
+            return "Apagado"
         default:
             return "Ambos (como el original)"
         }
@@ -291,17 +638,23 @@ struct AjustesView: View {
         HStack {
             VStack(alignment: .leading, spacing: 2) {
                 Text(entrada.nombre)
-                Text(detalleKitFeed(entrada))
+                Text(detalleKitFeed(entrada,
+                                    firmaVerificada: firmaVerificada))
                     .font(.caption).foregroundStyle(.secondary)
             }
             Spacer()
             Button(textoBotonKitFeed(entrada)) { kitPendiente = entrada }
+                // Objetivo 44 pt (r91): dentro del HStack
+                // de la fila, el toque era solo el texto.
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
                 .disabled(!puedeDescargarKitFeed(entrada,
                                                  firmaVerificada: firmaVerificada))
         }
     }
 
-    private func detalleKitFeed(_ entrada: FeedKits.Entrada) -> String {
+    private func detalleKitFeed(_ entrada: FeedKits.Entrada,
+                                firmaVerificada: Bool) -> String {
         if !entrada.usable || entrada.accion == "requires_newer_app"
             || entrada.accion == "incompatible_epoch" {
             return entrada.versionMinimaApp.map {
@@ -312,12 +665,23 @@ struct AjustesView: View {
             : entrada.nivelConfianza == 1 ? "de confianza" : "sin firmar"
         var detalle = "kit \(entrada.version) · \(nivel)"
         if entrada.tamano > 0 {
-            detalle += " · " + ByteCountFormatter.string(
-                fromByteCount: entrada.tamano, countStyle: .file)
+            detalle += " · " + textoTamanoArchivo(entrada.tamano)
         }
         if let instalada = entrada.versionInstalada, !instalada.isEmpty,
            instalada != entrada.version {
             detalle += " · instalado \(instalada)"
+        }
+        // Botón apagado con su motivo: sin firma del feed
+        // verificada, sin dirección o sin huella, el botón
+        // decía «Descargar e instalar» en gris y nada
+        // explicaba por qué ni qué tocar para salir.
+        if !firmaVerificada {
+            detalle += " · firma del feed sin verificar: "
+                + "busca kits de nuevo"
+        } else if !direccionKitValida(entrada)
+                    || !huellaKitValida(entrada) {
+            detalle += " · el feed no trae dirección HTTPS o "
+                + "huella válida para bajarlo"
         }
         return detalle
     }
@@ -330,18 +694,50 @@ struct AjustesView: View {
         }
     }
 
+    /// La misma puerta que FeedKits aplica al descargar
+    /// (urlHTTPS + esHex64), antes del sí: con solo «no
+    /// vacía y 64 caracteres» el botón se encendía y el
+    /// diálogo afirmaba «se descarga por HTTPS… y se
+    /// comprueba su huella» para una dirección http o una
+    /// huella no hexadecimal que la descarga rechazaba
+    /// después del consentimiento (r50).
+    private func direccionKitValida(
+        _ entrada: FeedKits.Entrada) -> Bool {
+        // trim() de Java, como urlHTTPS al descargar y
+        // requireHttpsUrl del original: sin recortar, una
+        // URL firmada con un espacio alrededor salía
+        // inválida y el botón moría (r74).
+        guard let url = URL(string: ModKits.recortarJava(
+            entrada.urlDescarga)) else { return false }
+        return url.scheme == "https" && url.host != nil
+            && url.user == nil && url.password == nil
+    }
+
+    private func huellaKitValida(
+        _ entrada: FeedKits.Entrada) -> Bool {
+        entrada.sha256.count == 64
+            && entrada.sha256.allSatisfy {
+                $0.isASCII && $0.isHexDigit
+            }
+    }
+
     private func puedeDescargarKitFeed(_ entrada: FeedKits.Entrada,
                                        firmaVerificada: Bool) -> Bool {
-        firmaVerificada && entrada.usable && instalandoKit == nil
+        firmaVerificada && entrada.usable
+            && trabajoKits.instalando == nil
+            && !trabajoKits.esperandoSi
             && !kitFeedYaInstalado(entrada)
             && entrada.accion != "downgrade_blocked"
             && entrada.accion != "requires_newer_app"
             && entrada.accion != "incompatible_epoch"
-            && !entrada.urlDescarga.isEmpty && entrada.sha256.count == 64
+            && direccionKitValida(entrada)
+            && huellaKitValida(entrada)
     }
 
     private func textoBotonKitFeed(_ entrada: FeedKits.Entrada) -> String {
-        if instalandoKit == entrada.titleID { return "Descargando…" }
+        if trabajoKits.instalando == entrada.titleID {
+            return "Descargando…"
+        }
         if kitFeedYaInstalado(entrada) { return "Instalado" }
         if !entrada.usable || entrada.accion == "requires_newer_app"
             || entrada.accion == "incompatible_epoch" {
@@ -352,9 +748,9 @@ struct AjustesView: View {
         }
         let hayOtro = tienda.ajustes.kitsImportados.contains {
             let nombre = URL(fileURLWithPath: $0).lastPathComponent
-            return nombre.uppercased().hasPrefix(
-                entrada.titleID.uppercased() + "-")
-                && nombre.lowercased().hasSuffix(".pnk")
+            return mayusculasASCII(nombre).hasPrefix(
+                mayusculasASCII(entrada.titleID) + "-")
+                && minusculasASCII(nombre).hasSuffix(".pnk")
         }
         return hayOtro || entrada.accion == "update"
             ? "Actualizar" : "Descargar e instalar"
@@ -375,10 +771,16 @@ struct AjustesView: View {
         guard let entrada else { return "" }
         var texto = "«\(entrada.nombre)», kit \(entrada.version)"
         if entrada.tamano > 0 {
-            texto += " (" + ByteCountFormatter.string(
-                fromByteCount: entrada.tamano, countStyle: .file) + ")"
+            texto += " (" + textoTamanoArchivo(entrada.tamano) + ")"
         }
-        texto += ". Se descarga por HTTPS desde el feed firmado y se "
+        // El anfitrión real, no «el feed»: la dirección de
+        // descarga la trae el feed firmado y puede ser otro
+        // servidor, que verá la petición y qué kit bajas.
+        let anfitrion = URL(string: ModKits.recortarJava(
+            entrada.urlDescarga))?.host
+        texto += ". Se descarga por HTTPS"
+            + (anfitrion.map { " desde «\($0)»" } ?? "")
+            + ", la dirección que trae el feed firmado, y se "
             + "comprueban su firma y su huella SHA-256 antes de "
             + "instalarlo. Ningún juego cambia hasta que lo construyas."
         if !FeedKits.permitido {
@@ -391,7 +793,10 @@ struct AjustesView: View {
     /// El sí del diálogo: baja y verifica el kit; firmado se instala,
     /// tier 2 espera su segundo sí. Todo fuera del hilo principal.
     private func descargarKitDelFeed(_ entrada: FeedKits.Entrada) {
-        instalandoKit = entrada.titleID
+        guard trabajoKits.instalando == nil,
+              !trabajoKits.esperandoSi else { return }
+        trabajoKits.instalando = entrada.titleID
+        instalandoAqui = true
         let firmaVerificada = feedKits?.firmaVerificada ?? false
         Task {
             do {
@@ -402,7 +807,13 @@ struct AjustesView: View {
                 }.value
                 if preparado.nivelConfianza >= 2 {
                     kitSinFirmarPendiente = preparado
-                    instalandoKit = nil
+                    trabajoKits.esperandoSi = true
+                    trabajoKits.instalando = nil
+                    instalandoAqui = false
+                    // El segundo sí cuelga de la raíz de
+                    // Ajustes (r91): presenta esté el
+                    // jugador en la sección que esté, sin
+                    // arrancarlo a App como hacía r35.
                 } else {
                     await instalarKitDelFeed(preparado,
                                              permitirSinFirmar: false)
@@ -410,14 +821,17 @@ struct AjustesView: View {
             } catch {
                 aviso = "No se ha instalado el kit de \(entrada.nombre): "
                     + Self.textoErrorKit(error)
-                instalandoKit = nil
+                trabajoKits.instalando = nil
+                instalandoAqui = false
             }
         }
     }
 
     private func instalarKitDelFeed(_ preparado: FeedKits.KitPreparado,
                                     permitirSinFirmar: Bool) async {
-        instalandoKit = preparado.entrada.titleID
+        trabajoKits.instalando = preparado.entrada.titleID
+        trabajoKits.esperandoSi = false
+        instalandoAqui = true
         do {
             let archivo = try await Task.detached(priority: .userInitiated) {
                 try FeedKits.instalarKitPreparado(
@@ -425,16 +839,14 @@ struct AjustesView: View {
             }.value
             // Registrado para construir; un kit del feed anterior del
             // mismo juego deja de estar registrado (su archivo queda).
-            let prefijo = preparado.entrada.titleID.uppercased() + "-"
+            let prefijo = mayusculasASCII(preparado.entrada.titleID) + "-"
             tienda.ajustes.kitsImportados.removeAll {
                 let nombre = URL(fileURLWithPath: $0).lastPathComponent
                 return $0 != archivo.path
-                    && nombre.uppercased().hasPrefix(prefijo)
-                    && nombre.lowercased().hasSuffix(".pnk")
+                    && mayusculasASCII(nombre).hasPrefix(prefijo)
+                    && minusculasASCII(nombre).hasSuffix(".pnk")
             }
-            if !tienda.ajustes.kitsImportados.contains(archivo.path) {
-                tienda.ajustes.kitsImportados.append(archivo.path)
-            }
+            tienda.ajustes.registrarKitImportado(archivo.path)
             let nivel = preparado.nivelConfianza == 0 ? "oficial"
                 : preparado.nivelConfianza == 1 ? "de confianza"
                 : "sin firmar, con tu sí"
@@ -446,7 +858,8 @@ struct AjustesView: View {
                 + "\(preparado.entrada.nombre): "
                 + Self.textoErrorKit(error)
         }
-        instalandoKit = nil
+        trabajoKits.instalando = nil
+        instalandoAqui = false
     }
 
     @ViewBuilder
@@ -472,8 +885,13 @@ struct AjustesView: View {
             Button("Configuración inicial (carpetas, claves, firmware)") {
                 tienda.reabrirConfiguracion()
             }
+            .disabled(reabrirBloqueado)
+            if reabrirBloqueado {
+                nota("Un kit se está descargando o espera tu sí en App: termina eso antes de abrir la configuración inicial, o ese sí se perdería.")
+            }
             Button("Volver a escanear") { tienda.escanear() }
                 .disabled(!tienda.configuracion.carpetaElegida || tienda.escaneando)
+            SenalEscaneo()
             LabeledContent("Packs construidos",
                            value: "Archivos › Peanuts › packs")
             LabeledContent("Carpeta de partidas",
@@ -493,7 +911,7 @@ struct AjustesView: View {
         Section("Espacio") {
             Toggle("Cargar NSP/XCI directamente", isOn: $tienda.ajustes.directoNSP)
             nota("Sin efecto en iOS todavía: se guarda, pero hoy construir y jugar no leen tu NSP/XCI directamente sin segunda copia.")
-            LabeledContent("Juegos encontrados", value: "\(tienda.biblioteca.count)")
+            LabeledContent("Juegos encontrados", value: "\(juegosEncontrados(tienda))")
             LabeledContent("Almacenamiento",
                            value: textoCantidad(
                         tienda.biblioteca.filter { $0.estaListo }.count,
@@ -519,8 +937,14 @@ struct AjustesView: View {
             ("Un aviso puede tener segunda línea",
              "Más tranquila, debajo", "info.circle"),
         ]
+        // PopupQueue.samples: de uno en uno enseña uno;
+        // si no, los que caben y uno más que espera su
+        // turno, con su texto. Aquí salían dos con «de
+        // uno en uno» y nunca el que espera (r60).
         let caben: Int = tienda.ajustes.avisosALaVez
-        return Array(todas.prefix(min(todas.count, caben + 1)))
+        if caben <= 1 { return Array(todas.prefix(1)) }
+        return Array(todas.prefix(min(todas.count, caben)))
+            + [("Este esperó su turno", nil, "info.circle")]
     }
 
     /// La línea de la fila de Experiencia suave
@@ -564,6 +988,10 @@ struct AjustesView: View {
             Button("Cambiar en la configuración inicial") {
                 tienda.reabrirConfiguracion()
             }
+            .disabled(reabrirBloqueado)
+            if reabrirBloqueado {
+                nota("Un kit se está descargando o espera tu sí en App: termina eso antes de abrir la configuración inicial, o ese sí se perdería.")
+            }
             nota("Solo tus propios archivos, volcados de tu consola. Nunca salen del iPhone.")
         }
         Section("Idioma") {
@@ -572,7 +1000,10 @@ struct AjustesView: View {
             // cercano; si la consola no lo tiene, inglés EE. UU.);
             // el resto son sus 18 códigos, guardados como código.
             Picker("Idioma de la consola", selection: $tienda.ajustes.idiomaConsola) {
-                Text("Idioma del teléfono").tag("Idioma del teléfono")
+                // Con el resuelto, como GameLanguage.label:
+                // «Idioma del teléfono · Español (España)» (r62).
+                Text(CatalogoInterruptores.etiquetaTelefono)
+                    .tag("Idioma del teléfono")
                 ForEach(Array(Self.idiomasConsola.enumerated()),
                         id: \.offset) { _, idioma in
                     Text(idioma.1).tag(idioma.0)
@@ -603,6 +1034,15 @@ struct AjustesView: View {
                         de: tienda.ajustes.horaDelDiaGlobal) ?? Date() },
                     set: { tienda.ajustes.horaDelDiaGlobal =
                         HoraConsola.texto(de: $0) }))
+                    // En español y gregoriano, como el resto
+                    // de fechas: el picker seguía el idioma
+                    // y el calendario del iPhone (año 2569
+                    // con el budista) en medio de la UI
+                    // española (r59, gemelo de r58).
+                    .environment(\.locale,
+                                 Locale(identifier: "es_ES"))
+                    .environment(\.calendar,
+                                 Calendar(identifier: .gregorian))
                 nota("El próximo juego arranca con su reloj en esa fecha y hora y sigue corriendo desde ahí. El reloj del teléfono no se toca.")
             }
         }
@@ -638,14 +1078,14 @@ struct AjustesView: View {
             Picker("Reescalador", selection: $tienda.ajustes.reescaladorGlobal) {
                 ForEach(Reescalador.allCases, id: \.self) { Text($0.rawValue).tag($0) }
             }
-            nota("MetalFX es el equivalente en iOS de SGSR/FSR del original.")
+            nota("MetalFX es el equivalente en iOS de SGSR/FSR del original y es el único con lector propio (DM_PRESENT_UPSCALE/DM_UPSCALER). Nativo deja el reescalador del juego; Bilineal y Vecino más cercano hoy hacen lo mismo que Nativo en el arranque (present bilineal y reescalador del juego): el bilineal interno y el vecino del original no tienen lector en iOS, sin efecto en iOS.")
             Picker("Nitidez", selection: $tienda.ajustes.nitidezGlobal) {
                 ForEach(Array(Nitidez.pasos.enumerated()),
                         id: \.offset) { _, paso in
                     Text(paso.nombre).tag(paso.valor)
                 }
             }
-            nota("Sin efecto en iOS todavía: la nitidez del original es del reescalador Vulkan; el present Metal aún no la lee.")
+            nota("Sin efecto en iOS todavía: en el original la nitidez solo sale con FSR 1 y es de su reescalador Vulkan; el present Metal aún no la lee. Cada juego puede fijar la suya en su página, en Gráficos.")
             // Los 6 modos del original (CrtFilter.MODES): el
             // valor por defecto de cada juego.
             Picker("Filtro CRT", selection: $tienda.ajustes.filtroCRTModo) {
@@ -656,7 +1096,7 @@ struct AjustesView: View {
             }
             Toggle("Filtro CRT en el panel companion",
                    isOn: $tienda.ajustes.filtroCRTCompanion)
-            nota("Sin efecto en iOS todavía: el modo se guarda y viaja como DM_VK_CRT, como en Android, pero el present de iOS (Metal) aún no lo lee y no cambia la imagen; el del panel companion tampoco. Cada juego puede fijar el suyo en su página, en Gráficos.")
+            nota("El modo viaja como DM_VK_CRT, como en Android, pero el present principal de iOS (Metal) aún no lo lee y no cambia la imagen del juego; sobre el frame del panel companion sí se dibuja si el interruptor de abajo está encendido. Cada juego puede fijar el suyo en su página, en Gráficos.")
             // Por rango (Prefs.DRS): el defecto de cada juego.
             Picker("Resolución dinámica",
                    selection: $tienda.ajustes.resolucionDinamicaIndiceGlobal) {
@@ -668,14 +1108,24 @@ struct AjustesView: View {
             nota("El tamaño de render más bajo, hasta el 100 %; viaja como DM_DRS y solo actúa en los juegos con filas de resolución dinámica en su perfil, como en el original.")
         }
         Section("Velocidad") {
-            Picker("Límite de fps", selection: $tienda.ajustes.limiteFpsGlobal) {
+            // Como Prefs.fpsCap: Predeterminado (cada juego,
+            // su perfil) es el defecto y los únicos valores
+            // globales son 60/30/20/15 o el del juego;
+            // 40/45/90/120 solo existen por juego.
+            Picker("Límite de fps", selection: Binding<Int>(
+                get: { tienda.ajustes.limiteFpsGlobal ?? -1 },
+                set: { nuevo in
+                    tienda.ajustes.limiteFpsGlobal =
+                        nuevo < 0 ? nil : nuevo
+                    tienda.ajustes.limiteFpsGlobalFijado = true
+                })) {
+                Text("Predeterminado (el de cada juego)").tag(-1)
                 Text("El del juego").tag(0)
-                ForEach([15, 20, 30, 40, 45, 60], id: \.self) {
+                ForEach([60, 30, 20, 15], id: \.self) {
                     Text("\($0)").tag($0)
                 }
-                Text("90 (experimental)").tag(90)
-                Text("120 (experimental)").tag(120)
             }
+            nota("Predeterminado: manda el defecto del perfil de cada juego (su fps_limit, o 60 en los que solo pacean presents) y ese defecto gana a este global, como en el original; en los demás juegos este global es su límite, salvo si su perfil ofrece modos concretos y el global no está entre ellos (entonces manda el objetivo de su perfil). 40, 45, 90 y 120 solo se eligen por juego, en su página, en Gráficos, y solo si su perfil los ofrece.")
             Toggle("Generación de fotogramas",
                    isOn: $tienda.ajustes.generacionFotogramasGlobal)
             nota("Sin Lossless.dll: en iOS viaja como DM_FRAMEGEN al arranque, el método sobre Metal; cada juego puede apagarlo en su página.")
@@ -688,7 +1138,18 @@ struct AjustesView: View {
                 }
             }
             Toggle("Mostrar fps", isOn: $tienda.ajustes.mostrarFps)
-            nota("La píldora, como en el original: Mínimo solo fps; Normal añade la temperatura; Completo añade gráfico, 1 % más bajo, batería y RAM (el consumo no tiene fuente en iOS y el tiempo por fotograma va en la tabla, no en la píldora). Personalizado son tus líneas propias: en iOS aún no tiene interruptores por línea y enseña lo de Completo. «Mostrar fps» apaga solo la línea de fps, no la píldora entera; Apagado conserva el ajuste elegido. Estos son los valores «Predeterminado» de cada juego; en sus diálogos van primero. Calidad original por defecto.")
+            if tienda.ajustes.overlay == "Personalizado" {
+                Toggle("Gráfico de fotogramas",
+                       isOn: $tienda.ajustes.overlayGrafico)
+                Toggle("1 % más bajo",
+                       isOn: $tienda.ajustes.overlayBajo1)
+                Toggle("Estado térmico",
+                       isOn: $tienda.ajustes.overlayTermico)
+                Toggle("Batería",
+                       isOn: $tienda.ajustes.overlayBateria)
+                Toggle("RAM", isOn: $tienda.ajustes.overlayRAM)
+            }
+            nota("La píldora, como en el original: Mínimo solo fps; Normal añade la temperatura; Completo añade gráfico, 1 % más bajo, batería y RAM (el consumo no tiene fuente en iOS y el tiempo por fotograma va en la tabla, no en la píldora). Personalizado son tus líneas propias, elegidas con los interruptores de arriba. «Mostrar fps» apaga solo la línea de fps, no la píldora entera; Apagado conserva el ajuste elegido. Estos son los valores «Predeterminado» de cada juego; en sus diálogos van primero. Calidad original por defecto.")
         }
     }
 
@@ -710,7 +1171,8 @@ struct AjustesView: View {
                 get: { Self.botonMenuValido(tienda.ajustes.botonMenuRapido) },
                 set: { tienda.ajustes.botonMenuRapido = $0 })) {
                 ForEach(["Inicio del mando", "− y + mantenidos",
-                         "Ambos (como el original)"], id: \.self) {
+                         "Ambos (como el original)", "Apagado"],
+                        id: \.self) {
                     Text($0).tag($0)
                 }
             }
@@ -734,7 +1196,7 @@ struct AjustesView: View {
                     Text($0).tag($0)
                 }
             }
-            nota("Sin efecto en iOS todavía: tamaño y texto del menú existen en el original pero el menú de iOS aún no los aplica, y en iOS los menús son siempre dos (sesión a la izquierda, rápido a la derecha); «Un menú a la derecha» se guarda sin cambiar nada.")
+            nota("Tamaño y texto mandan en los menús en el juego (ancho y paso de texto del original). En iOS los menús son siempre dos (sesión a la izquierda, rápido a la derecha); «Un menú a la derecha» aún no tiene lector y se guarda sin cambiar nada.")
         }
     }
 
@@ -748,7 +1210,7 @@ struct AjustesView: View {
                     Text($0).tag($0)
                 }
             }
-            nota("Sin efecto en iOS todavía: sin companion el panel enseña estadísticas en vivo, como el original; elegir carátula o nada se guarda sin cambiarlo.")
+            nota("Sin frame companion, el panel enseña lo elegido: estadísticas en vivo, la carátula o nada, como el original.")
         }
         Section("Imagen") {
             Picker("Forma", selection: $tienda.ajustes.formaPantalla) {
@@ -769,6 +1231,9 @@ struct AjustesView: View {
                         TamanoImagen.normalizado($0) }),
                        in: TamanoImagen.minimo...TamanoImagen.maximo,
                        step: TamanoImagen.paso)
+                    .accessibilityLabel("Tamaño de la imagen")
+                    .accessibilityValue(
+                        "\(Int(TamanoImagen.normalizado(tienda.ajustes.tamanoPantalla) * 100))%")
                 Text("\(Int(TamanoImagen.normalizado(
                     tienda.ajustes.tamanoPantalla) * 100))%")
                     .monospacedDigit()
@@ -778,7 +1243,7 @@ struct AjustesView: View {
                     Text($0).tag($0)
                 }
             }
-            nota("Tamaño en los pasos del original (50–100 % de 5 en 5) y posición mandan en vivo y al arrancar; por debajo del 60 % el front lo deja en 60 %. La forma no tiene lector en iOS (sin efecto en iOS): Estirar se guarda sin cambiar la imagen, y Rellenar solo existe en el original en juegos con plan de aspecto en su perfil, así que aquí no se ofrece.")
+            nota("Estos son los valores «Predeterminado» de cada juego: en su página, en Gráficos, cada uno puede fijar forma, tamaño y posición propios, como el Display del original. Tamaño en los pasos del original (50–100 % de 5 en 5) y posición mandan en vivo y al arrancar; por debajo del 60 % el front lo deja en 60 %. La forma no tiene lector en iOS (sin efecto en iOS): Estirar se guarda sin cambiar la imagen; rellenar de verdad es «Forma de la pantalla» en Relación de aspecto de cada juego, en los que traen plan o cámara.")
         }
         Section("Pantalla") {
             // Las 4 del original (Prefs.ROTATION_NAMES), en su
@@ -791,7 +1256,7 @@ struct AjustesView: View {
             }
             Toggle("Mantener pantalla encendida preparando",
                    isOn: $tienda.ajustes.pantallaEncendidaPreparando)
-            nota("Sin efecto en iOS todavía: la rotación y la pantalla encendida se guardan; se aplicarán con la ventana de juego. Intercambiar pantallas y TV como tal no existen en iOS; AirPlay es espejo.")
+            nota("Mantener pantalla encendida preparando manda al construir y escanear: apagado, el autobloqueo de iOS sigue puesto. La rotación aún no tiene lector en iOS y se guarda. Intercambiar pantallas y TV como tal no existen en iOS; AirPlay es espejo.")
         }
     }
 
@@ -821,17 +1286,20 @@ struct AjustesView: View {
                            value: textoCantidad(
                         tienda.ajustes.kitsImportados.count,
                         "importado", "importados"))
-            Toggle("Buscar kits nuevos", isOn: Binding(
-                get: { FeedKits.permitido },
-                set: { FeedKits.permitir($0) }))
+            Toggle("Buscar kits nuevos", isOn: $buscarKitsFeed)
+                .onChange(of: buscarKitsFeed) { _, nuevo in
+                    FeedKits.permitir(nuevo)
+                }
             nota("Una vez al día en Wi-Fi, desde peanuts-kits en GitHub: en segundo plano si iOS lo permite (BGTask; en LiveContainer puede no correr) y al abrir la app si toca. Cada kit viene firmado y la app lo comprueba antes de usarlo. Apagado: no se descarga nada. También se importan desde la pestaña Importar.")
-            if FeedKits.permitido {
-                Picker("Kits por adelantado", selection: Binding(
-                    get: { FeedKits.modo },
-                    set: { FeedKits.modo = $0 })) {
+            if buscarKitsFeed {
+                Picker("Kits por adelantado",
+                       selection: $modoKitsFeed) {
                     Text("Para mis juegos").tag("mine")
                     Text("Para todos los juegos").tag("all")
                     Text("Solo al construir").tag("build")
+                }
+                .onChange(of: modoKitsFeed) { _, nuevo in
+                    FeedKits.modo = nuevo
                 }
             }
             Toggle("Kits para la próxima versión", isOn: $kitsSiguientes)
@@ -845,21 +1313,24 @@ struct AjustesView: View {
                     UserDefaults.standard.set(
                         nuevo, forKey: "pnk_feed.companions_auto")
                 }
-            if FeedKits.permitido || companionsAutomaticos {
-                Toggle("Usar datos móviles", isOn: Binding(
-                    get: { FeedKits.datosMoviles },
-                    set: { FeedKits.datosMoviles = $0 }))
+            if buscarKitsFeed || companionsAutomaticos {
+                Toggle("Usar datos móviles",
+                       isOn: $datosMovilesFeed)
+                    .onChange(of: datosMovilesFeed) { _, nuevo in
+                        FeedKits.datosMoviles = nuevo
+                    }
             }
             nota("Como el original: los kits que esperan a la próxima versión de la app también se bajan por adelantado (encendido por defecto), y los companions se instalan y actualizan solos una vez al día. Sin efecto en iOS todavía: se guardan, pero la descarga de iOS aún no los lee. «Usar datos móviles» es la puerta de ambos: apagado, lo automático solo va por Wi-Fi, también los companions.")
-            Button(buscandoKits ? "Buscando…" : "Buscar kits ahora") {
-                buscandoKits = true
+            Button(trabajoKits.buscando
+                   ? "Buscando…" : "Buscar kits ahora") {
+                trabajoKits.buscando = true
                 Task {
                     feedKits = await FeedKits.sincronizar(
                         aPeticionDelJugador: true)
-                    buscandoKits = false
+                    trabajoKits.buscando = false
                 }
             }
-            .disabled(buscandoKits)
+            .disabled(trabajoKits.buscando)
             .onAppear {
                 if feedKits == nil { feedKits = FeedKits.instantaneaGuardada() }
             }
@@ -879,64 +1350,6 @@ struct AjustesView: View {
                 }
             }
             nota("Los companions se instalan desde archivo en la página de cada juego, en Pantalla compañera; el panel ya está en cada juego. Los automáticos se guardan arriba, aún sin efecto en iOS.")
-        }
-        // Permiso antes de descargar: sin este sí no se toca la red
-        // para este kit, esté el feed permitido o no.
-        .confirmationDialog("¿Descargar e instalar este kit?",
-                            isPresented: Binding(
-                                get: { kitPendiente != nil },
-                                set: { if !$0 { kitPendiente = nil } }),
-                            titleVisibility: .visible) {
-            Button("Descargar e instalar") {
-                if let entrada = kitPendiente {
-                    kitPendiente = nil
-                    descargarKitDelFeed(entrada)
-                }
-            }
-            Button("Cancelar", role: .cancel) { kitPendiente = nil }
-        } message: {
-            Text(textoPermisoKit(kitPendiente))
-        }
-        // Tier 2: el kit bajado no está firmado; solo se instala con
-        // este sí explícito, como el «Confío en este archivo» del
-        // original. Decir no descarta la descarga.
-        .confirmationDialog("Este kit no está firmado",
-                            isPresented: Binding(
-                                get: { kitSinFirmarPendiente != nil },
-                                set: {
-                                    // Cerrar sin responder también es
-                                    // un no: la descarga se descarta.
-                                    if !$0, let preparado = kitSinFirmarPendiente {
-                                        FeedKits.descartarKitPreparado(preparado)
-                                        kitSinFirmarPendiente = nil
-                                    }
-                                }),
-                            titleVisibility: .visible) {
-            Button("Confío en este archivo: instalar") {
-                if let preparado = kitSinFirmarPendiente {
-                    kitSinFirmarPendiente = nil
-                    Task {
-                        await instalarKitDelFeed(preparado,
-                                                 permitirSinFirmar: true)
-                    }
-                }
-            }
-            Button("No instalar", role: .cancel) {
-                if let preparado = kitSinFirmarPendiente {
-                    FeedKits.descartarKitPreparado(preparado)
-                    aviso = "No se ha instalado el kit de "
-                        + "\(preparado.entrada.nombre) y la descarga "
-                        + "se ha descartado."
-                }
-                kitSinFirmarPendiente = nil
-            }
-        } message: {
-            Text("«\(kitSinFirmarPendiente?.entrada.nombre ?? "")», kit "
-                 + "\(kitSinFirmarPendiente?.versionKit ?? ""). Puede "
-                 + "cambiar los ajustes y las listas de shaders de este "
-                 + "juego. No puede cambiar el código del juego: la app "
-                 + "lo rechaza sin firma. Solo este archivo; la app "
-                 + "pregunta por cada uno.")
         }
         Section("Aspecto") {
             Picker("Vista de inicio", selection: $tienda.ajustes.vistaInicio) {
@@ -974,11 +1387,32 @@ struct AjustesView: View {
                         Text(color.nombre).tag(color.nombre)
                     }
                 }
+                // ThemePage: el slider nace en la mínima
+                // que el texto necesita y va de 1 en 1 %;
+                // desde 0 de 5 en 5 la etiqueta enseñaba
+                // un % que no mandaba (r61).
+                let minimaAtenuacion = TemaPeanuts
+                    .atenuacionMinima(
+                        fondo: tienda.ajustes
+                            .temaFondoPersonalizado,
+                        color: tienda.ajustes
+                            .temaColorPersonalizado)
                 HStack {
                     Text("Atenuación")
-                    Slider(value: $tienda.ajustes.temaAtenuacionPersonalizado,
-                           in: 0...0.95, step: 0.05)
-                    Text("\(Int((tienda.ajustes.temaAtenuacionPersonalizado * 100).rounded())) %")
+                    if minimaAtenuacion < 0.95 {
+                        Slider(value: Binding(
+                            get: { max(minimaAtenuacion,
+                                       tienda.ajustes
+                                        .temaAtenuacionPersonalizado) },
+                            set: { tienda.ajustes
+                                .temaAtenuacionPersonalizado = $0 }),
+                               in: minimaAtenuacion...0.95,
+                               step: 0.01)
+                            .accessibilityLabel("Atenuación")
+                            .accessibilityValue(
+                                "\(Int((max(minimaAtenuacion, tienda.ajustes.temaAtenuacionPersonalizado) * 100).rounded())) %")
+                    }
+                    Text("\(Int((max(minimaAtenuacion, tienda.ajustes.temaAtenuacionPersonalizado) * 100).rounded())) %")
                         .monospacedDigit()
                 }
                 nota("El color se atenúa hacia el fondo al menos lo que el texto necesita para leerse; la atenuación solo puede subir desde ahí, como en el original. La imagen de fondo y los paneles/esquinas/foco del personalizado aún no están en iOS.")
@@ -995,7 +1429,7 @@ struct AjustesView: View {
             Toggle("Vibración", isOn: $tienda.ajustes.vibracionApp)
             Toggle("Movimiento reducido", isOn: $tienda.ajustes.movimientoReducido)
             Toggle("Sonidos de menú", isOn: $tienda.ajustes.sonidosMenu)
-            nota("La vibración y el movimiento reducido ya mandan en la app. Los sonidos de menú, sin efecto en iOS todavía: se guardan y aún no hay sonidos que reproducir.")
+            nota("La vibración y el movimiento reducido ya mandan en la app. La vibración de aquí no apaga la del juego o el mando: esa va por juego, en su página, en Controles. Los sonidos de menú, sin efecto en iOS todavía: se guardan y aún no hay sonidos que reproducir.")
         }
         Section("Avisos emergentes") {
             Toggle("Avisos emergentes", isOn: $tienda.ajustes.avisosEmergentes)
@@ -1102,7 +1536,7 @@ struct AjustesView: View {
                 let carpeta: String = tienda.configuracion.carpetaElegida
                     ? "elegida" : "sin elegir"
                 aviso = "Claves: \(claves) · Firmware: \(firmware) · "
-                    + "Carpeta: \(carpeta) · Juegos: \(tienda.biblioteca.count). "
+                    + "Carpeta: \(carpeta) · Juegos: \(juegosEncontrados(tienda)). "
                     + "Motor: \(PuenteMotor.estadoTexto). La memoria ampliada "
                     + "y el JIT se comprueban en LiveContainer al jugar."
             }
@@ -1137,8 +1571,13 @@ struct AjustesView: View {
         }
         Section("Preguntas y registros") {
             Button("Preguntas y respuestas") { mostrandoAyuda = true }
-            ShareLink(item: textoRegistro) {
-                Label("Compartir registro", systemImage: "square.and.arrow.up")
+            // Bajo demanda: ShareLink(item:) copiaba el
+            // registro entero (hasta 4 MB) en cada render.
+            Button {
+                exportandoRegistro = true
+            } label: {
+                Label("Compartir registro",
+                      systemImage: "square.and.arrow.up")
             }
             nota("El registro de cada juego está en su página, en Ayuda. Nada se envía sin tu permiso.")
         }
@@ -1146,8 +1585,7 @@ struct AjustesView: View {
 
     private static func megas(_ bytes: UInt64) -> String {
         bytes == 0 ? "—"
-            : String(format: "%.0f MB", locale: Locale(identifier: "es_ES"),
-                     Double(bytes) / 1_048_576)
+            : formatoJava(Double(bytes) / 1_048_576, 0) + " MB"
     }
 
     private func textoSonda(_ sonda: PuenteMotor.Sonda) -> String {
@@ -1167,7 +1605,7 @@ struct AjustesView: View {
         let registroMotor = PuenteMotor.registro()
         return """
         Peanuts Native iOS 0.2.3
-        Juegos encontrados: \(tienda.biblioteca.count)
+        Juegos encontrados: \(juegosEncontrados(tienda))
         Motor: \(PuenteMotor.estadoTexto)
 
         Registro del motor:
@@ -1196,9 +1634,94 @@ struct AjustesView: View {
         }
     }
 
+    /// Caducidad de la firma de esta copia: la fecha del
+    /// perfil de aprovisionamiento embebido, si lo hay. En
+    /// LiveContainer la invitada puede no traerlo: entonces
+    /// manda la firma de LiveContainer/SideStore y se dice,
+    /// sin inventar una fecha.
+    /// La fecha no cambia con la copia instalada: se lee
+    /// una vez, no en cada render de Acerca de (r34;
+    /// nombrado en r33). Los días que quedan sí se
+    /// calculan al pintar, con la fecha de hoy.
+    /// Hay perfil embebido aunque no se haya podido leer
+    /// su fecha (pasa de 1 MiB, plist ilegible): decir
+    /// «sin perfil (LiveContainer)» mandaba a renovar
+    /// donde no era.
+    private static let hayPerfilEmbebido: Bool =
+        Bundle.main.url(forResource: "embedded",
+                        withExtension: "mobileprovision") != nil
+
+    private static let caducidadFirma: Date? = {
+        guard let url = Bundle.main.url(
+                forResource: "embedded",
+                withExtension: "mobileprovision"),
+              let datos = url.datosSiNoPasaDe(1 << 20),
+              let texto = String(data: datos, encoding: .isoLatin1),
+              let inicio = texto.range(of: "<?xml"),
+              // El cierre se busca tras la apertura: un
+              // «</plist>» en el binario anterior hacía un
+              // rango al revés y crasheaba Acerca de (r34).
+              let fin = texto.range(
+                  of: "</plist>",
+                  range: inicio.upperBound..<texto.endIndex),
+              let plist = texto[inicio.lowerBound..<fin.upperBound]
+                  .data(using: .isoLatin1),
+              let objeto = try? PropertyListSerialization
+                  .propertyList(from: plist, format: nil),
+              let dict = objeto as? [String: Any]
+        else { return nil }
+        return dict["ExpirationDate"] as? Date
+    }()
+
+    private var textoFirma: String {
+        guard let caduca = Self.caducidadFirma else {
+            if Self.hayPerfilEmbebido {
+                return "Esta copia trae perfil embebido, pero "
+                    + "no se ha podido leer su fecha de "
+                    + "caducidad: mírala y renuévala en "
+                    + "SideStore/LiveContainer antes de que "
+                    + "caduque o la app dejará de abrir."
+            }
+            return "Sin perfil embebido (LiveContainer): la "
+                + "caducidad es la de la firma de "
+                + "LiveContainer/SideStore; mírala y renuévala "
+                + "allí antes de que caduque o la app dejará "
+                + "de abrir."
+        }
+        let dias = Calendar.current.dateComponents(
+            [.day], from: Calendar.current.startOfDay(for: Date()),
+            to: Calendar.current.startOfDay(for: caduca)).day ?? 0
+        // En español como el resto de fechas de pantalla:
+        // formatted(date:time:) sigue el idioma del
+        // teléfono y con el iPhone en inglés esta fecha
+        // salía en inglés en medio de la UI en español.
+        let formatoFecha = DateFormatter()
+        formatoFecha.calendar =
+            Calendar(identifier: .gregorian)
+        formatoFecha.locale = Locale(identifier: "es_ES")
+        formatoFecha.dateStyle = .medium
+        formatoFecha.timeStyle = .none
+        let fecha = formatoFecha.string(from: caduca)
+        // Caducada esta misma mañana: por días salía
+        // «caduca hoy, renueva antes» con la firma ya
+        // vencida; manda la hora, no el día.
+        if caduca <= Date() {
+            return "Caducó el \(fecha): renueva la firma en "
+                + "SideStore/LiveContainer para seguir abriendo "
+                + "la app; tus packs y partidas no se pierden."
+        }
+        return "Caduca el \(fecha) ("
+            + (dias == 0 ? "hoy" : dias == 1 ? "mañana"
+               : "quedan \(dias) días")
+            + "): renueva la firma en SideStore/LiveContainer "
+            + "antes de esa fecha o la app dejará de abrir; "
+            + "tus packs y partidas no se pierden."
+    }
+
     @ViewBuilder private var acercaDe: some View {
         Section("Peanuts Native") {
-            LabeledContent("Versión", value: "peanuts-native-0.2.3")
+            LabeledContent("Versión", value: "peanuts-native-0.2.3-1")
+            nota(textoFirma)
             Button("Juegos con perfil (\(tienda.catalogoCompleto.count))") {
                 mostrandoCatalogo = true
             }

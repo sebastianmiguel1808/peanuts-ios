@@ -15,12 +15,31 @@ import UniformTypeIdentifiers
 /// bookmark con alcance de seguridad (ver `Tienda`).
 struct ConfiguracionInicialView: View {
     @EnvironmentObject var tienda: Tienda
+    @Environment(\.dynamicTypeSize) private var tamanoTexto
     @State private var selector: Selector?
     @State private var destino: Selector?   // copia para el cierre del selector
     @State private var bienvenidaVista = false
     /// Paso 5: encendido hasta que el jugador lo apaga, como el
     /// original; se guarda con «Continuar», nada se descarga antes.
     @State private var buscarKits = !FeedKits.respondido || FeedKits.permitido
+    /// Si el jugador tocó el interruptor en este
+    /// asistente: sin tocar, el espejo puede quedar
+    /// rancio si el permiso cambia en otra ventana
+    /// y Continuar guardaba el valor viejo (r42).
+    @State private var buscarKitsTocado = false
+    /// Lo que el interruptor enseña y Continuar guarda:
+    /// tocado, lo del jugador; sin tocar, lo vigente
+    /// ahora (sin responder aún, el sí por defecto del
+    /// original). Antes el interruptor y el texto bajo
+    /// él enseñaban el espejo de cuando nació la vista
+    /// si el permiso cambiaba en otra ventana con el
+    /// paso 5 ya visible, aunque Continuar ya guardaba
+    /// lo vigente (residual r43, r44).
+    private var buscarKitsEfectivo: Bool {
+        buscarKitsTocado
+            ? buscarKits
+            : !FeedKits.respondido || FeedKits.permitido
+    }
 
     enum Selector: String, Identifiable {
         case claves, firmware, carpetaJuegos
@@ -47,6 +66,13 @@ struct ConfiguracionInicialView: View {
     var body: some View {
         ZStack {
             tema.fondo.ignoresSafeArea()
+            // Al cambiar de paso se vuelve arriba (r93):
+            // «Continuar» vive abajo y el paso nuevo
+            // nacía con el desplazamiento del anterior,
+            // su título y su texto fuera de pantalla;
+            // con VoiceOver el foco quedaba en un botón
+            // que ya era de otro paso.
+            ScrollViewReader { lector in
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
                     cabecera
@@ -61,6 +87,17 @@ struct ConfiguracionInicialView: View {
                 .padding(20)
                 .frame(maxWidth: 640)
                 .frame(maxWidth: .infinity)
+                .id("arriba")
+            }
+            .onChange(of: paso) { _, nuevo in
+                lector.scrollTo("arriba", anchor: .top)
+                AccessibilityNotification
+                    .Announcement("Paso \(nuevo) de 5: "
+                                  + tituloPaso).post()
+            }
+            .onChange(of: enBienvenida) { _, _ in
+                lector.scrollTo("arriba", anchor: .top)
+            }
             }
         }
         .fileImporter(isPresented: Binding(
@@ -68,7 +105,7 @@ struct ConfiguracionInicialView: View {
                         set: { if !$0 { selector = nil } }),
                       allowedContentTypes: selector?.tipos ?? [.item],
                       allowsMultipleSelection: false) { resultado in
-            defer { selector = nil }
+            defer { selector = nil; destino = nil }
             // Ningún fallo del selector queda silencioso: cancelar
             // no avisa, todo lo demás dice qué pasó y qué hacer. El
             // aviso lo presenta la raíz de la app (tienda.aviso).
@@ -116,7 +153,7 @@ struct ConfiguracionInicialView: View {
                 Text("Peanuts Native")
                     .font(.title2.bold())
                     .foregroundStyle(tema.texto)
-                Text("peanuts-native-0.2.3")
+                Text("peanuts-native-0.2.3-1")
                     .font(.caption)
                     .foregroundStyle(tema.texto2)
                 Text(enBienvenida ? "Bienvenido" : "Paso \(paso) de 5")
@@ -167,6 +204,7 @@ struct ConfiguracionInicialView: View {
                 .foregroundStyle(tema.texto2)
                 .fixedSize(horizontal: false, vertical: true)
             HStack {
+                botonCerrarReabierta
                 Spacer()
                 botonAmarillo("Configurar") { bienvenidaVista = true }
             }
@@ -200,7 +238,10 @@ struct ConfiguracionInicialView: View {
                     .foregroundStyle(tema.peligro)
             }
             if paso == 5 {
-                Toggle(isOn: $buscarKits) {
+                Toggle(isOn: Binding(
+                    get: { buscarKitsEfectivo },
+                    set: { buscarKits = $0
+                           buscarKitsTocado = true })) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Buscar kits nuevos").bold()
                             .foregroundStyle(tema.texto)
@@ -210,7 +251,13 @@ struct ConfiguracionInicialView: View {
                     }
                 }
                 .tint(tema.acento)
-                Text(buscarKits
+                .onAppear {
+                    if !buscarKitsTocado {
+                        buscarKits = !FeedKits.respondido
+                            || FeedKits.permitido
+                    }
+                }
+                Text(buscarKitsEfectivo
                      ? "Cada kit viene firmado y la app lo comprueba antes de usarlo."
                      : "No se descarga nada. Puedes encenderlo luego en Ajustes, en App.")
                     .font(.caption)
@@ -281,9 +328,17 @@ struct ConfiguracionInicialView: View {
         case 2: return c.nombreClaves.map { "Claves añadidas: \($0)" }
         case 3: return c.nombreFirmware.map { "Firmware añadido: \($0)" }
         case 4: return c.nombreCarpetaJuegos.map { "Carpeta elegida: \($0)" }
-        default: return FeedKits.respondido
-            ? (FeedKits.permitido ? "Buscará kits nuevos" : "No buscará kits nuevos")
-            : nil
+        default:
+            // La pastilla es lo guardado, no el interruptor
+            // sin guardar: si el jugador lo cambió y aún no
+            // tocó Continuar, decir «Buscará/No buscará»
+            // según el valor viejo mentía (r34).
+            return FeedKits.respondido
+                && buscarKitsEfectivo == FeedKits.permitido
+                ? (FeedKits.permitido
+                   ? "Buscará kits nuevos"
+                   : "No buscará kits nuevos")
+                : nil
         }
     }
 
@@ -292,19 +347,37 @@ struct ConfiguracionInicialView: View {
     private var botones: some View {
         VStack(spacing: 12) {
             HStack {
+                botonCerrarReabierta
                 if paso > 1 {
                     Button("Atrás") { tienda.retrocederPaso() }
                         .foregroundStyle(tema.acento)
+                        // Objetivo 44 pt (r90): texto plano
+                        // fuera de Form, ~22 pt de alto.
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
                 }
                 Spacer()
                 if (paso == 2 || paso == 3) && !tienda.configuracion.pasoHecho(paso) {
                     Button("Más tarde") { tienda.avanzarPaso() }
                         .foregroundStyle(tema.acento)
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
                 }
             }
-            HStack {
-                Spacer()
-                botonPrincipal
+            // Dynamic Type enorme: «Elegir otro…» y
+            // «Continuar» en columna a la derecha; en fila
+            // se aplastaban y Continuar se cortaba justo
+            // en el primer arranque.
+            if tamanoTexto.isAccessibilitySize {
+                VStack(alignment: .trailing, spacing: 10) {
+                    botonPrincipal
+                }
+                .frame(maxWidth: .infinity, alignment: .trailing)
+            } else {
+                HStack {
+                    Spacer()
+                    botonPrincipal
+                }
             }
         }
     }
@@ -336,11 +409,46 @@ struct ConfiguracionInicialView: View {
             }
         default:
             botonAmarillo("Continuar") {
-                // La respuesta del jugador se guarda ahora; antes de
-                // este sí no se ha descargado nada.
-                FeedKits.permitir(buscarKits)
+                // La respuesta se guarda solo si el setup
+                // termina: sin carpeta, Continuar vuelve al
+                // paso 4 y guardar el sí aquí encendía la
+                // búsqueda diaria (y su descarga) con el
+                // asistente aún sin terminar, contra el
+                // «se guarda con Continuar» de este paso.
+                if tienda.configuracion.carpetaElegida {
+                    // Sin tocar el interruptor manda
+                    // lo guardado ahora, no el espejo
+                    // de cuando nació la vista.
+                    FeedKits.permitir(buscarKitsEfectivo)
+                }
                 tienda.completarConfiguracion()
             }
+        }
+    }
+
+    /// Salida del asistente reabierto a mano (r94):
+    /// reabrirlo desde Importar/Ajustes ponía
+    /// completada=false y paso 1, y no había forma de
+    /// volver atrás sin recorrer los 5 pasos —si la
+    /// app moría en medio, el próximo arranque
+    /// volvía al asistente como si nunca se hubiera
+    /// terminado—. Lo ya elegido en esta reapertura
+    /// queda registrado al elegirlo, así que cerrar
+    /// solo devuelve a la app; el paso 5 sin tocar
+    /// Continuar no guarda su interruptor, como
+    /// antes. En el primer arranque no sale: ahí
+    /// terminar sí exige la carpeta.
+    @ViewBuilder private var botonCerrarReabierta: some View {
+        if tienda.configuracion.reabiertaManual {
+            Button("Cerrar") {
+                tienda.configuracion.completada = true
+                tienda.configuracion.reabiertaManual = false
+            }
+            .foregroundStyle(tema.acento)
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+            .accessibilityLabel(
+                "Cerrar la configuración inicial")
         }
     }
 

@@ -173,15 +173,27 @@ PN_CONSTRUCTOR_API uint32_t pn_constructor_capacidades(void);
 PN_CONSTRUCTOR_API int pn_constructor_encolar(const pn_constructor_peticion_t *peticion,
                            char *error, size_t capacidad_error);
 
-/// Responde a PN_CONSTRUCTOR_ESPERANDO_PERMISO_KIT: permitir != 0 =
-/// «Permitir descargar kits de construcción» (se reintenta la etapa
-/// del kit con descarga permitida); permitir == 0 = no descargar:
-/// el build se cancela sin haber escrito nada, como el original.
-PN_CONSTRUCTOR_API pn_constructor_resultado_t pn_constructor_responder_permiso_kit(int permitir);
+/// Responde a PN_CONSTRUCTOR_ESPERANDO_PERMISO_KIT del trabajo
+/// `id` (el que devolvió pn_constructor_encolar y enseña el JSON
+/// de estado): permitir != 0 = «Permitir descargar kits de
+/// construcción» (se reintenta la etapa del kit con descarga
+/// permitida); permitir == 0 = no descargar: el build se cancela
+/// sin haber escrito nada, como el original. El id manda: si ese
+/// trabajo ya terminó y el siguiente de la cola espera permiso,
+/// se responde PN_CONSTRUCTOR_SIN_TRABAJO y no se concede el
+/// permiso al siguiente (sin id, la respuesta tardía actuaba
+/// sobre el trabajo que hubiera en ese momento). La primera
+/// respuesta manda: repetirla es idempotente y la contraria
+/// devuelve PN_CONSTRUCTOR_SIN_TRABAJO, aunque el hilo aún no
+/// haya despertado y el estado siga esperando permiso.
+PN_CONSTRUCTOR_API pn_constructor_resultado_t pn_constructor_responder_permiso_kit(int id, int permitir);
 
-/// Cancela el build en marcha (o el que espera permiso). Lo ya
-/// construido queda para reanudar (reuse). Los de la cola siguen.
-PN_CONSTRUCTOR_API pn_constructor_resultado_t pn_constructor_cancelar(void);
+/// Cancela el trabajo `id` si es el que está en marcha (o el que
+/// espera permiso). Lo ya construido queda para reanudar
+/// (reuse). Los de la cola siguen. Con otro id (ese trabajo ya
+/// terminó y arrancó el siguiente) devuelve
+/// PN_CONSTRUCTOR_SIN_TRABAJO y no cancela al siguiente.
+PN_CONSTRUCTOR_API pn_constructor_resultado_t pn_constructor_cancelar(int id);
 
 /// Vacía la cola (no toca el build en marcha).
 PN_CONSTRUCTOR_API void pn_constructor_vaciar_cola(void);

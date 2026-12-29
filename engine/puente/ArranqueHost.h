@@ -74,6 +74,7 @@ typedef struct {
     const char *directorio_pack;     ///< obligatorio: argv[1] (main.patched.bin, pack.tsv…)
     const char *romfs;               ///< obligatorio: DM_ROMFS
     const char *ruta_perfil;         ///< obligatorio: DM_PROFILE_PATH (<titleID>.profile.bin)
+    const char *ruta_programas;      ///< DM_PROFILE_PROGRAMS (programs.bin opcional)
     const char *ruta_semilla;        ///< DM_PROFILE_SEED ("" si no hay, como Android)
     const char *directorio_guardado; ///< DM_SAVE (se crea si falta)
     const char *directorio_temporal; ///< DM_TEMP (se crea si falta)

@@ -162,7 +162,8 @@ static void motion_start(void) {
     if (g_motion) return;
     g_motion = [CMMotionManager new];
     if (!g_motion.accelerometerAvailable) { LOG("front end: no accelerometer, shaking the phone does nothing"); return; }
-    const char *e = getenv("DM_SHAKE_G"); double thr = e && atof(e) > 0 ? atof(e) : 1.5;
+    const char *e = getenv("DM_SHAKE_G"); double thr = 1.5;   /* r21: coma decimal */
+    if (e && *e) { char buf[32]; snprintf(buf, sizeof buf, "%s", e); if (!strchr(buf, '.')) { char *cm = strchr(buf, ','); if (cm) *cm = '.'; } double v = atof(buf); if (isfinite(v) && v > 0) thr = v; }
     LOG("front end: shaking the phone shakes the controller (threshold %.2f G)", thr);
     g_motion.accelerometerUpdateInterval = 1.0 / 60;
     NSOperationQueue *q = [NSOperationQueue new]; q.maxConcurrentOperationCount = 1;
@@ -398,8 +399,9 @@ static BOOL parseMenuPosition(NSString *value, CGPoint *out) {
         else _menuMode = DmMenuModeDim;
         _menu.hidden = _menuMode == DmMenuModeOff;   // read once per start: the gear is the only way into the in-game menu, so that menu does not offer this switch
         [self showMenu];
-        NSNumber *saved = [NSUserDefaults.standardUserDefaults objectForKey:k_layout_key];
-        int l = saved ? (int)saved.integerValue : DM_GAME_PAD_LAYOUT;
+        /* r97: objectForKey puede devolver otro tipo plist (defaults corruptos o de otra versión): integerValue sobre un NSArray/NSDictionary lanzaba y tumbaba el arranque. Y DM_SAVED_CHOICES=0 tampoco se respetaba aquí, a diferencia del resto de preferencias. */
+        int l = DM_GAME_PAD_LAYOUT;
+        if (!_ignoreSaved) isExactInt([NSUserDefaults.standardUserDefaults objectForKey:k_layout_key], &l);
         _tap = l == 2 && dm_opmode() == 0;   // Tap only in handheld mode (env.txt's DM_OPMODE may have changed it)
         [self applyOpacity];
         [self applyLayout];
@@ -1102,43 +1104,118 @@ static void pad_report(GCController *c, uint64_t m, float lx, float ly, float rx
     if (cp_poll()) return;   // the controller applet's prompt has the controllers (front_ctrl_support)
     if (g_merge_s2_rumble && m) merge_rumble_to_s2(0);   // DM_PAD_MERGE: a button on this controller takes player 1's rumble back from a Switch 2 pad
     dm_haptics_apple_controller(p, c);
-    int left_side = !c.extendedGamepad && [c.productCategory isEqualToString:@"Nintendo Switch Joy-Con (R)"] ? 1 : 0;
+    int left_side = !c.extendedGamepad && [c.productCategory containsString:@"Joy-Con (R)"] ? 1 : 0;
     int32_t st[4];
     stick_deadzone_stick_f(lx, ly, stick_deadzone_for(left_side, STICK_DEADZONE_GC_DEFAULT), &st[0], &st[1]);
     stick_deadzone_stick_f(rx, ry, stick_deadzone_for(1, STICK_DEADZONE_GC_DEFAULT), &st[2], &st[3]);
     dm_pad_set_player(p, m, st[0], st[1], st[2], st[3]);
 }
 // iOS presents a lone Joy-Con sideways through live input, with no extended gamepad (#2971).
-// Its direction pad is the stick and the face buttons go by position, as in SDL's Apple mapping.
-static GCControllerLiveInput *pad_live_input(GCController *c) {
+// Its direction pad is the stick and the face buttons go by position, as in SDL's Apple mapping:
+// GC X->Switch A (right), A->B (bottom), Y->X (top), B->Y (left), which is also the Mac decoder's
+// sideways table (pad_jc1.h) for both sides. r24: the original issue found iOS 27 listing the
+// physical profile's elements while its change handler brought no presses, so a lone Joy-Con is
+// read as the OR of live input and the physical profile, polled at 120 Hz while it listens, and
+// its elements/first presses are logged by name -- the right Joy-Con is still untested on device,
+// and a quarter-turn mapping must be visible in log.txt, not guessed at.
+static BOOL pad_lone_joycon(GCController *c) {
+    if (!c || c.extendedGamepad) return NO;
     NSString *category = c.productCategory;
-    if ([category isEqualToString:@"Nintendo Switch Joy-Con (L)"] || [category isEqualToString:@"Nintendo Switch Joy-Con (R)"]) return c.input;
-    return nil;
+    return [category containsString:@"Joy-Con"] ||
+           [category containsString:@"JoyCon"];
 }
-static id<GCDirectionPadElement> pad_live_stick(GCControllerLiveInput *input) {
-    return input.dpads[GCInputLeftThumbstick] ?: input.dpads[GCInputDirectionPad];
+static GCControllerLiveInput *pad_live_input(GCController *c) {
+    return pad_lone_joycon(c) ? c.input : nil;
 }
-static BOOL pad_usable(GCController *c) {
-    if (c.extendedGamepad) return YES;
-    GCControllerLiveInput *input = pad_live_input(c);
-    return pad_live_stick(input) || input.buttons[GCInputButtonA] || input.buttons[GCInputButtonX];
+static id pad_stick_from(NSDictionary *dpads) {
+    return dpads[GCInputLeftThumbstick] ?: dpads[GCInputDirectionPad] ?:
+           dpads[GCInputRightThumbstick] ?: dpads.allValues.firstObject;
 }
-static uint64_t pad_live_buttons(GCControllerLiveInput *input) {
+static BOOL pad_button_pressed(id element, BOOL live) {
+    if (!element) return NO;
+    return live ? [[element pressedInput] pressed] : [element isPressed];
+}
+static uint64_t pad_buttons_from(NSDictionary *buttons, BOOL live) {
     uint64_t m = 0;
-    #define K(name, bit) if (input.buttons[name].pressedInput.pressed) m |= 1ull << bit
+    #define K(name, bit) if (pad_button_pressed(buttons[name], live)) m |= 1ull << bit
     K(GCInputButtonX, B_A); K(GCInputButtonA, B_B); K(GCInputButtonY, B_X); K(GCInputButtonB, B_Y);
     K(GCInputLeftShoulder, B_L); K(GCInputRightShoulder, B_R); K(GCInputLeftTrigger, B_ZL); K(GCInputRightTrigger, B_ZR);
-    K(GCInputButtonMenu, B_PLUS); K(GCInputButtonOptions, B_MINUS); K(GCInputLeftThumbstickButton, B_LS);
+    K(GCInputButtonMenu, B_PLUS); K(GCInputButtonOptions, B_MINUS);
+    K(GCInputLeftThumbstickButton, B_LS); K(GCInputRightThumbstickButton, B_RS);   /* r48: el derecho caía en B_LS como el izquierdo (read_pad sí usa B_RS) */
     #undef K
     return m;
+}
+static NSMutableSet<NSString *> *g_joy_logged;
+static void joy_log_first_presses(GCController *c, NSDictionary *buttons, BOOL live) {
+    if (!g_joy_logged) g_joy_logged = [NSMutableSet set];
+    if (g_joy_logged.count >= 64) return;
+    for (NSString *name in buttons) {
+        if (!pad_button_pressed(buttons[name], live)) continue;
+        NSString *key = [NSString stringWithFormat:@"%@|%@|%@", c.productCategory,
+                         live ? @"live" : @"profile", name];
+        if ([g_joy_logged containsObject:key]) continue;
+        [g_joy_logged addObject:key];
+        LOG("controller '%s' (%s): lone Joy-Con %s element '%s' pressed",
+            c.vendorName.UTF8String ?: "?", c.productCategory.UTF8String ?: "?",
+            live ? "live" : "profile", name.UTF8String);
+        if (g_joy_logged.count >= 64) return;
+    }
+}
+static BOOL pad_lone_state(GCController *c, uint64_t *buttons, float *lx, float *ly) {
+    if (!pad_lone_joycon(c)) return NO;
+    GCControllerLiveInput *input = c.input;
+    GCPhysicalInputProfile *profile = c.physicalInputProfile;
+    joy_log_first_presses(c, input.buttons, YES);
+    joy_log_first_presses(c, profile.buttons, NO);
+    *buttons = pad_buttons_from(input.buttons, YES) |
+               pad_buttons_from(profile.buttons, NO);
+    id live_stick = pad_stick_from(input.dpads);
+    id profile_stick = pad_stick_from(profile.dpads);
+    float x1 = live_stick ? [[live_stick xAxis] value] : 0;
+    float y1 = live_stick ? [[live_stick yAxis] value] : 0;
+    float x2 = profile_stick ? [[profile_stick xAxis] value] : 0;
+    float y2 = profile_stick ? [[profile_stick yAxis] value] : 0;
+    /* r26: sanitize before the magnitude compare, not only after: a
+     * NaN live axis made the compare false and centered the stick
+     * even when the profile stick was reporting a real deflection. */
+    if (!isfinite(x1)) x1 = 0;
+    if (!isfinite(y1)) y1 = 0;
+    if (!isfinite(x2)) x2 = 0;
+    if (!isfinite(y2)) y2 = 0;
+    if (x2 * x2 + y2 * y2 > x1 * x1 + y1 * y1) { x1 = x2; y1 = y2; }
+    // r25: a NaN axis reached the poller's lroundf(lx * 256) (UB) and
+    // the deadzone clamp as full deflection; centered is the truth.
+    *lx = isfinite(x1) ? x1 : 0;
+    *ly = isfinite(y1) ? y1 : 0;
+    return YES;
+}
+static BOOL pad_usable(GCController *c) {
+    return c.extendedGamepad != nil || pad_lone_joycon(c);
+}
+static void joy_describe(GCController *c) {
+    static NSMutableSet<NSString *> *described;
+    if (!described) described = [NSMutableSet set];
+    NSString *key = [NSString stringWithFormat:@"%@|%@", c.vendorName, c.productCategory];
+    if ([described containsObject:key]) return;
+    [described addObject:key];
+    GCControllerLiveInput *input = c.input;
+    GCPhysicalInputProfile *profile = c.physicalInputProfile;
+    LOG("controller '%s' (%s): lone Joy-Con sideways; live buttons [%s] dpads [%s]; profile buttons [%s] dpads [%s]",
+        c.vendorName.UTF8String ?: "?", c.productCategory.UTF8String ?: "?",
+        [[input.buttons.allKeys sortedArrayUsingSelector:@selector(compare:)]
+            componentsJoinedByString:@", "].UTF8String ?: "",
+        [[input.dpads.allKeys sortedArrayUsingSelector:@selector(compare:)]
+            componentsJoinedByString:@", "].UTF8String ?: "",
+        [[profile.buttons.allKeys sortedArrayUsingSelector:@selector(compare:)]
+            componentsJoinedByString:@", "].UTF8String ?: "",
+        [[profile.dpads.allKeys sortedArrayUsingSelector:@selector(compare:)]
+            componentsJoinedByString:@", "].UTF8String ?: "");
 }
 static void read_pad(GCController *c) {
     GCExtendedGamepad *g = c.extendedGamepad;
     if (!g) {
-        GCControllerLiveInput *input = pad_live_input(c);
-        if (!input) return;
-        id<GCDirectionPadElement> stick = pad_live_stick(input);
-        pad_report(c, pad_live_buttons(input), stick.xAxis.value, stick.yAxis.value, 0, 0);
+        uint64_t m; float lx, ly;
+        if (pad_lone_state(c, &m, &lx, &ly)) pad_report(c, m, lx, ly, 0, 0);
         return;
     }
     _Static_assert(DM_BTN_A == 1u << B_A && DM_BTN_B == 1u << B_B && DM_BTN_X == 1u << B_X && DM_BTN_Y == 1u << B_Y, "face button bits");
@@ -1150,6 +1227,43 @@ static void read_pad(GCController *c) {
     K(g.dpad.left, B_LEFT); K(g.dpad.up, B_UP); K(g.dpad.right, B_RIGHT); K(g.dpad.down, B_DOWN);
     #undef K
     pad_report(c, m, g.leftThumbstick.xAxis.value, g.leftThumbstick.yAxis.value, g.rightThumbstick.xAxis.value, g.rightThumbstick.yAxis.value);
+}
+// Polling is the third leg beside the two change handlers: if neither
+// handler fires (the iOS 27 profile behaviour in #2971), the state is
+// still read. Only changes are reported, so 120 Hz does not flood
+// pad_report while the Joy-Con sits still.
+static NSMutableArray<GCController *> *g_joy_polled;
+static NSMutableDictionary<NSValue *, NSString *> *g_joy_last;
+static NSTimer *g_joy_timer;
+static void joy_poll_stop(GCController *c) {
+    [g_joy_polled removeObject:c];
+    [g_joy_last removeObjectForKey:[NSValue valueWithPointer:(__bridge const void *)c]];
+    if (!g_joy_polled.count) { [g_joy_timer invalidate]; g_joy_timer = nil; }
+}
+static void joy_poll_start(GCController *c) {
+    if (!g_joy_polled) g_joy_polled = [NSMutableArray array];
+    if (!g_joy_last) g_joy_last = [NSMutableDictionary dictionary];
+    if (![g_joy_polled containsObject:c]) [g_joy_polled addObject:c];
+    if (g_joy_timer) return;
+    g_joy_timer = [NSTimer scheduledTimerWithTimeInterval:1.0 / 120.0
+                                                  repeats:YES
+                                                    block:^(NSTimer *timer) {
+        (void)timer;
+        for (GCController *joy in [g_joy_polled copy]) {
+            if (![GCController.controllers containsObject:joy]) {
+                joy_poll_stop(joy);
+                continue;
+            }
+            uint64_t m; float lx, ly;
+            if (!pad_lone_state(joy, &m, &lx, &ly)) continue;
+            NSString *state = [NSString stringWithFormat:@"%llu/%d/%d",
+                (unsigned long long)m, (int)lroundf(lx * 256), (int)lroundf(ly * 256)];
+            NSValue *key = [NSValue valueWithPointer:(__bridge const void *)joy];
+            if ([g_joy_last[key] isEqualToString:state]) continue;
+            g_joy_last[key] = state;
+            read_pad(joy);
+        }
+    }];
 }
 // Returns YES on first registration, so a controller waiting to join is logged once.
 static int s2pad_blocked(void);
@@ -1168,24 +1282,32 @@ static BOOL pad_listen(GCController *c) {
             (void)el;
             if (profile.valueChangedHandler) read_pad(profile.controller);
         };
-    } else {
+    } else if (pad_lone_joycon(c)) {
         // The system keeps Home and Capture for a lone Joy-Con, as before it had a game input route.
-        GCControllerLiveInput *input = c.input;
-        if (input.elementValueDidChangeHandler) return NO;
+        if ([g_joy_polled containsObject:c]) return NO;
+        joy_describe(c);
         __weak GCController *weak = c;
-        input.elementValueDidChangeHandler = ^(id<GCDevicePhysicalInput> state, id<GCPhysicalInputElement> el) {
-            (void)el;
-            GCController *controller = weak;
-            if (controller && state.elementValueDidChangeHandler) read_pad(controller);
-        };
-    }
+        void (^changed)(id<GCDevicePhysicalInput>, id<GCPhysicalInputElement>) =
+            ^(id<GCDevicePhysicalInput> state, id<GCPhysicalInputElement> el) {
+                (void)el;
+                GCController *controller = weak;
+                if (controller && state.elementValueDidChangeHandler) read_pad(controller);
+            };
+        c.input.elementValueDidChangeHandler = changed;
+        c.physicalInputProfile.elementValueDidChangeHandler = changed;
+        joy_poll_start(c);
+    } else return NO;
     return YES;
 }
 static void pad_unlisten(GCController *c) {
     if (c.extendedGamepad) {
         c.extendedGamepad.valueChangedHandler = nil;
         c.physicalInputProfile.buttons[GCInputButtonShare].pressedChangedHandler = nil;
-    } else pad_live_input(c).elementValueDidChangeHandler = nil;
+    } else if (pad_lone_joycon(c)) {
+        c.input.elementValueDidChangeHandler = nil;
+        c.physicalInputProfile.elementValueDidChangeHandler = nil;
+        joy_poll_stop(c);
+    }
 }
 static const char *pad_name(GCController *c) { return c.vendorName.UTF8String ?: "?"; }
 // Player lights of player p (pad_apple.h), and a log line when it has a player
@@ -1314,8 +1436,10 @@ static void cp_buttons(int *a, int *b) {
         GCExtendedGamepad *g = c.extendedGamepad;
         if (g) { *a |= g.buttonA.isPressed; *b |= g.buttonB.isPressed; }
         else if (pad_usable(c)) {
-            uint64_t m = pad_live_buttons(c.input);
-            *a |= (m & DM_BTN_A) != 0; *b |= (m & DM_BTN_B) != 0;
+            uint64_t m; float lx, ly;
+            if (pad_lone_state(c, &m, &lx, &ly)) {
+                *a |= (m & DM_BTN_A) != 0; *b |= (m & DM_BTN_B) != 0;
+            }
         }
     }
     for (s2_pad *d = dm_switch2_pads(); d; d = d->next) s2_pad_ab(&d->st, a, b);   // Switch 2 controllers (pad_switch2_apple.h)
@@ -1336,13 +1460,20 @@ static UIButton *cp_button(const char *title, SEL action, int primary) {
     UIButton *b = [UIButton buttonWithConfiguration:cfg primaryAction:nil];
     [b addTarget:g_cp_target action:action forControlEvents:UIControlEventTouchUpInside]; return b;
 }
-static void cp_show(void) {   // the card once per prompt; its count and its Done button follow each step
+static int cp_show(void) {   // the card once per prompt; its count and its Done button follow each step. 0: no window to show it in
     const char *env = getenv("DM_CTRL_PROMPT_TEXT"); char t[CP_TEXTS][256];
     for (int i = 0; i < CP_TEXTS; i++) cp_text(env, i, &g_cp, t[i], sizeof t[i]);
+    /* La ventana de la tarjeta se fue (escena desconectada): sin esto
+     * cp_show solo actualizaba el texto de una vista desenganchada y
+     * Done/Cancel quedaban inalcanzables el resto del prompt. Se
+     * reconstruye en la ventana actual; si no hay ninguna, 0 y el
+     * prompt sigue abierto (sin cierre por perder el foco, como en
+     * Switch) hasta el próximo cp_poll. */
+    if (g_cp_view && !g_cp_view.window) { [g_cp_view removeFromSuperview]; g_cp_view = nil; g_cp_count = nil; g_cp_done_btn = nil; }
     if (!g_cp_view) {
         UIWindow *w = g_view.window;
         if (!w) for (UIScene *sc in UIApplication.sharedApplication.connectedScenes) if ([sc isKindOfClass:UIWindowScene.class]) for (UIWindow *x in ((UIWindowScene *)sc).windows) if (x.isKeyWindow) w = x;
-        if (!w) return;
+        if (!w) return 0;
         if (!g_cp_target) g_cp_target = [DmCtrlPrompt new];
         UIView *scrim = [[UIView alloc] initWithFrame:w.bounds]; scrim.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
         scrim.backgroundColor = [UIColor colorWithWhite:0 alpha:0.6];
@@ -1363,6 +1494,7 @@ static void cp_show(void) {   // the card once per prompt; its count and its Don
     }
     g_cp_count.text = @(t[CP_TEXT_COUNT]);
     g_cp_done_btn.enabled = cp_can_confirm(&g_cp);
+    return 1;
 }
 // One step of the prompt (a button, a touch on the card, a controller joining, coming or going); returns whether it keeps the game's input
 static int cp_poll(void) {
@@ -1391,6 +1523,13 @@ static int cp_handle_key(GCKeyCode code, BOOL pressed) {
 }
 int front_ctrl_support(int min, int max) {
     if (!front_metal_layer()) return -1;
+    /* Desde main sería deadlock (el prompt corre en la cola
+     * principal y este hilo esperaría el semáforo), igual que las
+     * alertas de front_ios.m; y dos llamadas a la vez se pisaban
+     * g_cp_done: la primera esperaba para siempre. */
+    if ([NSThread isMainThread]) return -1;
+    static _Atomic int en_curso;
+    if (atomic_exchange(&en_curso, 1)) return -1;
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
     dispatch_async(dispatch_get_main_queue(), ^{
         [g_view reset]; kbd_reset(); dm_touch_set(NULL, 0);   // nothing the game held stays pressed while the prompt has the input
@@ -1398,10 +1537,25 @@ int front_ctrl_support(int min, int max) {
         int a, b; cp_buttons(&a, &b);
         g_cp_done = done; cp_open(&g_cp, min, max, dm_players_reported(), a, b);
         LOG("front end: controller prompt open: %d to %d players wanted, %d in, %d controllers waiting to join", min, max, g_cp.joined, cp_waiting());
-        cp_show(); cp_poll();
+        cp_poll();
+        /* Sin ventana al abrir, cp_show no mostraba nada y nadie
+         * señalaba el semáforo: el hilo guest esperaba para siempre
+         * (y en_curso quedaba puesto), contra el contrato de front.h
+         * (-1 con no window) y sin el on_refused que sí tienen las
+         * alertas bloqueantes de front_ios.m. front_metal_layer()
+         * solo prueba que hay capa, no ventana. Si el primer paso ya
+         * resolvió (mínimo dentro y nadie esperando), cp_poll ya
+         * señaló y la fase no es CP_OPEN: eso se respeta. */
+        if (g_cp.phase == CP_OPEN && !g_cp_view) {
+            LOG("[RED] front end: no window for the controller prompt, answering as closed");
+            g_cp.phase = CP_IDLE; g_cp_ok = -1;
+            dispatch_semaphore_signal(done);
+        }
     });
     dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
-    return g_cp_ok;
+    int ok = g_cp_ok;
+    atomic_store(&en_curso, 0);
+    return ok;
 }
 static int s2pad_player(s2_pad *d) { return g_merge ? 0 : pad_slot_of(&g_slots, d); }
 // DM_PAD_MERGE: player 1's rumble follows the controller last used, as pad_report hands it to a GameController one (as front_mac.m)

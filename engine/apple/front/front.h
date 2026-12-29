@@ -90,6 +90,7 @@ int front_message(const char *title, const char *text);
 // Early start of host loading (main.c): reading the NSO / relocation / forced takeover / prefetch start are moved to a background thread, in parallel with the front end (UIKit launch chain, Metal view);
 // the dm_main / main called afterwards waits for it to finish. For call timing and preconditions see the comments in main.c (set DM_ROMFS and the other environment variables and the cwd first; arguments identical item by item to those of the later main).
 void dm_host_preload_start(int argc, char **argv);
+void dm_host_preload_wait(void);   // r20: join idempotente de la precarga (antes de mutar env/cwd en un reintento)
 // iOS: names the loaded image that carries the game's embedded sections (modules and NROs in loader.c map_image / nro_pieces, and any embedded JIT image in hle_jit.c jit_map_image),
 // for an app that links them into a framework it dlopens from its signed bundle. Set it before dm_host_preload_start, once: the loader reads it on the preload thread and at every later NRO load.
 // Not set (or NULL), they are read from the image that holds the host (executable or framework); the host's own registration tables always come from the host image.
@@ -107,10 +108,12 @@ void dm_touch_script(const dm_touch *t, int n);   // scripted touches (DM_KEYS, 
 // the next transaction that succeeds commits as usual, and the front end need not do any recovery. err = the first failing errno (ENOSPC = 28 means out of space). Called on the game thread; the front end switches to the main thread itself and must not block
 void front_save_failed(int err);
 
-// GPU lost (called by the graphics backend's nvn_mtl.m gpu_lost_check, once): the first command buffer came back MTL4CommandQueueErrorAccessRevoked, so macOS runs none of the process's GPU work
-// any more and nothing is drawn again. By then presents have stopped and the game's waits for the GPU are released, so the game runs on with nothing on screen until the front end ends it.
-// The Mac front end leaves full screen, says why in an alert and quits with exit status 70; without a window it ends the run as the default weak implementation (nvn_mtl.m) does, which the iOS
-// front end keeps: a FATAL line and an abort. Called on Metal's feedback queue; the front end switches to the main thread itself and must not block
+// GPU lost (called by a graphics backend once, when GPU access is revoked: nvn_mtl.m gpu_lost_check, or the classic-Metal VK/GL handlers seeing
+// MTLCommandBufferErrorAccessRevoked/DeviceRemoved): the system runs none of the process's GPU work any more and nothing is drawn again. By then
+// presents have stopped (NVN) and the game's waits for the GPU are released, so the game runs on with nothing on screen until the front end ends it.
+// The Mac front end leaves full screen, says why in an alert and quits with exit status 70. On iOS the guest runs inside the host app
+// (LiveContainer), so front_ios.m shows the reason once and does not abort the host; the weak default (nvn_mtl.m) only logs on iOS.
+// Called on Metal's feedback queue; the front end switches to the main thread itself and must not block
 void front_gpu_lost(void);
 
 // Offline HTML pages (the web applet's offline pages; hle_web.c): a web view over the game picture (web_apple.m, Mac and iPhone). Called from guest threads; the front end works on its main

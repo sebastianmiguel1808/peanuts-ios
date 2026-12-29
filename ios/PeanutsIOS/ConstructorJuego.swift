@@ -79,12 +79,82 @@ final class ConstructorJuego: ObservableObject {
         Etapa(clave: "terminar", texto: "Terminando", estado: "pendiente"),
     ]
 
+    /// Texto para la tarjeta: sin controles, saltos ni bidi
+    /// (U+202E, U+2066–2069…) que falsifiquen líneas o inviertan
+    /// visualmente el detalle/nombre que viene del puente o del
+    /// catálogo, incluida la zona del permiso de descarga.
+    static func textoSeguro(_ texto: String, tope: Int) -> String {
+        // Solo hasta el tope: mapear el texto entero (un
+        // detalle/nombre de MiB) para quedarse con 256
+        // caracteres congelaba la tarjeta en cada sondeo.
+        var limpio = ""
+        var cuenta = 0
+        for escalar in texto.unicodeScalars {
+            if cuenta >= tope { break }
+            cuenta += 1
+            if escalar.value < 0x20 || (0x7f...0x9f).contains(escalar.value)
+                || (0x200b...0x200f).contains(escalar.value)
+                || [0x00ad, 0x180e, 0x2060, 0xfeff].contains(escalar.value)
+                || (0x202a...0x202e).contains(escalar.value)
+                || (0x2066...0x2069).contains(escalar.value)
+                // r50: ALM bidi, invisibles U+2061-2064,
+                // formato obsoleto U+206A-206F, tags
+                // U+E0001/E0020-E007F y demás invisibles
+                // que escapaban a la lista común.
+                || (0x180b...0x180d).contains(escalar.value)
+                || (0x2061...0x2064).contains(escalar.value)
+                || (0x206a...0x206f).contains(escalar.value)
+                || (0xfff9...0xfffb).contains(escalar.value)
+                || (0xe0020...0xe007f).contains(escalar.value)
+                || [0x034f, 0x061c, 0x115f, 0x1160, 0x17b4,
+                    0x17b5, 0x3164, 0xffa0, 0xe0001]
+                    .contains(escalar.value)
+                || escalar.value == 0x2028 || escalar.value == 0x2029 {
+                limpio.unicodeScalars.append(Unicode.Scalar(UInt8(0x20)))
+            } else {
+                limpio.unicodeScalars.append(escalar)
+            }
+        }
+        return String(limpio.prefix(tope))
+    }
+
+
+    /// Title ID en mayúsculas solo si es 16 hex ASCII; nil si no.
+    /// uppercased() Unicode expande ligaduras: «01000000000000ﬀ»
+    /// (15 caracteres) subía a «01000000000000FF» y un catálogo
+    /// o un nombre de archivo que nombra otro texto se encolaba
+    /// o se elegía como kit de este juego (r53, gemelo de la
+    /// clase de r52 en datos). Las minúsculas ASCII legítimas
+    /// siguen valiendo.
+    static func tituloASCII(_ texto: String) -> String? {
+        guard texto.count == 16,
+              texto.allSatisfy({ $0.isASCII && $0.isHexDigit })
+        else { return nil }
+        return texto.uppercased()  // ya ASCII: no expande nada
+    }
+
+    /// Mayúsculas solo ASCII, para buscar el title ID en un
+    /// nombre de archivo sin que una ligadura «ﬀ» del nombre
+    /// fabrique el «FF» del título buscado.
+    static func mayusculasASCII(_ texto: String) -> String {
+        var salida = ""
+        salida.unicodeScalars.append(
+            contentsOf: texto.unicodeScalars.map { escalar in
+                (0x61...0x7a).contains(escalar.value)
+                    ? Unicode.Scalar(escalar.value - 0x20)! : escalar
+            })
+        return salida
+    }
+
     var enlazado: Bool { Self.simbolo("pn_constructor_encolar") != nil }
     var backendCompleto: Bool { capacidades & 8 != 0 }
     var enMarcha: Bool { estado == .enMarcha || estado == .enCola }
     var esperandoPermiso: Bool { estado == .esperandoPermisoKit }
 
     private var sondeo: Task<Void, Never>?
+    /// Generación del sondeo vivo: una tarea vieja que despierta
+    /// tras ser sustituida no debe anular la referencia a la nueva.
+    private var generacionSondeo = 0
     /// Refrescos seguidos sin un JSON válido del puente: si
     /// el puente se rompe a mitad, el sondeo no gira para
     /// siempre enseñando un estado viejo como si fuera vivo.
@@ -98,16 +168,35 @@ final class ConstructorJuego: ObservableObject {
     /// Title IDs encolados o en marcha en esta sesión: el mismo
     /// juego no entra dos veces en la cola.
     private var trabajosEnCola: Set<String> = []
+    /// Id del trabajo que el último JSON describía y su title ID:
+    /// si el siguiente de la cola arranca antes del sondeo, el
+    /// anterior nunca se veía terminado y quedaba «en cola» para
+    /// siempre (accesos abiertos y re-build bloqueado).
+    private var idVisto = 0
+    private var titleIDVisto = ""
+    /// Id de cola -> title ID de cada trabajo encolado: si entre dos
+    /// sondeos terminan VARIOS trabajos, todos los de id menor que
+    /// el que el JSON describe salen de la cola y cierran accesos
+    /// (antes solo salía el último visto y los demás quedaban
+    /// «en cola» para siempre).
+    private var trabajosPorID: [Int: String] = [:]
+    /// Qué entradas lleva cada trabajo: la tarjeta enseña las del
+    /// trabajo que el JSON describe, no las del último encolado.
+    fileprivate var detalleEntradasPorTrabajo: [String: String] = [:]
 
     /// Motivo si ese juego ya está en cola/en marcha; nil si puede
     /// encolar (un trabajo anterior ya terminado se limpia aquí,
     /// cerrando sus accesos antes de que se abran los nuevos).
     func motivoSiYaEnCola(titleID: String, nombre: String) -> String? {
+        // El puente devuelve el title ID en mayúsculas: con la clave
+        // tal cual, un title ID en minúsculas nunca salía de la cola
+        // ni cerraba sus accesos al terminar.
+        let titleID = Self.tituloASCII(titleID) ?? titleID
         guard trabajosEnCola.contains(titleID) else { return nil }
         refrescar()
         if trabajosEnCola.contains(titleID)
             && (enMarcha || esperandoPermiso || enCola > 0) {
-            return "«\(nombre)» ya está en la cola de construcción."
+            return "«\(Self.textoSeguro(nombre, tope: 256))» ya está en la cola de construcción."
         }
         trabajosEnCola.remove(titleID)
         cerrarAccesos(titleID: titleID)
@@ -129,8 +218,91 @@ final class ConstructorJuego: ObservableObject {
                    directorioTrabajo: String,
                    permisoKit: PermisoKit,
                    rutaKitLocal: String?) -> String? {
+        let titleID = Self.tituloASCII(titleID) ?? titleID
+        // Frontera con C: un NUL en una ruta la truncaba en
+        // withCString a su carpeta padre (claves = la carpeta),
+        // un title ID no hex entraba en rutas del backend y una
+        // ruta larguísima se truncaba en los buffers fijos.
+        let rutas = [rutaJuego, rutaClaves, rutaFirmware,
+                     directorioPack, directorioTrabajo, rutaKitLocal]
+        let titleValido = titleID.count == 16
+            && titleID.allSatisfy { $0.isASCII && $0.isHexDigit }
+        let rutasValidas = rutas.allSatisfy { ruta in
+            guard let ruta else { return true }
+            // Absolutas todas, espejo del puente C: una
+            // relativa leía contra el cwd del proceso.
+            return ruta.hasPrefix("/") && ruta.utf8.count < 1800
+                && ruta.unicodeScalars.allSatisfy {
+                    $0.value >= 0x20 && !(0x7f...0x9f).contains($0.value)
+                        && !(0x200b...0x200f).contains($0.value)
+                        && ![0x00ad, 0x180e, 0x2028, 0x2029,
+                             0x2060, 0xfeff].contains($0.value)
+                        && !(0x202a...0x202e).contains($0.value)
+                        && !(0x2066...0x2069).contains($0.value)
+                        && !(0x180b...0x180d).contains($0.value)
+                        && !(0x2061...0x2064).contains($0.value)
+                        && !(0x206a...0x206f).contains($0.value)
+                        && !(0xfff9...0xfffb).contains($0.value)
+                        && !(0xe0020...0xe007f).contains($0.value)
+                        && ![0x034f, 0x061c, 0x115f, 0x1160,
+                             0x17b4, 0x17b5, 0x3164, 0xffa0,
+                             0xe0001].contains($0.value)
+                }
+        }
+        guard titleValido, rutasValidas, nombre.utf8.count < 512,
+              nombre.unicodeScalars.allSatisfy({
+                  $0.value >= 0x20 && !(0x7f...0x9f).contains($0.value)
+                      && !(0x200b...0x200f).contains($0.value)
+                      && ![0x00ad, 0x180e, 0x2028, 0x2029,
+                           0x2060, 0xfeff].contains($0.value)
+                      && !(0x202a...0x202e).contains($0.value)
+                      && !(0x2066...0x2069).contains($0.value)
+                      && !(0x180b...0x180d).contains($0.value)
+                      && !(0x2061...0x2064).contains($0.value)
+                      && !(0x206a...0x206f).contains($0.value)
+                      && !(0xfff9...0xfffb).contains($0.value)
+                      && !(0xe0020...0xe007f).contains($0.value)
+                      && ![0x034f, 0x061c, 0x115f, 0x1160,
+                           0x17b4, 0x17b5, 0x3164, 0xffa0,
+                           0xe0001].contains($0.value)
+              }),
+              // Permiso y kit coherentes, espejo del puente:
+              // kitLocal sin archivo o archivo con otro
+              // permiso se ignoraba y construía con otro kit.
+              (permisoKit == .kitLocal) == (rutaKitLocal != nil)
+        else {
+            detalle = "No se pudo encolar: el title ID o alguna "
+                + "ruta de la construcción no son válidos."
+            return detalle
+        }
         if let motivo = motivoSiYaEnCola(titleID: titleID, nombre: nombre) {
             return motivo
+        }
+        // La confianza guardada se aplica al encolar SIEMPRE,
+        // no solo cuando hay kit local registrado: el packer
+        // reverifica el tier del .pnk (extracción y reuse del
+        // fijado) contra la confianza activa de este proceso,
+        // y al arrancar solo se fijan las claves raíz — sin
+        // esto un delegado válido caía a tier 2 en la ruta de
+        // la tarjeta/reuse y un revocado se juzgaba sin su
+        // revocación. Con kit local, si no se puede aplicar y
+        // el verificador está, no se encola fingiendo nivel.
+        do {
+            let aplicada = try FeedKits.aplicarConfianzaGuardada()
+            if !aplicada.esCorrecto && !aplicada.noEnlazado
+                && rutaKitLocal != nil {
+                detalle = "No se pudo aplicar la confianza "
+                    + "guardada de kits: no se ha encolado el "
+                    + "kit local sin verificar su nivel."
+                return detalle
+            }
+        } catch {
+            if rutaKitLocal != nil {
+                detalle = "No se pudo aplicar la confianza "
+                    + "guardada de kits: no se ha encolado el "
+                    + "kit local sin verificar su nivel."
+                return detalle
+            }
         }
         guard let encolar = Self.simbolo("pn_constructor_encolar") else {
             estado = .noEnlazado
@@ -142,26 +314,39 @@ final class ConstructorJuego: ObservableObject {
             [titleID, nombre, rutaJuego, rutaClaves, rutaFirmware,
              directorioPack, directorioTrabajo, rutaKitLocal]
         ) { punteros in
-            var peticion = PeticionC(
-                titleID: punteros[0], nombre: punteros[1],
-                rutaJuego: punteros[2], rutaClaves: punteros[3],
-                rutaFirmware: punteros[4], directorioPack: punteros[5],
-                directorioTrabajo: punteros[6],
-                permisoKit: permisoKit.rawValue, rutaKitLocal: punteros[7])
-            return withUnsafePointer(to: &peticion) { puntero in
-                error.withUnsafeMutableBufferPointer { buffer in
-                    encolar(UnsafeRawPointer(puntero), buffer.baseAddress, buffer.count)
-                }
+            // Layout C escrito a mano por offsets: el layout de
+            // un struct Swift no está garantizado que espeje
+            // pn_constructor_peticion_t (7 punteros, permiso
+            // Int32 en 56, relleno y rutaKitLocal en 64; 72 B).
+            let peticion = UnsafeMutableRawBufferPointer.allocate(
+                byteCount: 72, alignment: 8)
+            defer { peticion.deallocate() }
+            _ = peticion.initializeMemory(as: UInt8.self, repeating: 0)
+            for indice in 0..<7 {
+                peticion.storeBytes(
+                    of: punteros[indice].map(UnsafeRawPointer.init),
+                    toByteOffset: indice * 8,
+                    as: UnsafeRawPointer?.self)
+            }
+            peticion.storeBytes(of: permisoKit.rawValue,
+                                toByteOffset: 56, as: Int32.self)
+            peticion.storeBytes(
+                of: punteros[7].map(UnsafeRawPointer.init),
+                toByteOffset: 64, as: UnsafeRawPointer?.self)
+            return error.withUnsafeMutableBufferPointer { buffer in
+                encolar(peticion.baseAddress, buffer.baseAddress,
+                        buffer.count)
             }
         }
-        if resultado < 0 {
-            let motivo = String(cString: error)
+        if resultado <= 0 {
+            let motivo = Self.textoSeguro(textoDeBufferC(error), tope: 2048)
             detalle = motivo.isEmpty ? "No se pudo encolar la construcción." : motivo
             return detalle
         }
         trabajosEnCola.insert(titleID)
+        trabajosPorID[Int(resultado)] = titleID
         titleIDActual = titleID
-        nombreJuego = nombre
+        nombreJuego = Self.textoSeguro(nombre, tope: 256)
         arrancarSondeo()
         return nil
     }
@@ -170,15 +355,77 @@ final class ConstructorJuego: ObservableObject {
     /// nada y cancelar sin haber escrito nada (false), como la
     /// tarjeta del original.
     func responderPermisoKit(permitir: Bool) {
-        Self.simboloResponder()?(permitir ? 1 : 0)
+        // Solo sobre el trabajo que la tarjeta enseñaba: si ese
+        // terminó y el siguiente de la cola ya espera permiso
+        // entre sondeos (o doble toque), responder a ciegas
+        // daba el permiso de descarga a otro juego. El id viaja
+        // en la llamada al puente (ABI r47): la comprobación de
+        // aquí no basta, porque entre ella y la llamada va la
+        // reaplicación de confianza y el trabajo puede cambiar;
+        // el puente compara el id bajo su mutex y responde
+        // SIN_TRABAJO si ya es otro.
+        let idMostrado = idVisto
+        let titleMostrado = titleIDActual
         refrescar()
+        guard esperandoPermiso, titleIDActual == titleMostrado,
+              idMostrado != 0 && idVisto == idMostrado else {
+            detalle = "Ese trabajo ya no espera permiso: no se "
+                + "ha respondido por el siguiente de la cola. "
+                + "Vuelve a mirar el estado en un momento."
+            return
+        }
+        // Antes de soltar la etapa del kit: la confianza que
+        // hubiera llegado (feed) desde encolar manda en la
+        // reverificación del packer, también en el reuse
+        // firmado si la descarga falla. Si no se puede
+        // aplicar, la descarga del manifiesto sigue (su
+        // firma EC no depende de esto) y el reuse firmado
+        // simplemente no reusará.
+        if permitir {
+            _ = try? FeedKits.aplicarConfianzaGuardada()
+        }
+        let codigo = Self.simboloResponder()?(Int32(idMostrado),
+                                              permitir ? 1 : 0)
+        refrescar()
+        // Sin símbolo o sin trabajo que responda, el botón
+        // no hacía nada y la tarjeta seguía esperando el
+        // permiso como si no se hubiera tocado. El aviso
+        // va tras refrescar, que reescribe detalle.
+        if codigo == nil || codigo != 0 {
+            detalle = "No se pudo responder al permiso del "
+                + "kit: el constructor no lo aceptó (puede "
+                + "que el trabajo ya no espere permiso). "
+                + "Vuelve a mirar el estado en un momento."
+        }
     }
 
     /// Cancelar deja lo ya construido guardado para reanudar
     /// (reuse del original); no borra el pack a medias ni la caché.
     func cancelar() {
-        Self.simboloCancelar()?()
+        // Solo el trabajo mostrado: si terminó y el siguiente
+        // de la cola arrancó entre sondeos, cancelar a ciegas
+        // cancelaba el build del otro juego.
+        let idMostrado = idVisto
+        let titleMostrado = titleIDActual
         refrescar()
+        guard enMarcha || esperandoPermiso,
+              titleIDActual == titleMostrado,
+              idMostrado != 0 && idVisto == idMostrado else {
+            detalle = "Ese trabajo ya no está en marcha: no se "
+                + "ha cancelado el siguiente de la cola."
+            return
+        }
+        let codigo = Self.simboloCancelar()?(Int32(idMostrado))
+        refrescar()
+        // Igual que el permiso: cancelar sin símbolo o sin
+        // trabajo era un botón muerto y el build seguía
+        // como si el jugador no hubiera cancelado.
+        if (codigo == nil || codigo != 0),
+           enMarcha || esperandoPermiso {
+            detalle = "No se pudo cancelar: el constructor "
+                + "no aceptó la cancelación y la construcción "
+                + "sigue. Vuelve a intentarlo."
+        }
     }
 
     // MARK: - Estado
@@ -199,8 +446,21 @@ final class ConstructorJuego: ObservableObject {
             return
         }
         var buffer = [CChar](repeating: 0, count: necesarios + 1)
-        _ = funcion(&buffer, buffer.count)
-        let json = String(cString: buffer)
+        // El JSON puede crecer entre medir y copiar (detalle
+        // nuevo): la segunda llamada devuelve lo que haría
+        // falta y se ignoraba, así que el truncado no parseaba
+        // y el sondeo enseñaba el estado viejo un ciclo más
+        // (o para siempre si era el refresco al abrir).
+        let escritos = funcion(&buffer, buffer.count)
+        if escritos >= buffer.count {
+            guard escritos <= 1 << 20 else {
+                registrarFalloDeEstado()
+                return
+            }
+            buffer = [CChar](repeating: 0, count: escritos + 1)
+            _ = funcion(&buffer, buffer.count)
+        }
+        let json = textoDeBufferC(buffer)
         guard let datos = json.data(using: .utf8),
               let objeto = try? JSONSerialization.jsonObject(with: datos),
               let diccionario = objeto as? [String: Any] else {
@@ -208,57 +468,182 @@ final class ConstructorJuego: ObservableObject {
             return
         }
         fallosSeguidos = 0
-        estado = Estado(rawValue: diccionario["estado"] as? String ?? "") ?? .error
-        etapaTexto = diccionario["etapa_texto"] as? String ?? ""
-        // NSNumber: un 45.5 del puente no debe leerse como 0.
-        porcentaje = min(100, max(0,
-            (diccionario["porcentaje"] as? NSNumber)?.intValue ?? 0))
-        detalle = diccionario["detalle"] as? String ?? ""
-        enCola = max(0,
-            (diccionario["en_cola"] as? NSNumber)?.intValue ?? 0)
-        // UInt32(negativo) crashea: un JSON dañado no debe
-        // tumbar la app al refrescar el constructor.
-        capacidades = UInt32(clamping:
-            (diccionario["capacidades"] as? NSNumber)?.intValue ?? 0)
-        if let nombre = diccionario["nombre"] as? String, !nombre.isEmpty {
-            nombreJuego = nombre
+        let idAnterior = idVisto
+        // Entero exacto y title ID de verdad antes de tocar
+        // cola/biblioteca/accesos: un id bool/1.9/enorme por
+        // NSNumber.intValue avanzaba idVisto, limpiaba trabajos
+        // vivos y cerraba sus accesos, y un title_id ajeno o
+        // no hex sincronizaba/cerraba el trabajo equivocado.
+        let idCrudo = KitsPnk.enteroJSON(diccionario["id"])
+        let titleCrudo = diccionario["title_id"] as? String ?? ""
+        let titleValido = titleCrudo.isEmpty
+            || (titleCrudo.count == 16 && titleCrudo.allSatisfy {
+                $0.isASCII && $0.isHexDigit })
+        guard (diccionario["id"] == nil
+               || (idCrudo != nil && idCrudo! >= 0
+                   && idCrudo! <= Int64(Int32.max))),
+              titleValido else {
+            detalle = "El constructor dice un trabajo que esta "
+                + "versión no conoce; el trabajo puede seguir en "
+                + "el motor y no se ha tocado la biblioteca."
+            return
         }
-        if let titleID = diccionario["title_id"] as? String, !titleID.isEmpty {
+        let idNuevo = Int(idCrudo ?? 0)
+        // Id conocido con title de otro trabajo: sincronizar/
+        // cerrar por el title cerraba los accesos del juego
+        // equivocado y marcaba su biblioteca con este estado.
+        if idNuevo != 0, !titleCrudo.isEmpty,
+           let conocido = trabajosPorID[idNuevo],
+           conocido != (Self.tituloASCII(titleCrudo) ?? titleCrudo) {
+            detalle = "El constructor dice un trabajo que esta "
+                + "versión no conoce; el trabajo puede seguir en "
+                + "el motor y no se ha tocado la biblioteca."
+            return
+        }
+        // Sin id ni title el JSON no identifica trabajo: el
+        // title que quedara de antes no se sincroniza ni se
+        // cierra como si este estado fuera suyo.
+        let identificado = idNuevo != 0 || !titleCrudo.isEmpty
+        if idNuevo != 0, idVisto != 0, idNuevo != idVisto {
+            for (id, titleID) in trabajosPorID where id < idNuevo {
+                trabajosEnCola.remove(titleID)
+                cerrarAccesos(titleID: titleID)
+                detalleEntradasPorTrabajo[titleID] = nil
+                trabajosPorID[id] = nil
+            }
+            if !titleIDVisto.isEmpty,
+               trabajosEnCola.contains(titleIDVisto),
+               !trabajosPorID.values.contains(titleIDVisto) {
+                trabajosEnCola.remove(titleIDVisto)
+                cerrarAccesos(titleID: titleIDVisto)
+            }
+        }
+        if idNuevo != 0 { idVisto = idNuevo }
+        // Confianza al pasar a actual, antes de mirar el
+        // estado: si el primer JSON del trabajo nuevo trae
+        // un estado desconocido, idVisto ya avanzaba y la
+        // reaplicación de abajo (idNuevo != idAnterior) no
+        // ocurría nunca para ese trabajo, con la revocación
+        // llegada en cola sin mandar en la reverificación.
+        if idNuevo != 0, idNuevo != idAnterior {
+            _ = try? FeedKits.aplicarConfianzaGuardada()
+        }
+        // Un estado que esta versión no conoce no es un error
+        // terminal: antes marcaba la biblioteca en error,
+        // sacaba el trabajo de la cola y cerraba sus accesos
+        // con el build aún en marcha en el motor.
+        guard let estadoNuevo = Estado(
+            rawValue: diccionario["estado"] as? String ?? "")
+        else {
+            // Con tope: un en_cola absurdo dejaba el sondeo
+            // girando y el re-build bloqueado para siempre.
+            enCola = min(1000, max(0, Int(clamping:
+                KitsPnk.enteroJSON(diccionario["en_cola"]) ?? 0)))
+            detalle = "El constructor dice un estado que esta "
+                + "versión no conoce; el trabajo puede seguir en "
+                + "el motor y no se ha tocado la biblioteca."
+            // Con cola, el sondeo sigue: sin él, un refresco
+            // manual con estado desconocido dejaba el
+            // porcentaje congelado con el build en marcha.
+            if enCola > 0 { iniciarTareaSondeo() }
+            return
+        }
+        estado = estadoNuevo
+        // La confianza del trabajo que pasa a actual ya se
+        // reaplicó arriba, una vez por id (también si el
+        // primer estado era desconocido o terminal: aplicar
+        // de más es inocuo, no aplicarla dejaba la
+        // revocación llegada en cola fuera).
+        etapaTexto = Self.textoSeguro(
+            diccionario["etapa_texto"] as? String ?? "", tope: 256)
+        // Entero exacto: un 45.5 o un true del puente no son
+        // un porcentaje.
+        porcentaje = min(100, max(0, Int(clamping:
+            KitsPnk.enteroJSON(diccionario["porcentaje"]) ?? 0)))
+        // Texto del puente con tope: un detalle de MiB
+        // congelaba la tarjeta en cada sondeo (500 ms).
+        detalle = Self.textoSeguro(
+            diccionario["detalle"] as? String ?? "", tope: 2048)
+        enCola = min(1000, max(0, Int(clamping:
+            KitsPnk.enteroJSON(diccionario["en_cola"]) ?? 0)))
+        capacidades = UInt32(clamping:
+            KitsPnk.enteroJSON(diccionario["capacidades"]) ?? 0)
+        if let nombre = diccionario["nombre"] as? String, !nombre.isEmpty {
+            nombreJuego = Self.textoSeguro(nombre, tope: 256)
+        }
+        // Title de ESTE estado: con id desconocido y sin
+        // title_id, el que quedara de un trabajo anterior no
+        // se sincroniza ni se cierra como si fuera el suyo.
+        var titleEsteEstado = ""
+        if !titleCrudo.isEmpty {
+            // Normalizado: el resto de la app compara en
+            // mayúsculas y un title en minúsculas cerraba los
+            // accesos de otra clave de diccionario.
+            let titleID = Self.tituloASCII(titleCrudo) ?? titleCrudo
+            titleEsteEstado = titleID
             titleIDActual = titleID
+            titleIDVisto = titleID
+            detalleEntradas = detalleEntradasPorTrabajo[titleID] ?? ""
+        } else if idNuevo != 0,
+                  let conocido = trabajosPorID[idNuevo] {
+            // Terminal sin title_id: el del trabajo conocido,
+            // no el que quedara de un trabajo anterior.
+            titleEsteEstado = conocido
+            titleIDActual = conocido
+            detalleEntradas = detalleEntradasPorTrabajo[conocido] ?? ""
         }
         if let lista = diccionario["etapas"] as? [[String: Any]], !lista.isEmpty {
             // Claves repetidas o vacías romperían la identidad
             // del ForEach: la primera gana, como en el original.
             var claves: Set<String> = []
-            etapas = lista.compactMap { fila in
-                let clave = fila["clave"] as? String ?? ""
+            // Tope de filas: el JSON admite 1 MiB y miles de
+            // etapas colgaban el ForEach de la tarjeta.
+            let etapasNuevas = lista.prefix(64).compactMap { fila in
+                // Truncar antes del conjunto: dos claves que
+                // diferían tras el carácter 64 daban el mismo
+                // id de ForEach.
+                let clave = String((fila["clave"] as? String
+                    ?? "").prefix(64))
                 guard !clave.isEmpty, claves.insert(clave).inserted
                 else { return nil }
-                return Etapa(clave: clave,
-                             texto: fila["texto"] as? String ?? "",
-                             estado: fila["estado"] as? String
-                                 ?? "pendiente")
+                return Etapa(
+                    clave: clave,
+                    texto: Self.textoSeguro(
+                        fila["texto"] as? String ?? "", tope: 256),
+                    estado: String((fila["estado"] as? String
+                        ?? "pendiente").prefix(64)))
             }
+            // Todas inválidas: se quedan las de antes, no una
+            // tarjeta sin pasos fingiendo que no hay trabajo.
+            if !etapasNuevas.isEmpty { etapas = etapasNuevas }
         }
         // La biblioteca refleja el trabajo actual (construyendo /
         // listo si el pack está / error) sin esperar a reescanear.
-        if !titleIDActual.isEmpty {
+        if identificado, !titleEsteEstado.isEmpty {
             Tienda.compartida?.sincronizarEstadoConstructor(
-                titleID: titleIDActual, estado: estado)
+                titleID: titleEsteEstado, estado: estado)
         }
-        if !enMarcha && !esperandoPermiso {
+        if identificado, !enMarcha && !esperandoPermiso {
             // Trabajo actual terminado: salen de la cola y se cierran
             // SOLO sus accesos; los de los juegos que esperan en la
             // cola siguen abiertos. Si queda cola, el sondeo sigue
             // hasta ver el siguiente trabajo en marcha.
-            if !titleIDActual.isEmpty {
-                trabajosEnCola.remove(titleIDActual)
-                cerrarAccesos(titleID: titleIDActual)
+            if !titleEsteEstado.isEmpty {
+                trabajosEnCola.remove(titleEsteEstado)
+                cerrarAccesos(titleID: titleEsteEstado)
+                detalleEntradasPorTrabajo[titleEsteEstado] = nil
+                for (id, titleID) in trabajosPorID
+                where titleID == titleEsteEstado || id < idNuevo {
+                    trabajosPorID[id] = nil
+                }
             }
             if enCola == 0 {
                 sondeo?.cancel()
                 sondeo = nil
             }
+        }
+        if enMarcha || esperandoPermiso || enCola > 0 {
+            iniciarTareaSondeo()
         }
     }
 
@@ -280,45 +665,57 @@ final class ConstructorJuego: ObservableObject {
 
     private func arrancarSondeo() {
         refrescar()
+        iniciarTareaSondeo()
+    }
+
+    /// La tarea de sondeo, sin refrescar antes: refrescar la llama
+    /// cuando ve trabajo activo y no hay sondeo (tras los 40 fallos
+    /// seguidos, reabrir la pantalla solo refrescaba una vez y el
+    /// porcentaje quedaba congelado con el build en marcha).
+    private func iniciarTareaSondeo() {
         guard sondeo == nil else { return }
+        generacionSondeo += 1
+        let generacion = generacionSondeo
         sondeo = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(500))
-                guard let self else { return }
+                guard let self, !Task.isCancelled else { return }
                 self.refrescar()
                 if !self.enMarcha && !self.esperandoPermiso
-                    && self.enCola == 0 { return }
+                    && self.enCola == 0 {
+                    // Sin anular la referencia, la tarea muerta
+                    // bloqueaba el sondeo del siguiente trabajo
+                    // para siempre (guard sondeo == nil).
+                    if self.generacionSondeo == generacion {
+                        self.sondeo = nil
+                    }
+                    return
+                }
             }
         }
     }
 
     // MARK: - Puente C por dlsym (mismo patrón que KitsPnk)
 
-    /// Espejo exacto de `pn_constructor_peticion_t` (ConstructorJuego.h).
-    private struct PeticionC {
-        var titleID: UnsafePointer<CChar>?
-        var nombre: UnsafePointer<CChar>?
-        var rutaJuego: UnsafePointer<CChar>?
-        var rutaClaves: UnsafePointer<CChar>?
-        var rutaFirmware: UnsafePointer<CChar>?
-        var directorioPack: UnsafePointer<CChar>?
-        var directorioTrabajo: UnsafePointer<CChar>?
-        var permisoKit: Int32
-        var rutaKitLocal: UnsafePointer<CChar>?
-    }
-
-    // Puntero crudo: PeticionC es struct Swift y @convention(c) exige
-    // tipos representables en ObjC (CI #104). El layout espeja
-    // pn_constructor_peticion_t; C lo lee como tal.
+    // Puntero crudo: @convention(c) exige tipos representables
+    // en ObjC (CI #104) y el layout de pn_constructor_peticion_t
+    // se escribe por offsets en construir(), no con un struct
+    // Swift cuyo layout no está garantizado.
     private typealias FnEncolar = @convention(c) (
         UnsafeRawPointer?, UnsafeMutablePointer<CChar>?, Int) -> Int32
     private typealias FnEstado = @convention(c) (
         UnsafeMutablePointer<CChar>?, Int) -> Int
-    private typealias FnResponder = @convention(c) (Int32) -> Int32
-    private typealias FnCancelar = @convention(c) () -> Int32
+    private typealias FnResponder = @convention(c) (Int32, Int32) -> Int32
+    private typealias FnCancelar = @convention(c) (Int32) -> Int32
+
+    /// Handle del proceso, abierto una vez: dlopen en cada
+    /// sondeo (500 ms) filtraba una referencia por refresco
+    /// durante todo el build.
+    nonisolated(unsafe) private static let proceso:
+        UnsafeMutableRawPointer? = dlopen(nil, RTLD_NOW)
 
     private static func direccion(_ nombre: String) -> UnsafeMutableRawPointer? {
-        guard let proceso = dlopen(nil, RTLD_NOW) else { return nil }
+        guard let proceso else { return nil }
         return dlsym(proceso, nombre)
     }
 
@@ -370,6 +767,7 @@ struct VistaConstructorJuego: View {
     /// «Usar un archivo de kit…»: lo presenta quien monta la vista
     /// (selector de archivos de iOS); aquí solo se ofrece.
     var usarArchivoDeKit: (() -> Void)?
+    @State private var confirmarCancelar = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -413,16 +811,49 @@ struct VistaConstructorJuego: View {
                 Button("Permitir descargar kits de construcción") {
                     constructor.responderPermisoKit(permitir: true)
                 }
+                // Objetivo 44 pt (r91): la tarjeta es un
+                // VStack dentro de la sección, sin fila
+                // de Form que cubra estos botones.
+                .frame(minHeight: 44, alignment: .leading)
+                .contentShape(Rectangle())
                 if let usarArchivoDeKit {
                     Button("Usar un archivo de kit…") { usarArchivoDeKit() }
+                        .frame(minHeight: 44, alignment: .leading)
+                        .contentShape(Rectangle())
                 }
                 Button("No descargar nada", role: .cancel) {
                     constructor.responderPermisoKit(permitir: false)
                 }
+                .frame(minHeight: 44, alignment: .leading)
+                .contentShape(Rectangle())
             }
             if constructor.enMarcha || constructor.esperandoPermiso {
+                // Confirmación (r89): un toque perdía
+                // el progreso de una construcción de
+                // minutos sin preguntar, mientras parar
+                // el juego y restablecer sí confirman.
                 Button("Cancelar la construcción", role: .destructive) {
-                    constructor.cancelar()
+                    confirmarCancelar = true
+                }
+                .frame(minHeight: 44, alignment: .leading)
+                .contentShape(Rectangle())
+                .confirmationDialog(
+                    "¿Cancelar la construcción?",
+                    isPresented: $confirmarCancelar,
+                    titleVisibility: .visible) {
+                    Button("Seguir construyendo",
+                           role: .cancel) {}
+                    Button("Cancelar la construcción",
+                           role: .destructive) {
+                        constructor.cancelar()
+                    }
+                } message: {
+                    Text("Se pierde el progreso de esta "
+                         + "construcción"
+                         + (constructor.nombreJuego.isEmpty
+                            ? "." : " de «\(constructor.nombreJuego)»." )
+                         + " Podrás volver a construirlo "
+                         + "desde su página.")
                 }
             }
             if constructor.estado == .listo {
@@ -430,6 +861,32 @@ struct VistaConstructorJuego: View {
             }
         }
         .onAppear { constructor.refrescar() }
+        // Fin/permiso de la construcción anunciados:
+        // la tarjeta cambia en silencio y con
+        // VoiceOver había que volver a ella para
+        // saber si terminó, falló o espera un sí
+        // (r88). El porcentaje no se anuncia: sería
+        // un anuncio por sondeo.
+        .onChange(of: constructor.estado) { _, nuevo in
+            let texto: String? = switch nuevo {
+            case .listo:
+                "Construcción lista para jugar."
+            case .error:
+                "La construcción ha fallado. "
+                    + constructor.detalle
+            case .esperandoPermisoKit:
+                "La construcción espera tu permiso "
+                    + "para descargar el kit."
+            case .cancelado:
+                "Construcción cancelada."
+            default:
+                nil
+            }
+            if let texto {
+                AccessibilityNotification
+                    .Announcement(texto).post()
+            }
+        }
     }
 
     private func simbolo(_ estado: String) -> String {
@@ -454,6 +911,28 @@ extension ConstructorJuego {
     /// el kit, la tarjeta de permiso para el build antes de escribir
     /// nada, como el original.
     func construir(juego: JuegoBiblioteca, tienda: Tienda) -> String? {
+        // El title ID es componente de ruta (trabajo/<title ID>) y
+        // se escribe entradas.tsv antes de que el puente C lo
+        // valide: un title ID con ../ escribía fuera de trabajo.
+        let titleID = Self.tituloASCII(juego.catalogo.titleID)
+            ?? juego.catalogo.titleID
+        guard titleID.count == 16,
+              titleID.allSatisfy({ $0.isASCII && $0.isHexDigit }) else {
+            return "Este juego no tiene un title ID válido (16 hex) para construir."
+        }
+        // Las rutas relativas del escaneo no salen de la carpeta
+        // de juegos: un ../ en rutaRelativa leía claves/firmware
+        // o cualquier archivo como si fuera el juego.
+        for archivo in juego.archivos {
+            let rel = archivo.rutaRelativa
+            guard !rel.isEmpty, !rel.hasPrefix("/"),
+                  !rel.split(separator: "/",
+                             omittingEmptySubsequences: false)
+                      .contains(where: { $0.isEmpty || $0 == "."
+                                         || $0 == ".." }) else {
+                return "La ruta de un archivo de este juego sale de tu carpeta de juegos: vuelve a escanearla."
+            }
+        }
         // Dedup antes de abrir accesos: si ya está en cola, no se
         // tocan los accesos del trabajo que ya espera.
         if let motivo = motivoSiYaEnCola(titleID: juego.catalogo.titleID,
@@ -470,9 +949,16 @@ extension ConstructorJuego {
             ?? juego.archivoActualizacion else {
             return "Este juego no tiene archivo base, .nup ni actualización encontrados en tu carpeta."
         }
-        guard let carpeta = resolver(tienda.configuracion.bookmarkCarpetaJuegos),
-              let claves = resolver(tienda.configuracion.bookmarkClaves),
-              let firmware = resolver(tienda.configuracion.bookmarkFirmware)
+        guard let carpeta = resolver(tienda.configuracion.bookmarkCarpetaJuegos,
+                                     directorio: true),
+              let claves = resolver(tienda.configuracion.bookmarkClaves,
+                                    directorio: false),
+              // El firmware vale carpeta o .zip, como en la
+              // configuración inicial: exigir archivo aquí
+              // rechazaba la carpeta ya añadida y construir
+              // decía «hacen falta… tu firmware» para siempre.
+              let firmware = resolver(tienda.configuracion.bookmarkFirmware,
+                                      directorio: nil)
         else {
             return "Antes de construir hacen falta tu carpeta de juegos, tus claves (prod.keys) y tu firmware. Añádelos en Importar."
         }
@@ -489,25 +975,57 @@ extension ConstructorJuego {
             return "iOS no dio la carpeta de documentos para guardar el pack."
         }
         let trabajo = raiz.appendingPathComponent(
-            "trabajo/\(juego.catalogo.titleID)", isDirectory: true)
+            "trabajo/\(titleID)", isDirectory: true)
         for carpetaDestino in [pack, trabajo] {
             try? FileManager.default.createDirectory(
                 at: carpetaDestino, withIntermediateDirectories: true)
         }
         // Espacio como el original (MIN_PACK_FREE 512 MiB): sin él
         // no se empieza, en vez de morir a mitad dejando el pack y
-        // el trabajo a medias para el siguiente de la cola.
+        // el trabajo a medias para el siguiente de la cola. Si las
+        // herramientas de esta versión aún no están desempaquetadas
+        // (primera vez o app actualizada), desempaquetarlas son
+        // ~675 MiB más (tools.zip bundled: 282 perfiles con sus
+        // tablas, r82) conviviendo con las anteriores hasta el
+        // swap: el mínimo de 512 solo dejaba empezar para llenar
+        // el disco en la primera etapa. El backend C además
+        // comprueba el total exacto del zip antes de escribir.
+        // Acotado como el resto de marcas: un version.txt
+        // plantado de gigabytes se leía entero en el hilo
+        // principal al encolar (la marca real son 16 hex).
+        func versionAcotada(_ url: URL) -> String {
+            let tamano = (try? url.resourceValues(
+                forKeys: [.fileSizeKey]).fileSize) ?? 0
+            guard tamano > 0, tamano <= 4096,
+                  let texto = try? String(contentsOf: url,
+                                          encoding: .utf8)
+            else { return "" }
+            return texto.trimmingCharacters(
+                in: .whitespacesAndNewlines)
+        }
+        let versionBundle = versionAcotada(
+            Bundle.main.bundleURL
+                .appendingPathComponent("pack/version.txt"))
+        let versionPuesta = versionAcotada(
+            raiz.appendingPathComponent("packer/version.txt"))
+        let minimoMB: Int64 = (!versionBundle.isEmpty
+            && versionBundle == versionPuesta) ? 512 : 512 + 768
         if let libre = try? pack.resourceValues(
                 forKeys: [.volumeAvailableCapacityForImportantUsageKey])
                 .volumeAvailableCapacityForImportantUsage,
-           libre < 512 * 1024 * 1024 {
-            let mb = libre / (1024 * 1024)
+           libre < minimoMB * 1024 * 1024 {
+            let mb = max(0, libre) / (1024 * 1024)
             return "No hay espacio libre suficiente para construir: "
-                + "quedan \(mb) MB y hacen falta más de 512 MB. "
+                + "quedan \(mb) MB y hacen falta más de \(minimoMB) MB. "
                 + "Libera espacio y vuelve a intentarlo."
         }
-        // Accesos de ESTE trabajo, sin pisar los de otros encolados.
-        cerrarAccesos(titleID: juego.catalogo.titleID)
+        // Accesos de ESTE trabajo, sin pisar los de otros
+        // encolados ni los de un trabajo de este juego que el
+        // puente aún tenga (rechazo por duplicado/cola llena):
+        // cerrarlos aquí dejaba ese build sin acceso a su
+        // dump/claves/firmware a mitad. Los previos se quedan
+        // y deshacerAccesos solo cierra los abiertos ahora.
+        let accesosPrevios = accesosPorTrabajo[titleID]
         // Los tres accesos o ninguno: antes el que fallaba se
         // filtraba en silencio y el build moría luego sin motivo.
         var abiertos: [URL] = []
@@ -522,7 +1040,13 @@ extension ConstructorJuego {
                     + "claves o tu firmware. Vuelve a elegirlos en Importar."
             }
         }
-        accesosPorTrabajo[juego.catalogo.titleID] = abiertos
+        accesosPorTrabajo[titleID] = (accesosPrevios ?? []) + abiertos
+        func deshacerAccesos() {
+            for url in abiertos {
+                url.stopAccessingSecurityScopedResource()
+            }
+            accesosPorTrabajo[titleID] = accesosPrevios
+        }
         // Actualización y DLC, como el original (BuildService
         // importa base + actualización + DLC en una pasada): el
         // backend C solo recibe el archivo principal, así que las
@@ -537,7 +1061,11 @@ extension ConstructorJuego {
              principal)
         ]
         if principalEsVolcado {
+            // Orden canónico, no el del escaneo: entradas.tsv en
+            // otro orden reimportaba el juego e invalidaba el
+            // split sin que nada hubiera cambiado.
             for archivo in juego.archivos
+                .sorted(by: { $0.rutaRelativa < $1.rutaRelativa })
             where archivo.rutaRelativa != principal.rutaRelativa
                 && formatosVolcado.contains(archivo.formato)
                 && (archivo.tipo == .actualizacion || archivo.tipo == .dlc) {
@@ -546,37 +1074,173 @@ extension ConstructorJuego {
                         ? "actualizacion" : "dlc", archivo))
             }
         }
-        let textoEntradas = entradas.map {
-            "\($0.tipo)\t\(carpeta.appendingPathComponent($0.archivo.rutaRelativa).path)"
+        // Tope como en pack_ios: miles de DLC del escaneo
+        // retenían la importación y el registro.
+        guard entradas.count <= 256 else {
+            deshacerAccesos()
+            return "Este juego trae demasiados archivos de "
+                + "actualización/DLC junto al base: vuelve a "
+                + "escanear la carpeta de juegos."
+        }
+        // Actualización/DLC en un formato que no entra en la
+        // reimportación (un .nup o una carpeta junto a un NSP):
+        // omitirlo construía solo el base diciendo que no se
+        // había encontrado actualización ni DLC.
+        let incluidos = Set(entradas.map { $0.archivo.rutaRelativa })
+        if juego.archivos.contains(where: {
+                ($0.tipo == .actualizacion || $0.tipo == .dlc)
+                && !incluidos.contains($0.rutaRelativa) }) {
+            deshacerAccesos()
+            return "La actualización o un DLC de este juego está "
+                + "en un formato que no se puede juntar con el "
+                + "archivo principal: vuelve a escanear la carpeta "
+                + "de juegos."
+        }
+        // Duplicada o ya no está: el mismo archivo como base y
+        // DLC moría en pack_ios, y un principal borrado desde el
+        // escaneo encolaba y moría en importar sin su motivo.
+        // Con el acceso a la carpeta ya abierto se comprueba hoy.
+        var rutasVistas: Set<String> = []
+        for entrada in entradas {
+            let rel = entrada.archivo.rutaRelativa
+            // Duplicada en APFS (caso o NFC/NFD): la misma
+            // ruta con otra grafía pasaba el Set exacto y
+            // pack_ios moría ya encolado en vez de pedir
+            // reescanear aquí. lowercased() no pliega ſ/ς/µ
+            // (en APFS son s/σ/μ): se pliegan a mano, como en
+            // clave_ruta_apfs del constructor C.
+            let claveRel = rel.lowercased()
+                .replacingOccurrences(of: "\u{17F}", with: "s")
+                .replacingOccurrences(of: "\u{3C2}", with: "\u{3C3}")
+                .replacingOccurrences(of: "\u{B5}", with: "\u{3BC}")
+                .decomposedStringWithCanonicalMapping
+            var esDirectorio: ObjCBool = false
+            let existe = FileManager.default.fileExists(
+                atPath: carpeta.appendingPathComponent(rel).path,
+                isDirectory: &esDirectorio)
+            // Por enlace, la entrada leía fuera de la carpeta
+            // de juegos (o moría sin acceso a su destino). También
+            // un componente intermedio enlazado: mirar solo el
+            // archivo final dejaba pasar carpeta-enlace/juego.nsp.
+            var esEnlace = false
+            var componente = carpeta
+            for parte in rel.split(separator: "/") {
+                componente = componente.appendingPathComponent(
+                    String(parte))
+                if (try? componente.resourceValues(
+                        forKeys: [.isSymbolicLinkKey])
+                        .isSymbolicLink) == true {
+                    esEnlace = true
+                    break
+                }
+            }
+            guard rutasVistas.insert(claveRel).inserted, existe, !esEnlace,
+                  esDirectorio.boolValue
+                      == (entrada.archivo.tipo == .carpeta) else {
+                deshacerAccesos()
+                return "Un archivo de este juego ya no está en tu "
+                    + "carpeta o está repetido en el escaneo: "
+                    + "vuelve a escanearla y construye de nuevo."
+            }
+        }
+        // El .nup de un NSZ/XCZ (o de la completa) pesa como el
+        // juego entero: con solo el mínimo de 512 MB se empezaba
+        // y se llenaba el disco a mitad de importar. Se estima
+        // con el tamaño real de las entradas que van a .nup y
+        // contra el volumen de trabajo, no solo el del pack.
+        if entradas.contains(where: {
+            $0.archivo.formato == "NSZ" || $0.archivo.formato == "XCZ"
+        }) {
+            var necesario: Int64 = minimoMB * 1024 * 1024
+            for entrada in entradas {
+                let ruta = carpeta.appendingPathComponent(
+                    entrada.archivo.rutaRelativa)
+                if let tamano = try? ruta.resourceValues(
+                        forKeys: [.fileSizeKey]).fileSize {
+                    // Saturando: archivos sparse enormes
+                    // sumaban hasta desbordar Int64 y la
+                    // app caía al encolar en vez de decir
+                    // que no hay espacio.
+                    let (suma, desborda) = necesario
+                        .addingReportingOverflow(Int64(tamano))
+                    necesario = desborda ? Int64.max : suma
+                }
+            }
+            if let libre = try? trabajo.resourceValues(
+                    forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+                    .volumeAvailableCapacityForImportantUsage,
+               libre < necesario {
+                deshacerAccesos()
+                return "No hay espacio libre suficiente para "
+                    + "importar el juego: hacen falta unos "
+                    + "\(necesario / (1024 * 1024)) MB y quedan "
+                    + "\(max(0, libre) / (1024 * 1024)) MB. Libera espacio "
+                    + "y vuelve a intentarlo."
+            }
+        }
+        let textoEntradas = entradas.map { entrada in
+            let ruta = carpeta.appendingPathComponent(
+                entrada.archivo.rutaRelativa).path
+            // Una ruta con tabulador, salto, retorno o cualquier
+            // control partiría el TSV en entradas falsas, y una
+            // con espacios en los bordes se recortaba al leerla:
+            // va en base64 y pack_ios la decodifica.
+            let valor = ruta.unicodeScalars.contains(where: {
+                    $0.value < 0x20 || $0.value == 0x7F
+                        || $0.value == 0x85 || $0.value == 0x2028
+                        || $0.value == 0x2029
+                })
+                || ruta.hasPrefix(" ") || ruta.hasSuffix(" ")
+                ? "b64:" + Data(ruta.utf8).base64EncodedString()
+                : ruta
+            return "\(entrada.tipo)\t\(valor)"
         }.joined(separator: "\n") + "\n"
+        // Lo que había antes: si el puente rechaza el encolado
+        // (cola llena o duplicado que solo él ve), entradas.tsv
+        // y el detalle vuelven a ser los del trabajo que ya
+        // estaba, no los de este intento fallido.
+        let rutaEntradas = trabajo.appendingPathComponent("entradas.tsv")
+        // Acotado: un entradas.tsv plantado de gigabytes se
+        // leia entero en el hilo principal al encolar.
+        let entradasPrevias: Data? = {
+            let tamano = (try? rutaEntradas.resourceValues(
+                forKeys: [.fileSizeKey]).fileSize) ?? 0
+            guard tamano > 0, tamano <= 1 << 20 else { return nil }
+            return try? Data(contentsOf: rutaEntradas)
+        }()
+        let detallePrevio = detalleEntradasPorTrabajo[titleID]
         do {
             try Data(textoEntradas.utf8).write(
-                to: trabajo.appendingPathComponent("entradas.tsv"),
+                to: rutaEntradas,
                 options: .atomic)
         } catch {
             // Sin entradas.tsv el packer construiría solo el base
             // fingiendo que la actualización/DLC entraron.
-            cerrarAccesos(titleID: juego.catalogo.titleID)
+            deshacerAccesos()
             return "No se pudo guardar la lista de archivos a construir "
                 + "(actualización/DLC). Revisa el espacio libre y reintenta."
         }
+        // Local, no la propiedad: escribirla aquí enseñaba las
+        // entradas del recién encolado en la tarjeta del trabajo
+        // que ya estaba en marcha hasta el siguiente sondeo.
+        var textoDetalle = ""
         let nActualizaciones = entradas.filter {
             $0.tipo == "actualizacion" && $0.archivo.rutaRelativa != principal.rutaRelativa
         }.count
         let nDLC = entradas.filter { $0.tipo == "dlc" }.count
         if principal.tipo == .carpeta {
-            detalleEntradas = "La actualización y los DLC que traiga "
+            textoDetalle = "La actualización y los DLC que traiga "
                 + "la carpeta de volcado entran en la construcción."
         } else if principal.tipo == .construido {
-            detalleEntradas = "La actualización y los DLC que traiga "
+            textoDetalle = "La actualización y los DLC que traiga "
                 + "el .nup entran en la construcción."
         } else if juego.archivoBase == nil {
-            detalleEntradas = "Sin juego base encontrado: se "
+            textoDetalle = "Sin juego base encontrado: se "
                 + "construirá solo con la actualización"
                 + (nDLC > 0 ? " y \(nDLC) DLC" : "")
                 + "; si no trae el juego completo, la construcción lo dirá."
         } else if nActualizaciones == 0 && nDLC == 0 {
-            detalleEntradas = "No se encontró actualización ni DLC "
+            textoDetalle = "No se encontró actualización ni DLC "
                 + "junto al juego: se construye solo el juego base."
         } else {
             var partes: [String] = []
@@ -590,13 +1254,14 @@ extension ConstructorJuego {
                 partes.append(nDLC == 1 ? "1 DLC encontrado"
                                         : "\(nDLC) DLC encontrados")
             }
-            detalleEntradas = "Entrarán también "
+            textoDetalle = "Entrarán también "
                 + partes.joined(separator: " y ") + "."
         }
         // Kit local ya registrado para este juego (importado a mano
         // o bajado del feed): se encola con él y no hace falta pedir
         // permiso de descarga. Sin kit local, sin permiso al
         // encolar: la tarjeta para el build antes de escribir nada.
+        detalleEntradasPorTrabajo[titleID] = textoDetalle
         let kitLocal = Self.kitLocalRegistrado(
             titleID: juego.catalogo.titleID, tienda: tienda)
         let motivo = construir(
@@ -610,8 +1275,15 @@ extension ConstructorJuego {
             permisoKit: kitLocal == nil ? .sinPermiso : .kitLocal,
             rutaKitLocal: kitLocal)
         if motivo != nil {
-            cerrarAccesos(titleID: juego.catalogo.titleID)
-            detalleEntradas = ""
+            deshacerAccesos()
+            if let entradasPrevias {
+                try? entradasPrevias.write(to: rutaEntradas,
+                                           options: .atomic)
+            } else {
+                try? FileManager.default.removeItem(at: rutaEntradas)
+            }
+            detalleEntradasPorTrabajo[titleID] = detallePrevio
+            detalleEntradas = detalleEntradasPorTrabajo[titleIDActual] ?? ""
         }
         return motivo
     }
@@ -638,42 +1310,280 @@ extension ConstructorJuego {
                 if fm.fileExists(atPath: enKits) { candidatos.append(enKits) }
             }
         }
-        candidatos = candidatos.filter {
-            $0.lowercased().hasSuffix(".pnk")
+        // Sin duplicados y sin archivos imposibles: cada
+        // candidato se verifica entero en el hilo principal y
+        // un registro repetido o un .pnk de gigabytes (el kit
+        // admite 64 MB) congelaba construir antes de encolar.
+        var rutasVistas: Set<String> = []
+        candidatos = candidatos.filter { ruta in
+            // Una carpeta llamada .pnk no es un kit: sin
+            // verificador ganaba por nombre y el build moría
+            // en la etapa del kit.
+            var esDirectorio: ObjCBool = false
+            guard rutasVistas.insert(ruta).inserted,
+                  Self.mayusculasASCII(ruta).hasSuffix(".PNK"),
+                  fm.fileExists(atPath: ruta,
+                                isDirectory: &esDirectorio),
+                  !esDirectorio.boolValue else { return false }
+            let valores = try? URL(fileURLWithPath: ruta)
+                .resourceValues(forKeys: [.fileSizeKey,
+                                           .isSymbolicLinkKey])
+            // Por enlace el verificador lo daba por bueno y
+            // el packer lo rechazaba ya encolado en la etapa
+            // del kit: no se encola como kit local.
+            let tamano = valores?.fileSize ?? 0
+            return valores?.isSymbolicLink != true
+                && tamano > 0 && tamano <= 64 * 1024 * 1024
         }
-        let buscado = titleID.uppercased()
+        let buscado = Self.tituloASCII(titleID) ?? titleID
+        // La confianza guardada (delegaciones/revocaciones)
+        // manda también aquí: sin reaplicarla, la ficha se
+        // juzgaba con solo las claves raíz del arranque y
+        // un kit revocado se encolaba como firmado. Si no
+        // se puede aplicar y el verificador sí está, no se
+        // encola kit local (se pedirá permiso como sin kit);
+        // sin verificador se sigue por nombre, como antes.
+        // Aplicar y verificar en la misma sección crítica
+        // (cerrojo de KitsPnk, que fijarConfianza también
+        // toma): sin él, una sincronización del feed fijaba
+        // delegaciones aún sin aceptar entre aplicar la
+        // guardada y verificar los candidatos, y el kit se
+        // encolaba con ese nivel aunque el feed se
+        // rechazara después y la confianza se restaurara.
+        KitsPnk.cerrojoConfianza.lock()
+        defer { KitsPnk.cerrojoConfianza.unlock() }
+        if !candidatos.isEmpty {
+            do {
+                let aplicada = try FeedKits.aplicarConfianzaGuardada()
+                if !aplicada.esCorrecto && !aplicada.noEnlazado {
+                    return nil
+                }
+            } catch {
+                return nil
+            }
+        }
         // Manda el contenido verificado, no el nombre: un archivo
         // renombrado con el title ID de otro juego ya no se encola
         // como kit de este (antes ganaba por nombre y el build
         // moría en la etapa del kit). Por nombre solo si el
         // verificador no está enlazado y no puede decir qué es.
-        var porNombre: String?
-        for ruta in candidatos {
-            if URL(fileURLWithPath: ruta).lastPathComponent
-                .uppercased().contains(buscado), porNombre == nil {
-                porNombre = ruta
+        // Verificar hashea cada .pnk entero en el hilo
+        // principal: con el feed registrando kits de todo el
+        // catálogo (282), construir congelaba la app
+        // verificando kits de otros juegos. Los que nombran
+        // este title ID se verifican los 64 registrados más
+        // tarde; de los renombrados solo los 32
+        // registrados más tarde, y si el bueno quedó fuera se
+        // pide permiso como sin kit, no se congela.
+        let conNombre = candidatos.filter {
+            Self.mayusculasASCII(
+                URL(fileURLWithPath: $0).lastPathComponent)
+                .contains(buscado)
+        }
+        let sinNombre = candidatos.filter {
+            !Self.mayusculasASCII(
+                URL(fileURLWithPath: $0).lastPathComponent)
+                .contains(buscado)
+        }
+        // Con tope también los que nombran el title ID:
+        // miles registrados con ese nombre se verificaban
+        // enteros en el hilo principal y congelaban construir.
+        // Topes por grupo pero en orden de registro: al
+        // concatenar grupos, un renombrado viejo ganaba el
+        // desempate a un kit con nombre registrado después.
+        let elegidas = Set(conNombre.suffix(64))
+            .union(sinNombre.suffix(32))
+        let aVerificar = candidatos.filter { elegidas.contains($0) }
+        // El registrado más tarde, como el desempate con
+        // verificador: el primero tapaba el kit nuevo para
+        // siempre cuando no había verificador.
+        let porNombre: String? = conNombre.last
+        // Una sola comprobación de enlace: verificar cada kit
+        // dos veces (ficha y noEnlazado) leía y hasheaba cada
+        // .pnk entero dos veces en el hilo principal.
+        let sinVerificador = !KitsPnk.enlazado
+        // Entre varios kits verificados del mismo juego no
+        // gana el primero registrado: un kit viejo importado
+        // antes tapaba el nuevo para siempre. Manda el mejor
+        // nivel de confianza, luego la versión mayor y, a
+        // igualdad, el registrado más tarde.
+        var mejor: (ruta: String, nivel: Int, version: String)?
+        func versionMayor(_ a: String, _ b: String) -> Bool {
+            // Semver de verdad: Int() de un núcleo enorme daba
+            // nil -> 0 y el kit viejo ganaba, y el prerelease se
+            // comparaba como texto (alpha.10 < alpha.2).
+            // -1/0/1 si los dos son números, nil si no.
+            func comparacionNumero(_ x: String,
+                                   _ y: String) -> Int? {
+                let digitos = { (v: String) in
+                    !v.isEmpty && v.allSatisfy { $0.isASCII && $0.isNumber }
+                }
+                guard digitos(x), digitos(y) else { return nil }
+                let xs = String(x.drop(while: { $0 == "0" }))
+                let ys = String(y.drop(while: { $0 == "0" }))
+                if xs.count != ys.count {
+                    return xs.count > ys.count ? 1 : -1
+                }
+                return xs == ys ? 0 : (xs > ys ? 1 : -1)
             }
-            let ficha = KitsPnk.verificarDetallado(ruta: ruta)
-            if ficha.correcto, ficha.titleID.uppercased() == buscado {
-                return ruta
+            func partes(_ v: String) -> (nucleo: [String],
+                                          pre: [String]?)? {
+                // No-versión = nil y pierde contra cualquier
+                // versión, como compare_versions del original
+                // y _tupla_version de pack_ios: el núcleo no
+                // numérico comparaba como texto («a» y «2a»
+                // ganaban a 999.0.0/10.0.0) y split omitía los
+                // componentes vacíos («1..999» salía [1,999] y
+                // ganaba a 1.2.0), así que un kit con esa
+                // grafía —que _colocar_pnk admite— tapaba al
+                // nuevo en cualquier orden de registro. El
+                // tope de 80 es el que el packer admite al
+                // colocar el .pnk; más larga no es usable.
+                guard v.count <= 80 else { return nil }
+                // v inicial como en pack_ios/Rust: sin quitarla,
+                // «v2» comparaba como texto y v2.0.0 ganaba a
+                // 10.0.0, dejando el kit viejo como mejor.
+                var texto = v
+                if let primera = texto.first,
+                   primera == "v" || primera == "V",
+                   let segunda = texto.dropFirst().first,
+                   segunda.isASCII, segunda.isNumber {
+                    texto = String(texto.dropFirst())
+                }
+                func ascii(_ s: String, _ extra: String) -> Bool {
+                    let permitidos = Set(extra.unicodeScalars
+                        .map(\.value))
+                    return !s.isEmpty && s.unicodeScalars.allSatisfy {
+                        (48...57).contains($0.value)
+                            || (65...90).contains($0.value)
+                            || (97...122).contains($0.value)
+                            || permitidos.contains($0.value)
+                    }
+                }
+                let conBuild = texto.split(separator: "+",
+                                           maxSplits: 1,
+                                           omittingEmptySubsequences: false)
+                if conBuild.count > 1,
+                   !ascii(String(conBuild[1]), ".-") {
+                    return nil
+                }
+                let trozos = (conBuild.first ?? "")
+                    .split(separator: "-", maxSplits: 1,
+                           omittingEmptySubsequences: false)
+                let nucleo = (trozos.first ?? "")
+                    .split(separator: ".",
+                           omittingEmptySubsequences: false)
+                    .map(String.init)
+                guard nucleo.allSatisfy({
+                    ascii($0, "") && $0.allSatisfy {
+                        $0.isASCII && $0.isNumber
+                    }
+                }) else { return nil }
+                var pre: [String]? = nil
+                if trozos.count > 1 {
+                    let ids = trozos[1]
+                        .split(separator: ".",
+                               omittingEmptySubsequences: false)
+                        .map(String.init)
+                    guard ids.allSatisfy({ ascii($0, "-") })
+                    else { return nil }
+                    pre = ids
+                }
+                return (nucleo, pre)
             }
-            if KitsPnk.verificar(ruta: ruta).noEnlazado {
-                return porNombre
+            guard let pa = partes(a) else { return false }
+            guard let pb = partes(b) else { return true }
+            for i in 0..<max(pa.nucleo.count, pb.nucleo.count) {
+                let x = i < pa.nucleo.count ? pa.nucleo[i] : "0"
+                let y = i < pb.nucleo.count ? pb.nucleo[i] : "0"
+                if let comparacion = comparacionNumero(x, y) {
+                    if comparacion != 0 { return comparacion > 0 }
+                    continue
+                }
+                if x != y { return x > y }
+            }
+            switch (pa.pre, pb.pre) {
+            case (nil, nil):
+                return false
+            case (nil, _):
+                return true
+            case (_, nil):
+                return false
+            case let (preA?, preB?):
+                for i in 0..<min(preA.count, preB.count) {
+                    let x = preA[i], y = preB[i]
+                    if x == y { continue }
+                    if let comparacion = comparacionNumero(x, y) {
+                        if comparacion != 0 {
+                            return comparacion > 0
+                        }
+                        continue
+                    }
+                    let xNum = !x.isEmpty
+                        && x.allSatisfy { $0.isASCII && $0.isNumber }
+                    let yNum = !y.isEmpty
+                        && y.allSatisfy { $0.isASCII && $0.isNumber }
+                    if xNum != yNum { return !xNum }
+                    return x > y
+                }
+                return preA.count > preB.count
             }
         }
-        return nil
+        for ruta in aVerificar {
+            let ficha = KitsPnk.verificarDetallado(ruta: ruta)
+            // Sin faltan: un kit que pide gfx.vulkan o segunda
+            // pantalla no se encola fingiendo que esta app lo tiene
+            // (pack_ios también lo rechaza al colocarlo).
+            if ficha.correcto, ficha.faltan.isEmpty,
+               (Self.tituloASCII(ficha.titleID) ?? ficha.titleID)
+                   == buscado {
+                let gana = mejor == nil
+                    || ficha.nivelConfianza < mejor!.nivel
+                    || (ficha.nivelConfianza == mejor!.nivel
+                        && !versionMayor(mejor!.version, ficha.version))
+                if gana {
+                    mejor = (ruta, ficha.nivelConfianza, ficha.version)
+                }
+            }
+        }
+        if let mejor { return mejor.ruta }
+        return sinVerificador ? porNombre : nil
     }
 
-    private func resolver(_ marca: Data?) -> URL? {
+    /// `directorio` nil = vale carpeta o archivo (firmware).
+    private func resolver(_ marca: Data?,
+                          directorio: Bool?) -> URL? {
         guard let marca else { return nil }
         var caducado = false
-        return try? URL(resolvingBookmarkData: marca,
-                        options: [.withoutUI],
-                        relativeTo: nil,
-                        bookmarkDataIsStale: &caducado)
+        guard let url = try? URL(resolvingBookmarkData: marca,
+                                 options: [.withoutUI],
+                                 relativeTo: nil,
+                                 bookmarkDataIsStale: &caducado),
+              // Un bookmark caducado puede apuntar a la ruta
+              // vieja: construir desde ahí leía otra carpeta (o
+              // perdía el acceso a mitad). Que se vuelva a elegir
+              // en Importar, como cuando no hay bookmark.
+              !caducado else { return nil }
+        // Y que exista hoy y sea lo que se espera: un bookmark
+        // no caducado a un archivo borrado (o la carpeta
+        // sustituida por un archivo) encolaba el build y moría
+        // en importar con un motivo que no era el suyo. La
+        // comprobación va con el acceso de seguridad abierto:
+        // fuera del contenedor, fileExists sin acceso dice que
+        // no existe aunque el bookmark sea bueno.
+        let abierto = url.startAccessingSecurityScopedResource()
+        defer { if abierto { url.stopAccessingSecurityScopedResource() } }
+        var esDirectorio: ObjCBool = false
+        guard FileManager.default.fileExists(
+                atPath: url.path, isDirectory: &esDirectorio),
+              directorio == nil
+                  || esDirectorio.boolValue == directorio
+        else { return nil }
+        return url
     }
 
     fileprivate func cerrarAccesos(titleID: String) {
+        let titleID = Self.tituloASCII(titleID) ?? titleID
         for url in accesosPorTrabajo[titleID] ?? [] {
             url.stopAccessingSecurityScopedResource()
         }

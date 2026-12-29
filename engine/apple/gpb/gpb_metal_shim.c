@@ -149,6 +149,8 @@ static uint64_t g_sub_serial;
 static int g_sub_origin_ll;
 static esp_pieza *g_piezas;
 static unsigned g_npiezas, g_cpiezas;
+static unsigned g_trad_saltos;   /* topes de traducción de la sumisión entera (abajo) */
+static uint64_t g_trad_bytes;
 static uint64_t *g_index;   /* índice de lookahead (gpb_sub_index, abajo) */
 static int g_nindex, g_index_pos, g_index_active;
 
@@ -204,21 +206,27 @@ static void *esp_poll_main(void *arg) {
     (void)arg;
     for (;;) {
         usleep(1000);
-        if (atomic_load(&g_poll_pausa) || !esp_hay_aparcadas()) continue;
-        pthread_mutex_lock(&g_sub_mu);
-        if (!atomic_load(&g_poll_pausa)) esp_poll();
+        if (atomic_load(&g_poll_pausa)) continue;
+        /* esp_hay_aparcadas leía las colas sin cerrojo mientras
+         * esp_enviar las mutaba bajo g_sub_mu (carrera de datos).
+         * trylock: si una sumisión lo tiene, este milisegundo se
+         * salta en vez de encolar detrás de ella. */
+        if (pthread_mutex_trylock(&g_sub_mu)) continue;
+        if (!atomic_load(&g_poll_pausa) && esp_hay_aparcadas()) esp_poll();
         pthread_mutex_unlock(&g_sub_mu);
     }
     return NULL;
 }
-static int esperas_on(void) {
-    if (g_esperas_on < 0) {
+static void esperas_init(void) {
+    {
         const char *e = getenv("DM_GPB_ESPERAS");
         g_esperas_on = !(e && !strcmp(e, "0"));
         if (g_esperas_on) {
             uint64_t park_ms = 200;
             const char *m = getenv("DM_GPB_ESPERA_MS");
-            if (m && atol(m) > 0) park_ms = (uint64_t)atol(m);
+            /* atol desborda con un valor enorme y park_ms*1e6
+             * envolvía a un tope diminuto: strtol con cap a 60 s. */
+            if (m) { long v = strtol(m, NULL, 10); if (v > 0) park_ms = v > 60000 ? 60000 : (uint64_t)v; }
             static const esp_backend backend = {
                 NULL, esp_reproducir, esp_completado, esp_ultimo_fisico,
                 esp_esperar_fisico, esp_esperar_gl, esp_ahora, esp_dormir,
@@ -227,10 +235,18 @@ static int esperas_on(void) {
             esp_init(&backend, park_ms * 1000000ull);
             pthread_t th;
             if (!pthread_create(&th, NULL, esp_poll_main, NULL)) pthread_detach(th);
+            else { g_esperas_on = 0; hueco("esperas: sin hilo poll, desactivadas"); }   /* aparcadas sin poll solo se liberaban en envíos/present */
             fprintf(stderr, "[peanuts-ios] esperas GPU: aparcar/reordenar (tope %llu ms; DM_GPB_ESPERAS=0: descartar como antes)\n",
                     (unsigned long long)park_ms);
         }
     }
+}
+static int esperas_on(void) {
+    /* pthread_once: esperas_on se llama también fuera de g_sub_mu
+     * (gpb_wait, gpb_present) y dos primeros llamantes a la vez
+     * hacían doble esp_init y doble hilo poll sobre el int pelado. */
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, esperas_init);
     return g_esperas_on;
 }
 
@@ -254,8 +270,15 @@ int gpb_addr(uint64_t addr, uint64_t len, void **buf, uint64_t *off) {
 }
 void gpb_prepare(void) { if (mtl_prepare) mtl_prepare(); else hueco("prepare"); }
 void gpb_sub_begin(void) {
+    g_trad_saltos = 0; g_trad_bytes = 0;
     atomic_store(&g_poll_pausa, 0);
     free(g_index); g_index = NULL; g_nindex = g_index_pos = g_index_active = 0;
+    /* Piezas de una sumisión que nunca llegó a commit (begin tras
+     * begin): poner el contador a cero las fugaba y, peor, sus
+     * buffers quedaban huérfanos sin reproducir ni liberar. */
+    for (unsigned i = 0; i < g_npiezas; i++) {
+        free(g_piezas[i].recs); free(g_piezas[i].senales); free(g_piezas[i].syncs);
+    }
     g_npiezas = 0;
     if (esperas_on()) return;   /* las piezas se reproducen en el commit */
     if (mtl_sub_begin) mtl_sub_begin(); else hueco("sub_begin");
@@ -272,20 +295,31 @@ void gpb_queue_activate(uint64_t serial) {
     if (!esperas_on()) { if (mtl_queue_activate) mtl_queue_activate(serial); else hueco("queue_activate"); }
 }
 void gpb_queue_forget(uint64_t serial) {   /* g_sub_mu tomado (nvn_sync.c) */
-    if (esperas_on()) esp_forzar(ESP_FORZAR_FORGET);
+    if (esperas_on()) esp_forzar_cola(serial, ESP_FORZAR_FORGET);
     if (mtl_queue_forget) mtl_queue_forget(serial); else hueco("queue_forget");
 }
 void gpb_queue_wait_fence(uint64_t serial, uint64_t fence) {   /* g_sub_mu tomado */
     if (esperas_on()) { esp_espera_cola(serial, fence); return; }
     if (mtl_wait) mtl_wait(fence, UINT64_MAX); else hueco("queue_wait_fence");
 }
-void gpb_event_cpu_signal(void) { if (esperas_on()) esp_senal_cpu(); }
+void gpb_event_cpu_signal(void) {
+    /* r83: tras gpb_drain (suspensión) el poll quedaba pausado hasta
+     * el siguiente sub_begin/present; si al volver el juego espera un
+     * evento cuyo productor ya aterrizó sin enviar ni presentar, la
+     * aparcada no se liberaba nunca. La actividad que ya fuerza o
+     * drena por sí misma (señal CPU, esperas) reanuda el poll, como
+     * sub_begin/present. */
+    atomic_store(&g_poll_pausa, 0);
+    if (esperas_on()) esp_senal_cpu();
+}
 int gpb_wait(uint64_t fence, uint64_t timeout_ns) {
+    atomic_store(&g_poll_pausa, 0);   /* r83: ver gpb_event_cpu_signal */
     if (esperas_on()) return esp_esperar_logico(fence, timeout_ns, 0);
     if (mtl_wait) return mtl_wait(fence, timeout_ns);
     hueco("wait"); return 0;
 }
 int gpb_wait_acq(uint64_t fence, uint64_t timeout_ns) {
+    atomic_store(&g_poll_pausa, 0);   /* r83: ver gpb_event_cpu_signal */
     if (esperas_on()) return esp_esperar_logico(fence, timeout_ns, 1);
     if (mtl_wait_acq) return mtl_wait_acq(fence, timeout_ns);
     hueco("wait_acq"); return 0;
@@ -307,11 +341,16 @@ void gpb_present_wait(uint64_t ticket) { if (mtl_present_wait) mtl_present_wait(
 
 /* reg/tex/prog/present: layouts reconciliados arriba, delegación real */
 uint64_t gpb_present(const tex_t *t, double period_s, const int crop[4]) {
+    if (!t) { hueco("present sin textura"); return 0; }
     if (!mtl_present) { hueco("present"); return 0; }
     atomic_store(&g_poll_pausa, 0);
-    if (esperas_on() && esp_hay_aparcadas()) {
-        /* El frame presentado incluye el trabajo aparcado (QS_WHY_PRESENT) */
-        pthread_mutex_lock(&g_sub_mu); esp_forzar(ESP_FORZAR_PRESENT); pthread_mutex_unlock(&g_sub_mu);
+    if (esperas_on()) {
+        /* esp_hay_aparcadas leía las colas sin cerrojo (la misma
+         * carrera que la ronda 1 tapó en el hilo poll): present no
+         * corre bajo g_sub_mu. Chequeo dentro. */
+        pthread_mutex_lock(&g_sub_mu);
+        if (esp_hay_aparcadas()) esp_forzar(ESP_FORZAR_PRESENT);
+        pthread_mutex_unlock(&g_sub_mu);
     }
     uint64_t copy = 0;
     unsigned flags = atomic_load(&g_present_origin_ll) ? 2u /* PRESENT_ORIGIN_LL */ : 0u;
@@ -323,8 +362,12 @@ void gpb_set_tex_pool_n(int n) { if (mtl_set_tex_pool_n) mtl_set_tex_pool_n(n); 
 void gpb_set_frame(uint64_t f) { if (mtl_set_frame) mtl_set_frame(f); }
 double gpb_gpu_ms(uint64_t f) { return mtl_gpu_ms ? mtl_gpu_ms(f) : -1; }
 void gpb_stats(uint64_t *passes, uint64_t *draws) {
-    if (mtl_stats) mtl_stats(passes, draws);
-    else { if (passes) *passes = 0; if (draws) *draws = 0; }
+    /* r83: mtl_* escribe sin mirar NULL (como present_progress, que
+     * ya pasaba temporales); estas tres delegaban el NULL tal cual. */
+    uint64_t pa = 0, dr = 0;
+    if (mtl_stats) mtl_stats(&pa, &dr);
+    if (passes) *passes = pa;
+    if (draws) *draws = dr;
 }
 uint64_t gpb_drawable_ns_take(void) { return mtl_drawable_ns_take ? mtl_drawable_ns_take() : 0; }
 int gpb_has_window(void) { return mtl_has_window ? mtl_has_window() : 0; }
@@ -340,14 +383,18 @@ int gpb_tex_init_gl(tex_t *t, uint32_t name) {
 }
 int gpb_tex_release(tex_t *t) { return mtl_tex_release ? mtl_tex_release(t) : 1; }
 void gpb_pkg_stats(uint64_t *uploads, uint64_t *reuploads) {
-    if (mtl_pkg_stats) mtl_pkg_stats(uploads, reuploads);
-    else { if (uploads) *uploads = 0; if (reuploads) *reuploads = 0; }
+    uint64_t up = 0, re = 0;
+    if (mtl_pkg_stats) mtl_pkg_stats(&up, &re);
+    if (uploads) *uploads = up;
+    if (reuploads) *reuploads = re;
 }
 unsigned gpb_cpu_tex_count(void) { return mtl_cpu_tex_count ? mtl_cpu_tex_count() : 0; }
 uint64_t gpb_upload_ns_take(void) { return mtl_upload_ns_take ? mtl_upload_ns_take() : 0; }
 void gpb_create_stats(uint64_t *lib, uint64_t *pso) {
-    if (mtl_create_stats) mtl_create_stats(lib, pso);
-    else { if (lib) *lib = 0; if (pso) *pso = 0; }
+    uint64_t li = 0, ps = 0;
+    if (mtl_create_stats) mtl_create_stats(&li, &ps);
+    if (lib) *lib = li;
+    if (pso) *pso = ps;
 }
 void gpb_read_texels(const tex_t *t, unsigned level, unsigned layer0,
                      const NVNcopyRegion *r, uint8_t *dst, size_t row, size_t img) {
@@ -372,6 +419,7 @@ int gpb_tex_write_region(const tex_t *t, unsigned level, unsigned layer0,
      * 1 = staged (solo se marca storage_cpu_written, como upstream;
      * marcar cpu_written re-subiría entero). 0 = no staged: el
      * llamante escribe el guest y marca cpu_written. */
+    if (!t || !r || !src) return 0;
     if (!mtl_tex_write_subregion || !nvn_fmt_bpb) { hueco("tex_write_region"); return 0; }
     int bw = 1, bh = 1, bpb = nvn_fmt_bpb(t->d.format, &bw, &bh);
     if (!bpb) return 0;
@@ -420,25 +468,127 @@ void gpb_gpu_extra(uint64_t f, char *out, size_t n) { (void)f; if (out && n) out
 
 /* ---- exec: traducción de records Peanuts -> nxnative, partida en esperas ---- */
 /* Ops de Peanuts (nvn_obj.h): 0..53 idénticos en nxnative. */
-enum { P_OP_END = 0, P_OP_JUMP = 1, P_OP_CALL = 3, P_OP_SIGNAL_EVENT = 4,
-       P_OP_DRAW = 25, P_OP_DRAW_IDX = 26, P_OP_FENCE_SYNC = 42,
-       P_OP_BIND_TEX1 = 47, P_OP_WAIT_EVENT = 54, P_OP_WAIT_SYNC = 55,
-       P_OP_DLSS = 56, P_OP_PATCH_SIZE = 57 };
+enum { P_OP_END = 0, P_OP_JUMP = 1, P_OP_BEGIN = 2, P_OP_CALL = 3, P_OP_SIGNAL_EVENT = 4,
+       P_OP_REPORT_COUNTER = 5, P_OP_COPY_B2B = 6, P_OP_UPDATE_UB = 7, P_OP_SET_RT = 8,
+       P_OP_CLEAR_COLOR = 9, P_OP_CLEAR_DS = 10, P_OP_VIEWPORTS = 11, P_OP_SCISSOR = 12,
+       P_OP_DEPTH_RANGE = 13, P_OP_BIND_PROGRAM = 14, P_OP_BIND_STATE = 15,
+       P_OP_BIND_VATTR = 16, P_OP_BIND_VSTREAM = 17, P_OP_BIND_VBUF = 18,
+       P_OP_BIND_UBO = 19, P_OP_BIND_SSBO = 20, P_OP_BIND_TEX = 21, P_OP_BIND_SAMP = 22,
+       P_OP_STENCIL = 23, P_OP_POLY_OFFSET = 24, P_OP_DRAW = 25, P_OP_DRAW_IDX = 26,
+       P_OP_DISPATCH = 27, P_OP_BARRIER = 28, P_OP_SET_TEX_POOL = 29, P_OP_SET_SAMP_POOL = 30,
+       P_OP_COPY_B2T = 31, P_OP_COPY_STRIDE = 32, P_OP_BLEND_COLOR = 33, P_OP_COPY_T2B = 34,
+       P_OP_BIND_IMG = 35, P_OP_COPY_T2T = 36, P_OP_RESET_COUNTER = 37, P_OP_CLEAR_TEX = 38,
+       P_OP_CLEAR_BUF = 39, P_OP_DEPTH_CLAMP = 40, P_OP_RENDER_COND = 41, P_OP_FENCE_SYNC = 42,
+       P_OP_TF_BIND = 43, P_OP_TF_STATE = 44, P_OP_RAST_DISCARD = 45, P_OP_VP_SWIZZLE = 46,
+       P_OP_BIND_TEX1 = 47, P_OP_PRIM_RESTART = 48, P_OP_BIND_UBO_SMALL = 49,
+       P_OP_BIND_VBUF1 = 50, P_OP_DRAW_TEX = 51, P_OP_ALPHA_REF = 52, P_OP_PUSH_CONST = 53,
+       P_OP_WAIT_EVENT = 54, P_OP_WAIT_SYNC = 55, P_OP_DLSS = 56, P_OP_PATCH_SIZE = 57 };
+
+/* r45: el record vive en memoria de comandos del guest y puede parchearse
+ * tras grabar (clase r44); el replay lee el payload según la op y, en los
+ * records variables, según el n/size del propio record, sin conocer
+ * h.size (state_op ni lo recibe). Un n parcheado mayor que el record
+ * hacía leer —y en bh_fresh, escribir los handles diferidos— fuera del
+ * buffer traducido, y un h.size corto dejaba el payload fuera. Aquí, en
+ * el único paso de todo record hacia el replay, se revalida que el
+ * payload que el replay va a leer cabe en h.size; el record inválido se
+ * descarta y el resto de la sumisión sigue, como hacen los guardas del
+ * replay con los rangos parcheados. Los records que el recorder produce
+ * (nvn_record.c: RECN por cuenta real, REC_SNAP con snapshot tras el
+ * struct) pasan igual que antes. */
+static int rec_fits(op_hdr h, size_t payload) { return h.size >= 8 && (size_t)h.size - 8 >= payload; }
+static int record_ok(op_hdr h, const uint8_t *a) {
+    switch (h.op) {
+    case P_OP_END: case P_OP_BEGIN: return 1;
+    case P_OP_JUMP: case P_OP_CALL: case P_OP_FENCE_SYNC: case P_OP_WAIT_SYNC:
+    case P_OP_RESET_COUNTER: case P_OP_SET_TEX_POOL: case P_OP_SET_SAMP_POOL:
+    case P_OP_BARRIER: return rec_fits(h, 8);
+    case P_OP_SIGNAL_EVENT: case P_OP_REPORT_COUNTER: case P_OP_WAIT_EVENT:
+    case P_OP_BIND_TEX1: return rec_fits(h, 16);
+    case P_OP_COPY_B2B: return rec_fits(h, 24);
+    case P_OP_UPDATE_UB: { uint64_t n; if (!rec_fits(h, 16)) return 0; memcpy(&n, a + 8, 8);
+        return n <= (64u << 10) && rec_fits(h, 16 + (size_t)n); }
+    case P_OP_SET_RT: return rec_fits(h, sizeof(p_set_rt));
+    case P_OP_CLEAR_COLOR: return rec_fits(h, sizeof(p_clear_color));
+    case P_OP_CLEAR_DS: return rec_fits(h, sizeof(p_clear_ds));
+    case P_OP_VIEWPORTS: return rec_fits(h, sizeof(p_viewports));
+    case P_OP_SCISSOR: return rec_fits(h, sizeof(p_scissor));
+    case P_OP_DEPTH_RANGE: return rec_fits(h, sizeof(p_depth_range));
+    case P_OP_BIND_PROGRAM: return rec_fits(h, sizeof(p_bind_program));
+    case P_OP_BIND_STATE: { int32_t kind; static const uint8_t sz[6] = {
+            sizeof(blend_st), sizeof(color_st), sizeof(chmask_st),
+            sizeof(ms_st), sizeof(poly_st), sizeof(ds_st) };
+        if (!rec_fits(h, 4)) return 0;
+        memcpy(&kind, a, 4);
+        return kind < 0 || kind > 5 || rec_fits(h, 4 + sz[kind]); }
+    case P_OP_BIND_VATTR: { int32_t n; if (!rec_fits(h, 8)) return 0; memcpy(&n, a + 4, 4);
+        return n >= 0 && n <= 32 && rec_fits(h, 8 + 4 * (size_t)n); }
+    case P_OP_BIND_VSTREAM: { int32_t n; if (!rec_fits(h, 8)) return 0; memcpy(&n, a + 4, 4);
+        return n >= 0 && n <= 16 && rec_fits(h, 8 + 8 * (size_t)n); }
+    case P_OP_BIND_VBUF: { int32_t n; if (!rec_fits(h, 8)) return 0; memcpy(&n, a + 4, 4);
+        return n >= 0 && n <= 16 && rec_fits(h, 8 + 16 * (size_t)n); }
+    case P_OP_BIND_UBO: case P_OP_BIND_SSBO: return rec_fits(h, sizeof(p_bind_buf));
+    case P_OP_BIND_TEX: case P_OP_BIND_SAMP: case P_OP_BIND_IMG: { int32_t n;
+        if (!rec_fits(h, offsetof(p_bind_handles, h))) return 0;
+        memcpy(&n, a + 8, 4);
+        return n >= 0 && n <= 32 && rec_fits(h, offsetof(p_bind_handles, h) + 8 * (size_t)n); }
+    case P_OP_STENCIL: return rec_fits(h, sizeof(p_stencil));
+    case P_OP_POLY_OFFSET: return rec_fits(h, sizeof(p_poly_offset));
+    case P_OP_DRAW: return rec_fits(h, offsetof(p_draw, ind));
+    case P_OP_DRAW_IDX: return rec_fits(h, offsetof(p_draw_idx, ind));
+    case P_OP_DISPATCH: return rec_fits(h, sizeof(p_dispatch));
+    case P_OP_COPY_B2T: case P_OP_COPY_T2B: return rec_fits(h, sizeof(p_copy_b2t));
+    case P_OP_COPY_STRIDE: return rec_fits(h, sizeof(p_copy_stride));
+    case P_OP_BLEND_COLOR: return rec_fits(h, sizeof(p_blend_color));
+    case P_OP_COPY_T2T: return rec_fits(h, sizeof(p_copy_t2t));
+    case P_OP_CLEAR_TEX: return rec_fits(h, sizeof(p_clear_tex));
+    case P_OP_CLEAR_BUF: return rec_fits(h, sizeof(p_clear_buf));
+    case P_OP_DEPTH_CLAMP: return rec_fits(h, sizeof(p_depth_clamp));
+    case P_OP_RENDER_COND: return rec_fits(h, sizeof(p_render_cond));
+    case P_OP_TF_BIND: return rec_fits(h, sizeof(p_tf_bind));
+    case P_OP_TF_STATE: return rec_fits(h, sizeof(p_tf_state));
+    case P_OP_RAST_DISCARD: return rec_fits(h, sizeof(p_rast_discard));
+    case P_OP_VP_SWIZZLE: return rec_fits(h, sizeof(p_vp_swizzle));
+    case P_OP_PRIM_RESTART: return rec_fits(h, sizeof(p_prim_restart));
+    case P_OP_BIND_UBO_SMALL: return rec_fits(h, sizeof(p_bind_ubo_small));
+    case P_OP_BIND_VBUF1: return rec_fits(h, sizeof(p_bind_vbuf1));
+    case P_OP_DRAW_TEX: return rec_fits(h, sizeof(p_draw_tex));
+    case P_OP_ALPHA_REF: return rec_fits(h, sizeof(p_alpha_ref));
+    case P_OP_PUSH_CONST: { uint32_t n; if (!rec_fits(h, offsetof(p_push_const, data))) return 0;
+        memcpy(&n, a + 4, 4); return rec_fits(h, offsetof(p_push_const, data) + (size_t)n); }
+    case P_OP_DLSS: return rec_fits(h, sizeof(p_dlss));
+    case P_OP_PATCH_SIZE: return rec_fits(h, sizeof(p_patch_size));
+    default: return 1;   /* op desconocida: el switch de traducir la rechaza como antes */
+    }
+}
 /* Ops de nxnative para los mismos records. */
 enum { A_OP_DLSS = 54, A_OP_MULTI_DRAW = 55, A_OP_PATCH_SIZE = 58 };
 
 struct buf { uint8_t *p; size_t n, cap; int oom; };
 static void buf_put(struct buf *b, const void *src, size_t n) {
     if (b->oom) return;
+    if (n > SIZE_MAX - b->n) { b->oom = 1; return; }
     if (b->n + n > b->cap) {
         size_t cap = b->cap ? b->cap : 4096;
-        while (cap < b->n + n) cap *= 2;
+        while (cap < b->n + n) {
+            if (cap > SIZE_MAX / 2) { cap = b->n + n; break; }
+            cap *= 2;
+        }
         uint8_t *p = realloc(b->p, cap);
         if (!p) { b->oom = 1; return; }
         b->p = p; b->cap = cap;
     }
     memcpy(b->p + b->n, src, n); b->n += n;
 }
+
+/* Tope de bytes traducidos por sumisión (ver traducir): 256 MiB ya es
+ * muy por encima de una sumisión real. Cada pieza cerrada carga además
+ * su coste fijo (el buf de records nace con cap 4096 y se retiene hasta
+ * el commit): sin cargarlo, un WAIT cada 24 B de entrada creaba una
+ * pieza de 4 KiB retenidos — amplificación ~170× sobre el tope — y
+ * exec repetido sin commit añadía piezas vacías sin fin tras el tope. */
+#define MAX_BYTES_TRAD (256ull << 20)
+#define COSTE_PIEZA 4096ull
 
 /* Traductor de una sumisión: piezas partidas en cada WAIT, con las
  * señales y los sync de OP_FENCE_SYNC de cada pieza (gpb_esperas). */
@@ -451,19 +601,46 @@ struct trad {
     uint32_t sync_fenced; uint64_t sync_fence;
 };
 static void trad_pieza_cierra(struct trad *t) {
+    if (g_trad_bytes > MAX_BYTES_TRAD && !t->cur.n && !t->nsen && !t->nsync && !t->espera_kind) {
+        /* Tras el tope, una pieza vacía (exec sin commit repetido) no
+         * se acumula: se descarta sin retener su buf. */
+        free(t->cur.p); free(t->sen); free(t->syncs);
+        memset(t, 0, sizeof *t);
+        return;
+    }
+    g_trad_bytes += COSTE_PIEZA;
     op_hdr end = { P_OP_END, 8 };
     buf_put(&t->cur, &end, 8);
     if (g_npiezas == g_cpiezas) {
         unsigned c = g_cpiezas ? g_cpiezas * 2 : 16;
         esp_pieza *np = realloc(g_piezas, c * sizeof *np);
-        if (!np) { t->cur.oom = 1; return; }
+        if (!np) {
+            hueco("exec: sin memoria para piezas; pieza descartada sin señalar");
+            free(t->cur.p); free(t->sen); free(t->syncs);
+            memset(t, 0, sizeof *t);
+            return;
+        }
         g_piezas = np; g_cpiezas = c;
     }
     esp_pieza *pz = &g_piezas[g_npiezas++];
     memset(pz, 0, sizeof *pz);
     pz->recs = t->cur.p; pz->n = t->cur.oom ? 0 : t->cur.n;
+    if (t->cur.oom) {
+        /* Sin records no hay trabajo GPU: conservar señales/syncs
+         * hacía que reproducir_lote los anotara como aterrizados
+         * (fence del último físico) sin haber ejecutado nada, y el
+         * guest leía datos que la GPU nunca escribió. */
+        hueco("exec: sin memoria traduciendo records; pieza descartada sin señalar");
+        free(t->sen); free(t->syncs);
+        t->sen = NULL; t->nsen = 0; t->syncs = NULL; t->nsync = 0;
+    }
     pz->senales = t->sen; pz->nsenales = t->nsen;
     pz->syncs = t->syncs; pz->nsyncs = t->nsync;
+    /* r20: lo retenido de verdad (capacidades), para el backpressure de
+     * aparcado: el buf nace con 4 KiB y crece al doble, contar solo n
+     * dejaba pasar el tope de 128 MiB en memoria real. */
+    pz->retenido = t->cur.cap + (size_t)t->csen * sizeof *t->sen +
+                   (size_t)t->csync * sizeof *t->syncs;
     pz->espera_kind = t->espera_kind;
     pz->word = t->word; pz->mode = t->mode; pz->value = t->value;
     pz->sync_fenced = t->sync_fenced; pz->sync_fence = t->sync_fence;
@@ -473,7 +650,7 @@ static void trad_senal(struct trad *t, volatile uint32_t *word, uint32_t mode, u
     if (t->nsen == t->csen) {
         unsigned c = t->csen ? t->csen * 2 : 8;
         esp_senal *ns = realloc(t->sen, c * sizeof *ns);
-        if (!ns) return;
+        if (!ns) { t->cur.oom = 1; return; }   /* señal perdida en silencio: la espera aparcaba hasta el tope */
         t->sen = ns; t->csen = c;
     }
     t->sen[t->nsen++] = (esp_senal){word, mode, value};
@@ -482,7 +659,7 @@ static void trad_sync(struct trad *t, esp_sync *sync) {
     if (t->nsync == t->csync) {
         unsigned c = t->csync ? t->csync * 2 : 8;
         esp_sync **ns = realloc(t->syncs, c * sizeof *ns);
-        if (!ns) return;
+        if (!ns) { t->cur.oom = 1; return; }
         t->syncs = ns; t->csync = c;
     }
     t->syncs[t->nsync++] = sync;
@@ -504,7 +681,11 @@ _Static_assert(sizeof(struct a_multi_draw) == 48, "p_multi_draw de nxnative != 4
 static int mdi_colapsa(struct trad *t, const uint8_t *p, op_hdr h, const uint8_t **next) {
     int idx = h.op == P_OP_DRAW_IDX;
     unsigned full = idx ? 64 : 56;   /* 8 de cabecera + p_draw_idx/p_draw entero */
-    if (h.size < full) return 0;
+    /* Exacto, no mínimo: la serie se recorre a paso `full` y con
+     * h.size > full el siguiente record no está ahí, está a h.size;
+     * leerlo a `full` interpretaba payload como cabecera y podía
+     * colapsar (saltar) records que no eran la serie. */
+    if (h.size != full) return 0;
     const uint8_t *a = p + 8;
     int32_t prim, itype = -1, mdi_i; uint16_t mdi_n, mdi_stride;
     uint64_t ind, cnt, ibuf = 0;
@@ -544,25 +725,20 @@ static int mdi_colapsa(struct trad *t, const uint8_t *p, op_hdr h, const uint8_t
  * colgar el traductor para siempre. El contador es de toda la
  * sumisión (se comparte con los OP_CALL anidados). */
 #define MAX_SALTOS 1000000u
+/* Y el de bytes (MAX_BYTES_TRAD, arriba): un segmento válido grande
+ * con OP_JUMP atrás se copiaba hasta MAX_SALTOS veces (OOM/cuelgue)
+ * sin tocar el contador de saltos hasta el final. */
 static void traducir(struct trad *t, const uint8_t *p, int profundidad,
-                     unsigned *saltos) {
+                     unsigned *saltos, uint64_t *bytes) {
     if (profundidad > 16) { hueco("exec: OP_CALL demasiado profundo"); return; }
     for (;;) {
         op_hdr h; memcpy(&h, p, sizeof h);
         if (h.size < 8 || (h.size & 7)) { hueco("exec: record corrupto"); return; }
+        *bytes += h.size;
+        if (*bytes > MAX_BYTES_TRAD) { hueco("exec: demasiados bytes traducidos (ciclo sin OP_END)"); return; }
         const uint8_t *a = p + 8;
-        /* Payload mínimo de cada op que se lee aquí: un record corto
-         * (corrupto o de otra versión) leía más allá del buffer. */
-        {
-            unsigned minimo = 8;
-            switch (h.op) {
-            case P_OP_JUMP: case P_OP_CALL: case P_OP_FENCE_SYNC: minimo = 16; break;
-            case P_OP_WAIT_EVENT: case P_OP_WAIT_SYNC:
-            case P_OP_SIGNAL_EVENT: case P_OP_BIND_TEX1: minimo = 24; break;
-            default: break;
-            }
-            if (h.size < minimo) { hueco("exec: record corto para su op"); return; }
-        }
+        /* r45: payload que el replay leerá, contra h.size (record_ok). */
+        if (!record_ok(h, a)) { hueco("exec: record corto para su op o cuenta parcheada"); p += h.size; continue; }
         switch (h.op) {
         case P_OP_END: return;
         case P_OP_JUMP: {
@@ -570,9 +746,13 @@ static void traducir(struct trad *t, const uint8_t *p, int profundidad,
                 hueco("exec: demasiados OP_JUMP (ciclo sin OP_END)");
                 return;
             }
-            const uint8_t *tgt; memcpy(&tgt, a, 8); p = tgt; continue; }
+            const uint8_t *tgt; memcpy(&tgt, a, 8);
+            if ((uintptr_t)tgt < 0x10000) { hueco("exec: OP_JUMP a dirección nula"); return; }
+            p = tgt; continue; }
         case P_OP_CALL: { uint64_t tgt; memcpy(&tgt, a, 8);
-            traducir(t, (const uint8_t *)(uintptr_t)tgt, profundidad + 1, saltos); break; }
+            if (++*saltos > MAX_SALTOS) { hueco("exec: demasiados OP_CALL (ramificación sin fin)"); return; }   /* solo la profundidad estaba topada: N llamadas a sí mismo = N^16 */
+            if (tgt < 0x10000) { hueco("exec: OP_CALL a dirección nula"); break; }
+            traducir(t, (const uint8_t *)(uintptr_t)tgt, profundidad + 1, saltos, bytes); break; }
         case P_OP_WAIT_EVENT: case P_OP_WAIT_SYNC: {
             if (!esperas_on()) break;   /* DM_GPB_ESPERAS=0: descartada, como antes */
             trad_pieza_cierra(t);
@@ -580,25 +760,32 @@ static void traducir(struct trad *t, const uint8_t *p, int profundidad,
                 volatile uint32_t *word; uint32_t mode, value;
                 memcpy(&word, a, 8); memcpy(&mode, a + 8, 4); memcpy(&value, a + 12, 4);
                 t->espera_kind = ESP_ESPERA_EVENTO;
-                t->word = word; t->mode = mode; t->value = value;
+                /* Palabra nula o casi: decidir/senal la desreferencian
+                 * (leer) y la tabla de señales usa -1 de tumba. */
+                t->word = (uintptr_t)word >= 0x10000 ? word : NULL;
+                t->mode = mode; t->value = value;
             } else {
                 const sync_t *sync; memcpy(&sync, a, 8);
                 if ((uintptr_t)sync >= 0x10000) {   /* snapshot al enviar */
                     t->espera_kind = ESP_ESPERA_SYNC;
-                    t->sync_fenced = sync->fenced; t->sync_fence = sync->fence;
+                    t->sync_fenced = __atomic_load_n(&sync->fenced, __ATOMIC_ACQUIRE);
+                    t->sync_fence = __atomic_load_n(&sync->fence, __ATOMIC_RELAXED);
                 }
             }
             break; }
         case P_OP_SIGNAL_EVENT: {
             volatile uint32_t *word; uint32_t mode, value;
             memcpy(&word, a, 8); memcpy(&mode, a + 8, 4); memcpy(&value, a + 12, 4);
-            trad_senal(t, word, mode, value);
-            buf_put(&t->cur, p, h.size);
+            /* r45: la palabra nula/casi se filtraba para la tabla de
+             * señales pero el record viajaba igual y el replay la
+             * desreferenciaba al publicar; no viaja. */
+            if ((uintptr_t)word >= 0x10000) { trad_senal(t, word, mode, value); buf_put(&t->cur, p, h.size); }
             break; }
         case P_OP_FENCE_SYNC: {
             esp_sync *sync; memcpy(&sync, a, 8);
-            if ((uintptr_t)sync >= 0x10000) trad_sync(t, sync);
-            buf_put(&t->cur, p, h.size);
+            /* r45: como la señal: sync nulo/casi no viaja (el replay
+             * escribía s->fence sin revalidar el puntero guardado). */
+            if ((uintptr_t)sync >= 0x10000) { trad_sync(t, sync); buf_put(&t->cur, p, h.size); }
             break; }
         case P_OP_BIND_TEX1: {
             /* Handle relativo a los pools activos al ejecutar, como en
@@ -651,9 +838,16 @@ static void traducir(struct trad *t, const uint8_t *p, int profundidad,
  * traduce su handle como antes y el lookahead se limita a las piezas
  * de ese handle. */
 static void traducir_handle(const uint8_t *handle) {
+    /* Handle casi nulo del guest: OP_JUMP/OP_CALL ya lo rechazaban, el handle
+     * superior no, y traducir desreferenciaba la dirección bogus. */
+    if ((uintptr_t)handle < 0x10000) { hueco("exec: handle nulo o casi"); return; }
     struct trad t; memset(&t, 0, sizeof t);
-    unsigned saltos = 0;
-    traducir(&t, handle, 0, &saltos);
+    /* Los topes son de la sumisión, no de cada handle: reiniciarlos
+     * aquí dejaba que sub_index tradujera n handles de 256 MiB cada
+     * uno y las piezas se acumularan sin cota hasta el commit.
+     * Se reinician en sub_begin/sub_commit (y tras la reproducción
+     * inmediata sin esperas, que libera las piezas en cada exec). */
+    traducir(&t, handle, 0, &g_trad_saltos, &g_trad_bytes);
     trad_pieza_cierra(&t);
 }
 static void reproducir_local(esp_pieza *piezas, unsigned n) {
@@ -707,9 +901,11 @@ void gpb_exec(const uint8_t *handle) {
     if (!esperas_on()) {   /* vía antigua: exec inmediato, esperas descartadas */
         reproducir_local(g_piezas, g_npiezas);
         g_npiezas = 0;
+        g_trad_saltos = 0; g_trad_bytes = 0;   /* piezas liberadas: el tope vuelve a ser por exec */
     }
 }
 uint64_t gpb_sub_commit(void) {
+    g_trad_saltos = 0; g_trad_bytes = 0;
     if (g_index_active && g_index_pos != g_nindex)
         hueco("sub_commit sin exec de todos los handles del índice");
     free(g_index); g_index = NULL; g_nindex = g_index_pos = g_index_active = 0;
@@ -725,7 +921,13 @@ uint64_t gpb_sub_commit(void) {
         trad_pieza_cierra(&t);
     }
     esp_pieza *piezas = malloc(g_npiezas * sizeof *piezas);
-    if (!piezas) { hueco("sub_commit: sin memoria"); g_npiezas = 0; return 0; }
+    if (!piezas) {
+        hueco("sub_commit: sin memoria");
+        for (unsigned i = 0; i < g_npiezas; i++) {
+            free(g_piezas[i].recs); free(g_piezas[i].senales); free(g_piezas[i].syncs);
+        }
+        g_npiezas = 0; return 0;
+    }
     memcpy(piezas, g_piezas, g_npiezas * sizeof *piezas);
     unsigned n = g_npiezas;
     g_npiezas = 0;

@@ -87,6 +87,9 @@ struct Pending {
 
 // The replay's present thread, its texture cache locked: only the runtime's own rule runs here, over a fixed array (nothing is allocated under that lock).
 vka_rb_pick Pick(void* user, const vka_rb_cand* c, uint32_t n) {
+    // r90: user/c nulos desreferenciaban en el hilo present, con el lock
+    // de la cache de texturas retenido.
+    if (user == nullptr || (c == nullptr && n != 0)) return {VKA_RB_FAILED, 0, 0};
     const auto& pending = *static_cast<const Pending*>(user);
     std::array<ReadbackCandidate, VKA_RB_MAX_CAND> images;
     n = std::min<uint32_t>(n, VKA_RB_MAX_CAND);
@@ -109,6 +112,7 @@ vka_rb_pick Pick(void* user, const vka_rb_cand* c, uint32_t n) {
 
 void Done(void* user, const vka_rb_result* r) {
     const std::unique_ptr<Pending> pending{static_cast<Pending*>(user)};
+    if (pending == nullptr || r == nullptr) return; // r90
     ReadbackResult result;
     result.status = static_cast<ReadbackStatus>(r->status);
     result.gpu_addr = r->addr;
@@ -116,15 +120,19 @@ void Done(void* user, const vka_rb_result* r) {
     result.height = r->height;
     result.generation = r->generation;
     result.candidates = r->candidates;
+    // r90: un block fuera de BC1..BC5 daba un kind envuelto, y lados o
+    // row_bytes enormes envolvian el tamano del span antes de copiar.
+    const bool dims_ok = r->width != 0 && r->height != 0 && r->width <= VKA_RB_MAX_SIDE && r->height <= VKA_RB_MAX_SIDE &&
+                         r->row_bytes <= VKA_RB_MAX_BYTES;
     if (result.status == ReadbackStatus::Ready && r->block != 0) {
         // PNRT: the replay copied a block-compressed image's blocks (the request set DecodeBlocks): four bytes a pixel, decoded here on the replay's hand-over thread
-        if (r->rows == nullptr ||
+        if (!dims_ok || r->block < VKA_RB_F_BC1 || r->block > VKA_RB_F_BC5 || r->rows == nullptr ||
             !DecodeBlocks(r->block - VKA_RB_F_BC1 + 1, r->width, r->height, r->rows, r->row_bytes * ((r->height + 3) / 4), r->row_bytes, result.pixels)) {
             result.status = ReadbackStatus::Failed;
             result.pixels.clear();
         }
     } else if (result.status == ReadbackStatus::Ready &&
-        (r->rows == nullptr ||
+        (!dims_ok || r->rows == nullptr ||
          !VideoCore::DSMod::PackReadbackPixels(pending->request.format, r->bgra != 0, r->width, r->height,
                                                std::span<const u8>{r->rows, r->row_bytes * r->height}, r->row_bytes, result.pixels))) {
         result.status = ReadbackStatus::Failed;

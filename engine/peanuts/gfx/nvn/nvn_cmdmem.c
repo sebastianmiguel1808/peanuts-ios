@@ -11,11 +11,11 @@ __attribute__((weak)) int dm_ue_malloc_ue4_20(void) { return 0; }   // hle_uemal
 // replay jumped to 0x1000000003 (that CALL record's header) after 8 to 30 minutes of play
 
 NVN(nvnCommandBufferInitialize, NVNboolean, NVNcommandBuffer *c, NVNdevice *d) {
-    memset(c, 0, sizeof(cmd_t)); CB(c)->magic = MAGIC('C', 'M', 'D', 'B'); CB(c)->dev = d; return 1;
+    if (!c) return 0; memset(c, 0, sizeof(cmd_t)); CB(c)->magic = MAGIC('C', 'M', 'D', 'B'); CB(c)->dev = d; return 1;   /* r92: objetos nulos */
 }
-NVN(nvnCommandBufferFinalize, void, NVNcommandBuffer *c) { CB(c)->magic = 0; }
-NVN(nvnCommandBufferSetMemoryCallback, void, NVNcommandBuffer *c, PFNNVNCOMMANDBUFFERMEMORYCALLBACKPROC cb) { CB(c)->cb = cb; }
-NVN(nvnCommandBufferSetMemoryCallbackData, void, NVNcommandBuffer *c, void *d) { CB(c)->cb_data = d; }
+NVN(nvnCommandBufferFinalize, void, NVNcommandBuffer *c) { if (c) CB(c)->magic = 0; }
+NVN(nvnCommandBufferSetMemoryCallback, void, NVNcommandBuffer *c, PFNNVNCOMMANDBUFFERMEMORYCALLBACKPROC cb) { if (c) CB(c)->cb = cb; }
+NVN(nvnCommandBufferSetMemoryCallbackData, void, NVNcommandBuffer *c, void *d) { if (c) CB(c)->cb_data = d; }
 static uint8_t *align8(uint8_t *p) { return (uint8_t *)(((uintptr_t)p + 7) & ~(uintptr_t)7); }
 // Diagnostic DM_NVN_CMDSTAT=1: every 300 frames log one line of command recording usage -- how many bytes / records were recorded per frame, how large a command memory segment the game gives each time, how many out-of-memory callbacks per frame, how many host-supplied segments,
 // and the count and bytes of each command type (to find "how much larger our records are than real-device commands"). Counts only; does not change recording / replay
@@ -23,13 +23,13 @@ static struct { uint64_t bytes, recs, grants, grant_bytes, grant_min, grant_max,
 int g_cs_on = -1;   // DM_NVN_CMDSTAT, -1 until read (put_hdr in nvn_internal.h reads it)
 static pthread_mutex_t g_cs_mu = PTHREAD_MUTEX_INITIALIZER;
 uint64_t dm_nvn_frame_count(void);
-static int cs_on(void) { if (g_cs_on < 0) g_cs_on = getenv("DM_NVN_CMDSTAT") != NULL; return g_cs_on; }
+static int cs_on(void) { if (g_cs_on < 0) { const char *e = getenv("DM_NVN_CMDSTAT"); g_cs_on = e && *e && strcmp(e, "0"); } return g_cs_on; }   /* r21: =0 apaga */
 void cs_op(uint32_t op, uint32_t size) { if (!cs_on() || op >= 64) return; pthread_mutex_lock(&g_cs_mu); g_cs.op_n[op]++; g_cs.op_b[op] += size; pthread_mutex_unlock(&g_cs_mu); }
 void cs_dump(void) {   // Called once per frame (at present)
     if (!cs_on()) return; uint64_t f = dm_nvn_frame_count(); if (f - g_cs.frame0 < 300) return;
     pthread_mutex_lock(&g_cs_mu); double n = (double)(f - g_cs.frame0); char top[700]; int k = 0; uint8_t used[64] = {0};
     for (int r = 0; r < 8; r++) { int bi = -1; for (int i = 0; i < 64; i++) if (!used[i] && g_cs.op_b[i] && (bi < 0 || g_cs.op_b[i] > g_cs.op_b[bi])) bi = i; if (bi < 0) break; used[bi] = 1;
-        k += snprintf(top + k, sizeof top - k, " op %d: %.0f × %.0f bytes = %.1f KB;", bi, g_cs.op_n[bi] / n, (double)g_cs.op_b[bi] / (double)g_cs.op_n[bi], g_cs.op_b[bi] / n / 1024.0); }
+        int w = snprintf(top + k, sizeof top - k, " op %d: %.0f × %.0f bytes = %.1f KB;", bi, g_cs.op_n[bi] / n, (double)g_cs.op_b[bi] / (double)g_cs.op_n[bi], g_cs.op_b[bi] / n / 1024.0); if (w > 0) k += w < (int)sizeof top - k ? w : (int)sizeof top - k - 1; }   /* r92: snprintf cuenta lo que habría escrito, k salía de top */
     LOG("[nvn] command memory up to frame %llu: recorded per frame %.1f KB / %.0f records; segments from the game per frame %.2f, mean %.1f KB each (min %.1f / max %.1f); out-of-memory callbacks per frame %.2f; host-lent segments per frame %.3f; segment tails dropped on a switch per frame %.1f KB | per frame%s",
         (unsigned long long)f, g_cs.bytes / n / 1024.0, g_cs.recs / n, g_cs.grants / n, g_cs.grants ? g_cs.grant_bytes / (double)g_cs.grants / 1024.0 : 0, g_cs.grant_min / 1024.0, g_cs.grant_max / 1024.0, g_cs.cbs / n, g_cs.hostseg / n, g_cs.waste / n / 1024.0, top);
     memset(&g_cs, 0, sizeof g_cs); g_cs.frame0 = f; pthread_mutex_unlock(&g_cs_mu);
@@ -37,7 +37,9 @@ void cs_dump(void) {   // Called once per frame (at present)
 // New segment: if the recording in progress has records, write a JUMP at the end of the old segment to link it. A recording with none yet starts in the new segment
 // (its first record is its handle), and the bytes at the old write position are not its own: after an END that took the last bytes there is no room there at all
 static void cmd_new_segment(cmd_t *o, uint8_t *mem, size_t n) {
+    if (!o || !mem || n > SIZE_MAX - (uintptr_t)mem) die("NVN command memory: a segment with no memory");   /* r92: mem nulo, cur/end en direcciones bajas */
     uint8_t *start = align8(mem), *end = mem + n;
+    if (start > end) start = end;   /* r92: align8 pasaba el fin de un segmento diminuto desalineado */
     if (o->recording == 1 && o->cur) { if (cs_on() && o->end > o->cur) { pthread_mutex_lock(&g_cs_mu); g_cs.waste += (uint64_t)(o->end - o->cur); pthread_mutex_unlock(&g_cs_mu); } put_hdr(o->cur, OP_JUMP, 16); memcpy(o->cur + 8, &start, 8);
         o->used += 16; }   // the JUMP also occupies guest memory of this recording: count it in used, so the game packing the next recording right behind by used does not overwrite it
     o->cur = start; o->end = end;
@@ -71,6 +73,9 @@ static hostseg_t *g_hostseg; static int g_nhostseg, g_caphostseg; static uint64_
 static pthread_mutex_t g_hostseg_mu = PTHREAD_MUTEX_INITIALIZER;
 static size_t hostseg_size(const cmd_t *o, int empty_pool, size_t want) {
     (void)o; if (empty_pool) return HOSTSEG_SZ;   // #807, the small grants outside a recording take a room (cmdarena_grant)
+    /* r20: want+16 envolvía con want cerca de SIZE_MAX y pedía un
+     * segmento diminuto para un record enorme (escritura fuera). */
+    if (want > SIZE_MAX - 0x100f) return HOSTSEG_CAP + 1;   /* hostseg_take lo rechaza por el cap */
     return want + 16 > HOSTSEG_SZ ? (want + 16 + 0xfff) & ~(size_t)0xfff : HOSTSEG_SZ;   // 16: room for the next JUMP (want holds OP_RESERVE already, this is slack for the alignment)
 }
 // Take a segment of n bytes: origin = the current recording's guest bytes in the last grant through the JUMP; if the write pointer is already in a host segment (overflowing again), keep that segment's origin
@@ -97,9 +102,17 @@ static uint8_t *hostseg_take(const cmd_t *o, size_t n) {
         if (g_hostseg[i].busy && g_hostseg[i].n == n && !g_hostseg[i].org_lo && !g_hostseg[i].org_hi && g_hostseg[i].frame + 8 < f) {
             g_hostseg[i] = (hostseg_t){ g_hostseg[i].mem, n, f, 1, lo, hi }; m = g_hostseg[i].mem;
         }
-    if (!m && g_hostseg_bytes + n <= HOSTSEG_CAP && (m = malloc(n))) {
-        if (g_nhostseg == g_caphostseg) { g_caphostseg = g_caphostseg ? g_caphostseg * 2 : 64; g_hostseg = realloc(g_hostseg, sizeof *g_hostseg * (size_t)g_caphostseg); }
-        g_hostseg[g_nhostseg++] = (hostseg_t){ m, n, f, 1, lo, hi }; g_hostseg_bytes += n;
+    /* r20: n sobre el cap no se intenta (g_hostseg_bytes + n envolvía
+     * con n enorme y malloc pedía cualquier cosa); realloc sin comprobar
+     * perdía la tabla entera y escribía en NULL. */
+    if (!m && n <= HOSTSEG_CAP && g_hostseg_bytes + n <= HOSTSEG_CAP && (m = malloc(n))) {
+        if (g_nhostseg == g_caphostseg) {
+            int cap = g_caphostseg ? g_caphostseg * 2 : 64;
+            hostseg_t *grown = realloc(g_hostseg, sizeof *grown * (size_t)cap);
+            if (!grown) { free(m); m = NULL; }
+            else { g_hostseg = grown; g_caphostseg = cap; }
+        }
+        if (m) { g_hostseg[g_nhostseg++] = (hostseg_t){ m, n, f, 1, lo, hi }; g_hostseg_bytes += n; }
     }
     unsigned t = ++total; int ns = g_nhostseg; uint64_t bytes = g_hostseg_bytes;
     pthread_mutex_unlock(&g_hostseg_mu);
@@ -156,22 +169,35 @@ static void hostseg_release(uintptr_t lo, uintptr_t hi) {
     pthread_mutex_unlock(&g_hostseg_mu);
 }
 NVN(nvnCommandBufferAddCommandMemory, void, NVNcommandBuffer *c, const NVNmemoryPool *p, ptrdiff_t off, size_t n) {
+    if (!c) return;   /* r92 */
     const pool_t *pl = (const pool_t *)p;
     if (!pl && n && n <= HOSTSEG_SMALL && !CB(c)->recording) { if (cs_on()) { pthread_mutex_lock(&g_cs_mu); g_cs.hostseg++; pthread_mutex_unlock(&g_cs_mu); } cmdarena_grant(CB(c)); return; }   // #807
     if (!pl || n < 64) { if (cs_on()) { pthread_mutex_lock(&g_cs_mu); g_cs.hostseg++; pthread_mutex_unlock(&g_cs_mu); } size_t sz = hostseg_size(CB(c), !pl, n); cmd_new_segment(CB(c), hostseg_take(CB(c), sz), sz); return; }
     if (!pl->mem) { LOG("[RED] AddCommandMemory: pool has no CPU storage"); return; }
+    // Guest hostil (r19): off/n fuera del pool hacía grabar registros fuera de la reserva del pool
+    // (memoria del host o de otro objeto). Se recorta al pool; si no queda un segmento útil, se presta
+    // uno del host como con el pool vacío, para que la grabación siga sin escribir fuera.
+    if (off < 0 || (uint64_t)off > pl->size || n > pl->size - (uint64_t)off) {
+        static int red; if (red++ < 8) LOG("[RED] AddCommandMemory off %td n %zu outside pool of %#llx: clamped / host segment", off, n, (unsigned long long)pl->size);
+        /* r20: segmento estándar, no dimensionado por el n inválido del
+         * guest: con n enorme hostseg_take moría por el cap en vez de
+         * prestar los 256 KiB de siempre y seguir degradado. */
+        if (off < 0 || (uint64_t)off >= pl->size) { size_t sz = hostseg_size(CB(c), 1, 0); cmd_new_segment(CB(c), hostseg_take(CB(c), sz), sz); return; }
+        n = (size_t)(pl->size - (uint64_t)off);
+        if (n < 64) { size_t sz = hostseg_size(CB(c), 0, n); cmd_new_segment(CB(c), hostseg_take(CB(c), sz), sz); return; }
+    }
     vpool_taken(pl);
     hostseg_release((uintptr_t)(pl->mem + off), (uintptr_t)(pl->mem + off + n));
     dm_guest_write_prepare(pl->mem + off, n);
     if (cs_on()) { pthread_mutex_lock(&g_cs_mu); g_cs.grants++; g_cs.grant_bytes += n; if (!g_cs.grant_min || n < g_cs.grant_min) g_cs.grant_min = n; if (n > g_cs.grant_max) g_cs.grant_max = n; pthread_mutex_unlock(&g_cs_mu); }
-    { static int cblog = -1; if (cblog < 0) cblog = getenv("DM_NVN_CBLOG") != NULL; static uint64_t ng; if (cblog && (++ng <= 60 || ng % 500 == 0)) LOG("[nvn] AddCommandMemory #%llu cmd=%p pool %p +%#lx length %#zx (recording %d)", (unsigned long long)ng, (void *)c, (const void *)pl, (long)off, n, CB(c)->recording); }
+    { static int cblog = -1; if (cblog < 0) { const char *e = getenv("DM_NVN_CBLOG"); cblog = e && *e && strcmp(e, "0"); }   /* r21: =0 apaga */ static uint64_t ng; if (cblog && (++ng <= 60 || ng % 500 == 0)) LOG("[nvn] AddCommandMemory #%llu cmd=%p pool %p +%#lx length %#zx (recording %d)", (unsigned long long)ng, (void *)c, (const void *)pl, (long)off, n, CB(c)->recording); }
     cmd_new_segment(CB(c), pl->mem + off, n);
     CB(c)->used = 0;   // GetCommandMemoryUsed counts from the start of the memory the game last added, across recordings (see there)
     __atomic_store_n(&CB(c)->mem_size, (uint64_t)(CB(c)->end - CB(c)->cur), __ATOMIC_RELAXED);   // GetCommandMemorySize, a stored value (see there)
 }
 NVN(nvnCommandBufferAddControlMemory, void, NVNcommandBuffer *c, void *m, size_t n) {
     (void)m;
-    CB(c)->ctl_size = n;   // The host's recordings contain no control-memory entries; the entire last block remains free.
+    if (c) CB(c)->ctl_size = n;   /* r92 */   // The host's recordings contain no control-memory entries; the entire last block remains free.
 }
 // A null call made by the game's command memory callback itself is a callback that added nothing. nn::gfx gives NVN one dispatcher for every command buffer, and it calls
 // the out-of-command-memory handler the game set on the nn::gfx command buffer without checking it; a buffer sized for hardware commands gets none. Our records are larger,
@@ -202,6 +228,9 @@ static int cmd_cb_call(cmd_t *o, uint32_t need) {   // 1: the callback called a 
 }
 // Get space for one record and keep `keep` bytes after it (OP_RESERVE, 0 for the END); if not enough, call back into the game per the NVN convention to add command memory
 uint8_t *cmd_alloc_keep(cmd_t *o, uint32_t size, uint32_t keep) {
+    /* r92: size+7 / size+keep envolvían uint32 y se reservaba un
+     * record diminuto para una escritura enorme */
+    if (!o || size > (64u << 20) || keep > (64u << 20)) die("NVN command memory: a record of %u+%u bytes", size, keep);
     size = (size + 7) & ~7u;
     for (int tries = 0, declined = 0; !o->cur || o->cur + size + keep > o->end; tries++) {
         // The game's callback cannot supply enough (newer-SDK games hand out small chunks sized for real-device commands, or disable the callback and manage memory themselves): continue recording in a host segment instead of aborting
@@ -212,7 +241,7 @@ uint8_t *cmd_alloc_keep(cmd_t *o, uint32_t size, uint32_t keep) {
             size_t sz = hostseg_size(o, 0, size + keep); cmd_new_segment(o, hostseg_take(o, sz), sz); break;
         }
         if (cs_on()) { pthread_mutex_lock(&g_cs_mu); g_cs.cbs++; pthread_mutex_unlock(&g_cs_mu); }
-        { static int cblog = -1; if (cblog < 0) cblog = getenv("DM_NVN_CBLOG") != NULL; static uint64_t ncb;
+        { static int cblog = -1; if (cblog < 0) { const char *e = getenv("DM_NVN_CBLOG"); cblog = e && *e && strcmp(e, "0"); }   /* r21: =0 apaga */ static uint64_t ncb;
           if (cblog && (++ncb <= 40 || ncb % 1000 == 0)) LOG("[nvn] command memory callback #%llu cmd=%p need %u (used in this segment %ld)", (unsigned long long)ncb, (void *)o, size + keep, o->cur && o->end ? (long)(o->cur - (o->end - 1)) : -1L); }
         declined = cmd_cb_call(o, size + keep);
     }
@@ -225,18 +254,18 @@ uint8_t *cmd_alloc_keep(cmd_t *o, uint32_t size, uint32_t keep) {
 // (nvn_obj.h draw_rec): Breath of the Wild sums one scratch recording per mesh and per shape and render pass into each model's prerecorded commands, and with an
 // 8-byte BEGIN on each of several hundred recordings a model came out a 4 KB page over its resource size table entry
 NVN(nvnCommandBufferBeginRecording, void, NVNcommandBuffer *c) {
-    cmd_t *o = CB(c);
+    if (!c) return; cmd_t *o = CB(c);   /* r92 */
     if (o->recording) LOG("[RED] BeginRecording re-entered");
     o->recording = 2;   // 2: recording, no command yet (cmd_alloc sets begin)
 }
 NVN(nvnCommandBufferEndRecording, NVNcommandHandle, NVNcommandBuffer *c) {
-    cmd_t *o = CB(c);
+    if (!c) return 0; cmd_t *o = CB(c);   /* r92 */
     uint8_t *p = cmd_alloc_keep(o, 8, 0); put_hdr(p, OP_END, 8);   // nothing follows: the END may take the segment's last bytes
     o->recording = 0;
     cmdarena_end(o);   // #807, a room's tail after the END goes back
     return (NVNcommandHandle)o->begin;
 }
-NVN(nvnCommandBufferIsRecording, NVNboolean, const NVNcommandBuffer *c) { return ((const cmd_t *)c)->recording != 0; }
+NVN(nvnCommandBufferIsRecording, NVNboolean, const NVNcommandBuffer *c) { return c && ((const cmd_t *)c)->recording != 0; }   /* r92 */
 // CopyCommands copies, as in NVN. The game may record over the source's command memory as soon as the copy is made; a CALL into it, read a frame
 // later by the Android replay worker, found other records there (Unicorn Overlord: a record size of pixel data, then a jump into unmapped memory). Inline replay
 // read the CALL at submit time, before the game reused the memory. The source's records are copied into this buffer up to its END, across its JUMPs.
@@ -260,9 +289,11 @@ static void cmd_copy_list(cmd_t *o, const uint8_t *s) {
     }
 }
 NVN(nvnCommandBufferCopyCommands, void, NVNcommandBuffer *c, int n, const NVNcommandHandle *h) {
+    if (!c || n <= 0 || !h) return;   // r19: handles nulos con n>0   /* r92 */
     for (int i = 0; i < n; i++) cmd_copy_list(CB(c), (const uint8_t *)(uintptr_t)h[i]);
 }
 static void cmd_call_lists(NVNcommandBuffer *c, int n, const NVNcommandHandle *h) {   // CallCommands: the source stays the game's until the GPU is done with it
+    if (!c || n <= 0 || !h) return;   // r19: handles nulos con n>0   /* r92 */
     for (int i = 0; i < n; i++) { uint8_t *p = cmd_alloc(CB(c), 16); put_hdr(p, OP_CALL, 16); memcpy(p + 8, &h[i], 8); }
 }
 
@@ -274,17 +305,17 @@ static void cmd_call_lists(NVNcommandBuffer *c, int n, const NVNcommandHandle *h
 // command buffer and records every frame into it; its memory callback (main+0x9ca960) takes chunk start + used as the position the GPU has reached and frees the ring up to there when the frame's fence
 // signals. Counted per recording, the position stayed at one frame's size (about 18 KB), the ring never freed past it, and after the first 16 MB (about 15 s) the callback waited for ring space forever
 NVN(nvnCommandBufferGetCommandMemoryUsed, size_t, const NVNcommandBuffer *c) { const cmd_t *m = (const cmd_t *)c;
-    return m->begin ? (size_t)m->used : 0; }
+    return m && m->begin ? (size_t)m->used : 0; }   /* r92 */
 NVN(nvnCommandBufferGetControlMemoryUsed, size_t, const NVNcommandBuffer *c) { (void)c; return 0; }
-NVN(nvnCommandBufferGetControlMemoryFree, size_t, const NVNcommandBuffer *c) { return ((const cmd_t *)c)->ctl_size; }
-NVN(nvnCommandBufferGetControlMemorySize, size_t, const NVNcommandBuffer *c) { return ((const cmd_t *)c)->ctl_size; }
+NVN(nvnCommandBufferGetControlMemoryFree, size_t, const NVNcommandBuffer *c) { return c ? ((const cmd_t *)c)->ctl_size : 0; }
+NVN(nvnCommandBufferGetControlMemorySize, size_t, const NVNcommandBuffer *c) { return c ? ((const cmd_t *)c)->ctl_size : 0; }
 // Size and free bytes of the command memory the game last added (DRAGON QUEST XI S, Unreal Engine 4.18): as in NVN, size = used + free; free is what is left in the current segment.
 // The size is the value stored at the last segment switch (cmd_new_segment, AddCommandMemory; cmdarena_end when a lent room's tail goes back), not used + free computed at the call: recording a command moves cur and used in two
 // stores, so a thread reading both while another thread records saw the size drop by that command's size and come back. Super Smash Bros. Ultimate sorts objects by their command
 // buffer's size (main+0x3851e80, a std::sort whose comparator calls GetCommandMemorySize) while its worker threads record into those buffers; the unguarded partition walked off the
 // array's front on a size that changed mid-sort and read 0x40 + 0x10 (SIGSEGV at main+0x385201c, 19 s in, at the menus). On NVN the size changes only when memory is added
-NVN(nvnCommandBufferGetCommandMemoryFree, size_t, const NVNcommandBuffer *c) { const cmd_t *m = (const cmd_t *)c; return m->cur && m->end > m->cur ? (size_t)(m->end - m->cur) : 0; }
-NVN(nvnCommandBufferGetCommandMemorySize, size_t, const NVNcommandBuffer *c) { return (size_t)__atomic_load_n(&((const cmd_t *)c)->mem_size, __ATOMIC_RELAXED); }
+NVN(nvnCommandBufferGetCommandMemoryFree, size_t, const NVNcommandBuffer *c) { const cmd_t *m = (const cmd_t *)c; return m && m->cur && m->end > m->cur ? (size_t)(m->end - m->cur) : 0; }   /* r92 */
+NVN(nvnCommandBufferGetCommandMemorySize, size_t, const NVNcommandBuffer *c) { return c ? (size_t)__atomic_load_n(&((const cmd_t *)c)->mem_size, __ATOMIC_RELAXED) : 0; }
 NVN_NOPROTO(nvnCommandBufferSetCommandMemoryCallbackEnabled, void, NVNcommandBuffer *c, uint32_t on) { (void)c; (void)on; }
 
 // ---------- Commands used by newer-SDK games (SMBW): most map onto existing record formats, the replay layer is unchanged ----------

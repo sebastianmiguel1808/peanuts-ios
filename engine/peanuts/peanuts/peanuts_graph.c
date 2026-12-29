@@ -2,6 +2,8 @@
 // the copy and the copy is given back to the host's overlay, so the graph moves at the game's frame rate while the rest of the block still changes twice a second.
 #include "peanuts_graph.h"
 #include "peanuts_frametime.h"
+#include <math.h>
+#include <stdint.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -37,6 +39,8 @@ static _Atomic int gr_corner = 1;    // the stats block's place, vka_ovl.h: 0 to
 static int cmpf(const void *a, const void *b) { float x = *(const float *)a, y = *(const float *)b; return (x > y) - (x < y); }
 
 static void put(uint8_t *p, uint32_t rgb, int alpha) {
+    if (!p) return;   // r35
+    alpha = alpha < 0 ? 0 : alpha > 255 ? 255 : alpha;
     p[0] = (uint8_t)((((rgb >> 16) & 255) * alpha + 127) / 255);
     p[1] = (uint8_t)((((rgb >> 8) & 255) * alpha + 127) / 255);
     p[2] = (uint8_t)(((rgb & 255) * alpha + 127) / 255);
@@ -44,7 +48,11 @@ static void put(uint8_t *p, uint32_t rgb, int alpha) {
 }
 
 void pn_graph_draw(uint8_t *px, int stride, int x, int y, int w, int h, const float *ms, int n) {
-    if (!px || !ms || n <= 0 || w <= 0 || h <= 0 || x < 0 || y < 0) return;
+    /* r32: stride below the box wrote into the next rows/past the block,
+     * and x+w / y+h wrapped int past rect_ok's check */
+    if (!px || !ms || n <= 0 || w <= 0 || h <= 0 || x < 0 || y < 0 || stride < 0) return;
+    if (x > (INT32_MAX / 4) - w || (int64_t)stride < ((int64_t)x + w) * 4) return;
+    if (y > INT32_MAX - h) return;
     int sx = x >= 2 ? x - 2 : 0;
     for (int r = 0; r < h; r++) {   // each row from the background left of it, so a background that changes from top to bottom (the pill's sheen, PillBg) shows no box
         uint8_t *row = px + (size_t)(y + r) * stride, bg[4];
@@ -58,7 +66,7 @@ void pn_graph_draw(uint8_t *px, int stride, int x, int y, int w, int h, const fl
     memcpy(tmp, all, (size_t)m * sizeof(float));
     qsort(tmp, (size_t)m, sizeof(float), cmpf);
     float target = m % 2 ? tmp[m / 2] : (tmp[m / 2 - 1] + tmp[m / 2]) * 0.5f;
-    int bars = atomic_load(&gr_bars);
+    int bars = atomic_load(&gr_bars); if (bars < 1 || bars > PN_GRAPH_BARS) bars = PN_GRAPH_BARS;   // r35: corrupt bars divided/stepped negative
     int show = n < bars ? n : bars;
     float step = (float)w / bars;
     int gap = step > 3.0f ? 1 : 0;
@@ -69,11 +77,13 @@ void pn_graph_draw(uint8_t *px, int stride, int x, int y, int w, int h, const fl
         if (x1 > w) x1 = w;
         if (x1 <= x0) x1 = x0 + 1 <= w ? x0 + 1 : w;
         int bucket = 0;
-        if (target > 0 && f > 0) { bucket = (int)(f / (target * 2.0f) * 8); if (bucket > 7) bucket = 7; }
-        int bh = h * (bucket + 1) / 8;
+        /* r32: f Inf/huge cast to int before the clamp (UB); NaN target
+         * coloured every bar slow. Only a finite ratio buckets. */
+        if (isfinite(target) && target > 0 && isfinite(f) && f > 0) { float q = f / (target * 2.0f) * 8; bucket = q >= 7 ? 7 : q > 0 ? (int)q : 0; }
+        int bh = (int)((int64_t)h * (bucket + 1) / 8);
         if (bh < 1) bh = 1;
         int plain = atomic_load(&gr_plain), solid = atomic_load(&gr_solid);
-        uint32_t rgb = f <= target * 1.15f ? (solid ? 0xFFD54F : plain ? 0xBDBDBD : 0x4CAF50) : f >= target * 2.0f ? 0xF44336 : solid || plain ? 0xFF9670 : 0xFFC107;   // very slow red; on pace / slow: green / yellow by default, light grey / orange (Look.BAD) on the pill (pn_graph_plain), yellow / orange on the table (pn_graph_solid)
+        uint32_t rgb = !isfinite(f) || !isfinite(target) || target <= 0 ? 0xF44336 : f <= target * 1.15f ? (solid ? 0xFFD54F : plain ? 0xBDBDBD : 0x4CAF50) : f >= target * 2.0f ? 0xF44336 : solid || plain ? 0xFF9670 : 0xFFC107;   // very slow red; on pace / slow: green / yellow by default, light grey / orange (Look.BAD) on the pill (pn_graph_plain), yellow / orange on the table (pn_graph_solid)
         for (int r = h - bh; r < h; r++) {
             uint8_t *row = px + (size_t)(y + r) * stride + (size_t)x * 4;
             for (int c = x0; c < x1; c++) put(row + c * 4, rgb, solid ? 255 : 217);
@@ -81,7 +91,7 @@ void pn_graph_draw(uint8_t *px, int stride, int x, int y, int w, int h, const fl
     }
 }
 
-static int rect_ok(void) { return g_rw > 0 && g_rh > 0 && g_rx >= 0 && g_ry - gr_shift >= 0 && g_rx + g_rw <= gr_w && g_ry - gr_shift + g_rh <= gr_h; }
+static int rect_ok(void) { return g_rw > 0 && g_rh > 0 && g_rx >= 0 && g_ry >= gr_shift && g_rw <= gr_w - g_rx && g_rh <= gr_h - (g_ry - gr_shift); }   // r32: g_rx+g_rw wrapped past the block
 
 static void draw_current(uint8_t *px, int stride) {
     float ms[WINDOW];
@@ -91,6 +101,7 @@ static void draw_current(uint8_t *px, int stride) {
 
 // The block's leading rows that are fully transparent (alpha 0 across the row), at most h - 1: the launcher's safety margin at the top, for a top corner
 static int lead_rows(const uint8_t *px, int stride, int w, int h) {
+    if (!px || stride < 0 || w <= 0 || h <= 0 || (int64_t)stride < (int64_t)w * 4) return 0;   // r35
     int n = 0;
     while (n < h - 1) {
         const uint8_t *row = px + (size_t)n * stride;
@@ -102,8 +113,9 @@ static int lead_rows(const uint8_t *px, int stride, int w, int h) {
 
 // The first `lead` rows moved below the others (a rotation of the rows), in place
 void pn_graph_rotate_rows(uint8_t *px, int stride, int w, int h, int lead) {
-    if (!px || lead <= 0 || lead >= h || w <= 0) return;
+    if (!px || lead <= 0 || lead >= h || w <= 0 || stride < 0 || (int64_t)stride < (int64_t)w * 4) return;   // r32
     size_t rb = (size_t)w * 4;
+    if (rb > SIZE_MAX / (size_t)lead) return;   // r32: the temp wrapped small and the row copies ran past it
     uint8_t *tmp = malloc(rb * (size_t)lead);
     if (!tmp) return;
     for (int r = 0; r < lead; r++) memcpy(tmp + r * rb, px + (size_t)r * stride, rb);
@@ -115,7 +127,11 @@ void pn_graph_rotate_rows(uint8_t *px, int stride, int w, int h, int lead) {
 VIS void peanuts_ovl_block(int slot, void *px, int w, int h, int stride) {
     if (slot != 1) return;
     pthread_mutex_lock(&gr_mu);
-    if (!px || w <= 0 || h <= 0 || stride < w * 4) { free(gr_copy); gr_copy = NULL; gr_w = gr_h = 0; gr_shift = 0; pthread_mutex_unlock(&gr_mu); return; }
+    // r86: h had no bound at all: w=536M (stride allows it) x h=INT_MAX made the copy's
+    // malloc size wrap size_t / ask for exabytes, and a merely huge block (16384x16384)
+    // pinned 1 GiB for an overlay. The stats block is a few hundred px: cap it like the
+    // canvas/font caps elsewhere (8192 a side, 32 Mpx).
+    if (!px || w <= 0 || h <= 0 || w > 8192 || h > 8192 || (int64_t)w * h > 32 * 1024 * 1024 || stride < 0 || (int64_t)stride < (int64_t)w * 4) {   /* r32: w*4 wrapped int */ free(gr_copy); gr_copy = NULL; gr_w = gr_h = 0; gr_shift = 0; pthread_mutex_unlock(&gr_mu); return; }
     if (w != gr_w || h != gr_h || !gr_copy) {
         free(gr_copy);
         gr_copy = malloc((size_t)w * h * 4);
@@ -127,7 +143,7 @@ VIS void peanuts_ovl_block(int slot, void *px, int w, int h, int stride) {
         gr_shift = corner & 2 ? lead_rows((const uint8_t *)px, stride, w, h) : 0;
         pn_graph_rotate_rows((uint8_t *)px, stride, w, h, gr_shift);
         for (int r = 0; r < h; r++) memcpy(gr_copy + (size_t)r * w * 4, (const uint8_t *)px + (size_t)r * stride, (size_t)w * 4);
-        if (rect_ok()) { draw_current(gr_copy, w * 4); draw_current((uint8_t *)px, stride); }   // the caller's pixels too: no frame of stale bars
+        if (rect_ok() && w <= INT32_MAX / 4) { draw_current(gr_copy, w * 4); draw_current((uint8_t *)px, stride); }   // r32: w*4 wrapped the copy stride   // the caller's pixels too: no frame of stale bars
     }
     pthread_mutex_unlock(&gr_mu);
 }
@@ -157,7 +173,7 @@ void pn_graph_frame(void) {
     if (!nxhost_overlay_set) return;
     if (nxhost_overlay_state && nxhost_overlay_state() < 0) return;   // nobody shows this copy: the launcher's views draw the block, with the bars peanuts_ovl_block painted
     pthread_mutex_lock(&gr_mu);
-    if (gr_copy && rect_ok()) {
+    if (gr_copy && rect_ok() && gr_w <= INT32_MAX / 4) {
         draw_current(gr_copy, gr_w * 4);
         nxhost_overlay_set(1, gr_copy, gr_w, gr_h, gr_w * 4);   // copies the pixels itself; under the lock so the launcher cannot replace the copy meanwhile
     }

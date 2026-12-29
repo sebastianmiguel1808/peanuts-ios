@@ -190,7 +190,15 @@ enum FormatoPncV2 {
             if !otros.isEmpty { paquete.keep["settings"] = .objeto(otros) }
         }
         if case .objeto(let juegos)? = m["games"] {
-            for (clave, valor) in juegos {
+            // Tope de juegos procesados: miles de title ID
+            // en 4 MiB se parseaban todos (layout y
+            // preajustes de cada uno) y colgaban importar.
+            if juegos.count > 512 {
+                paquete.quedaFuera.append(
+                    "las disposiciones de " + textoCantidad(juegos.count - 512, "juego", "juegos") + " más (se guardan 512)")
+            }
+            for clave in juegos.keys.sorted(by: antesUTF16).prefix(512) {
+                guard let valor = juegos[clave] else { continue }
                 let tid = clave.uppercased()
                 guard esTitleID(tid), case .objeto(let juego) = valor else { continue }
                 var keepJuego: [String: ValorJSON] = [:]
@@ -214,17 +222,18 @@ enum FormatoPncV2 {
                     guard case .lista(let lista) = preajustes else {
                         throw ErrorPnc.danado("las disposiciones de un juego no son una lista")
                     }
+                    // Solo 32 se parsean: antes se parseaba
+                    // la lista entera y luego se tiraba.
+                    if lista.count > 32 {
+                        paquete.quedaFuera.append(
+                            "\(lista.count - 32) disposiciones con nombre más de un juego (se guardan 32)")
+                    }
                     var docs: [DocumentoControles] = []
-                    for elemento in lista {
+                    for elemento in lista.prefix(32) {
                         guard case .objeto(let doc) = elemento else {
                             throw ErrorPnc.danado("una disposición con nombre de un juego no es una disposición")
                         }
                         docs.append(try DocumentoControles.leer(objeto: doc))
-                    }
-                    if docs.count > 32 {
-                        paquete.quedaFuera.append(
-                            "\(docs.count - 32) disposiciones con nombre más de un juego (se guardan 32)")
-                        docs = Array(docs.prefix(32))
                     }
                     if !docs.isEmpty { paquete.preajustes[tid] = docs }
                 }
@@ -235,8 +244,15 @@ enum FormatoPncV2 {
             }
         }
         if case .objeto(let origen)? = m["source"] {
-            for (clave, valor) in origen where paquete.origen.count < 8 {
-                if let texto = valor.texto { paquete.origen[clave] = texto }
+            // Orden fijo: con más de 8 claves, cuáles
+            // entraban lo decidía el diccionario (r55).
+            for clave in origen.keys.sorted(by: antesUTF16)
+            where paquete.origen.count < 8 {
+                guard let valor = origen[clave] else { continue }
+                if let texto = valor.texto, clave.count <= 64,
+                   texto.count <= 256 {
+                    paquete.origen[clave] = texto
+                }
             }
         }
         if let fotos = m["pictures"] {
@@ -248,10 +264,10 @@ enum FormatoPncV2 {
                       case .objeto(let xy) = valor,
                       let x = xy["x"]?.numero, let y = xy["y"]?.numero
                 else {
-                    throw ErrorPnc.danado("el sitio de la foto en la pantalla \(forma) no es uno")
+                    throw ErrorPnc.danado("el sitio de la foto en la pantalla \(textoSeguroAcotado(forma, maximo: 64)) no es uno")
                 }
                 guard (0...1).contains(x), (0...1).contains(y) else {
-                    throw ErrorPnc.danado("el sitio de la foto en la pantalla \(forma) está fuera de la pantalla")
+                    throw ErrorPnc.danado("el sitio de la foto en la pantalla \(textoSeguroAcotado(forma, maximo: 64)) está fuera de la pantalla")
                 }
                 paquete.fotos[forma] = (x, y)
             }
@@ -260,10 +276,18 @@ enum FormatoPncV2 {
             guard case .lista(let lista) = disenos else {
                 throw ErrorPnc.danado("sus diseños guardados no son una lista")
             }
-            for elemento in lista {
+            if lista.count > 128 {
+                paquete.quedaFuera.append(
+                    textoCantidad(lista.count - 128, "diseño", "diseños") + " de color más (se guardan 128)")
+            }
+            for elemento in lista.prefix(128) {
                 guard case .objeto(let diseno) = elemento,
-                      let nombre = diseno["name"]?.texto?
-                        .trimmingCharacters(in: .whitespaces),
+                      let nombre = diseno["name"]?.texto.map {
+                          ModsYTrucosAplicados
+                              .nombreVisibleSeguro($0)
+                              .trimmingCharacters(
+                                  in: .whitespaces)
+                      },
                       !nombre.isEmpty, nombre.count <= 64,
                       case .objeto(let look)? = diseno["look"]
                 else {
@@ -290,12 +314,28 @@ enum FormatoPncV2 {
             paquete.quedaFuera.append(
                 "lo que esta versión no conoce del archivo (demasiado grande para guardarlo)")
         }
-        for (nombre, bytes) in entradas where nombre.hasPrefix(carpetaSkins) {
+        var skinsVistas: Set<String> = []
+        // Orden fijo: la gemela Foo/foo que sobrevive y
+        // las que caben bajo maxSkins las decidía el
+        // orden del diccionario, no el archivo (r55).
+        for nombre in entradas.keys.sorted(by: antesUTF16)
+        where nombre.hasPrefix(carpetaSkins) {
+            guard let bytes = entradas[nombre] else { continue }
             let partes = nombre.dropFirst(carpetaSkins.count)
                 .split(separator: "/", omittingEmptySubsequences: false)
             guard partes.count == 2,
                   esNombreLlano(String(partes[0])),
                   esNombreLlano(String(partes[1])) else { continue }
+            // «Foo»/«foo» y NFC/NFD son la misma carpeta
+            // en APFS y al extraer en Android: dos skins
+            // así se pisaban y el ajuste «skin» nombraba
+            // una u otra según el orden del diccionario.
+            let claveSkin = nombre
+                .folding(options: [.caseInsensitive],
+                         locale: nil)
+                .precomposedStringWithCanonicalMapping
+            guard skinsVistas.insert(claveSkin).inserted
+            else { continue }
             let carpeta = String(partes[0])
             if paquete.skins[carpeta] == nil && paquete.skins.count >= maxSkins {
                 throw ErrorPnc.demasiadoGrande(
@@ -351,16 +391,33 @@ enum FormatoPncV2 {
         mapa.filter { !claves.contains($0.key) }
     }
 
+    /// Hex ASCII de verdad en todo el alcance (r50):
+    /// isHexDigit a secas acepta el hex de ancho completo
+    /// («ＡＢ…»), que luego no casa con catálogo, carpetas
+    /// ni huellas y salía como ID válido muerto, igual que
+    /// MiiCharInfo ya cerraba para el create ID.
     static func esTitleID(_ texto: String) -> Bool {
-        texto.count == 16 && texto.allSatisfy { $0.isHexDigit }
+        texto.count == 16 && texto.allSatisfy { $0.isASCII && $0.isHexDigit }
     }
 
     /// Nombre llano de skin/archivo (`SkinZip.plain`): sin rutas, sin
     /// puntos de carpeta, sin caracteres de control.
     static func esNombreLlano(_ nombre: String) -> Bool {
-        !nombre.isEmpty && !nombre.hasPrefix(".")
+        // Controles/invisibles/bidi también fuera (el
+        // comentario lo prometía y el código no lo
+        // miraba): una carpeta de skin con salto o
+        // U+202E se pintaba disfrazada en «queda
+        // fuera» y al reexportar viajaba tal cual.
+        // Y tope de bytes: un nombre de 64 KiB de zip
+        // no es una skin (r54).
+        !nombre.isEmpty && nombre.utf8.count <= 255
+            && !nombre.hasPrefix(".")
             && !nombre.contains("/") && !nombre.contains("\\")
             && !nombre.contains(":") && !nombre.contains("..")
+            && nombre.unicodeScalars.allSatisfy {
+                !CharacterSet.controlCharacters.contains($0)
+                    && !ModsYTrucosAplicados.esInvisible($0)
+            }
     }
 
     // MARK: - Escribir
@@ -385,7 +442,7 @@ enum FormatoPncV2 {
         ids.formUnion(paquete.preajustes.keys)
         if !ids.isEmpty {
             var juegos: [String: ValorJSON] = [:]
-            for id in ids.sorted() {
+            for id in ids.sorted(by: antesUTF16) {
                 var juego: [String: ValorJSON] = [:]
                 if let layout = paquete.juegos[id] {
                     juego["layout"] = .objeto(layout.objetoJSON())
@@ -419,9 +476,9 @@ enum FormatoPncV2 {
         var entradas: [(nombre: String, datos: Data)] = [
             (entrada, try ValorJSON.codificar(.objeto(raiz))),
         ]
-        for carpeta in paquete.skins.keys.sorted() {
+        for carpeta in paquete.skins.keys.sorted(by: antesUTF16) {
             guard let archivos = paquete.skins[carpeta] else { continue }
-            for archivo in archivos.keys.sorted() {
+            for archivo in archivos.keys.sorted(by: antesUTF16) {
                 guard let datos = archivos[archivo] else { continue }
                 entradas.append((carpetaSkins + carpeta + "/" + archivo, datos))
             }
@@ -429,7 +486,7 @@ enum FormatoPncV2 {
         if let fondo = paquete.fondo {
             entradas.append((fondoEditor, fondo))
         }
-        return ZipPnc.escribir(entradas)
+        return try ZipPnc.escribir(entradas)
     }
 
     /// `keep` dentro del archivo que se escribe: lo que falta se añade,
@@ -453,7 +510,11 @@ enum FormatoPncV2 {
     /// `Pnc.entries`: ≤ 1024, imagen ≤ 8 MiB, resto ≤ 4 MiB,
     /// desempaquetado ≤ 96 MiB. La primera entrada con un nombre gana.
     private static func entradasZip(_ datos: Data) throws -> [String: Data] {
-        let crudas = try ZipPnc.leer(datos)
+        // Tope total AL INFLAR: sin él, 1025 entradas de
+        // 96 MiB se inflaban y retenían todas antes de que
+        // el total de abajo rechazara el zip (OOM).
+        let crudas = try ZipPnc.leer(
+            datos, maximoTotal: maxDesempaquetado)
         var salida: [String: Data] = [:]
         var total = 0
         for (nombreCrudo, bytes) in crudas {
@@ -470,7 +531,7 @@ enum FormatoPncV2 {
             let tope = esImagen ? maxImagen : maxTexto
             guard bytes.count <= tope else {
                 throw ErrorPnc.demasiadoGrande(
-                    "\(nombre) pasa de \(tope >> 20) MB: no es de un mando.")
+                    "\(textoSeguroAcotado(nombre, maximo: 128)) pasa de \(tope >> 20) MB: no es de un mando.")
             }
             total += bytes.count
             guard total <= maxDesempaquetado else {
@@ -513,7 +574,74 @@ enum ValorJSON: Equatable {
     }
 
     static func decodificar(_ datos: Data) throws -> ValorJSON {
-        try JSONDecoder().decode(ValorJSON.self, from: datos)
+        // Como Pnc.text del original: reemplazo U+FFFD y
+        // BOM fuera. JSONDecoder estricto rechazaba el
+        // controls.json entero por un byte Latin-1 en el
+        // nombre (o por el BOM de un editor de Windows)
+        // y allí la disposición importaba (r52).
+        var texto = ModKits.textoJavaUTF8(datos)
+        if texto.hasPrefix("\u{FEFF}") { texto.removeFirst() }
+        // ValorJSON es recursivo (r68): un controls.json
+        // con decenas de miles de «[[[[…» (cabe en el
+        // tope de texto) desbordaba la pila al importar
+        // en vez de rechazarse como dañado.
+        guard !anidamientoExcesivo(texto) else {
+            throw FormatoPncV2.ErrorPnc.danado(
+                "el JSON anida demasiado")
+        }
+        return try JSONDecoder().decode(
+            ValorJSON.self, from: Data(texto.utf8))
+    }
+
+    /// Más de 256 niveles de []/{} fuera de cadenas,
+    /// como el lector de companion (r68).
+    static func anidamientoExcesivo(
+        _ texto: String) -> Bool {
+        var nivel = 0
+        var enCadena = false
+        var escapado = false
+        for c in texto {
+            if enCadena {
+                if escapado { escapado = false }
+                else if c == "\\" { escapado = true }
+                else if c == "\"" { enCadena = false }
+            } else if c == "\"" { enCadena = true }
+            else if c == "[" || c == "{" {
+                nivel += 1
+                if nivel > 256 { return true }
+            } else if c == "]" || c == "}" {
+                nivel = max(0, nivel - 1)
+            }
+        }
+        return false
+    }
+
+    /// El mismo tope sobre bytes, sin convertir a
+    /// String: para el JSON de estado (64 MiB), el
+    /// catálogo companion de red (16 MiB) y demás
+    /// entradas no confiables que se parseaban sin
+    /// guarda —el gemelo que r68 dejó fuera del
+    /// .pnc— (r69). En UTF-8 ningún byte de un
+    /// carácter multibyte es comilla, barra ni
+    /// corchete, así que el barrido es el mismo.
+    static func anidamientoExcesivo(_ datos: Data) -> Bool {
+        var nivel = 0
+        var enCadena = false
+        var escapado = false
+        for b in datos {
+            if enCadena {
+                if escapado { escapado = false }
+                else if b == 0x5C { escapado = true }
+                else if b == 0x22 { enCadena = false }
+            } else if b == 0x22 { enCadena = true }
+            else if b == 0x5B || b == 0x7B {
+                nivel += 1
+                if nivel > 256 { return true }
+            } else if b == 0x5D || b == 0x7D {
+                nivel = max(0, nivel - 1)
+            }
+        }
+        return false
     }
 
     static func codificar(_ valor: ValorJSON) throws -> Data {
@@ -636,7 +764,7 @@ struct DocumentoControles: Equatable {
             if id.hasPrefix("extra") {
                 let resto = id.dropFirst(5)
                 if (1...2).contains(resto.count),
-                   resto.allSatisfy({ $0.isNumber }),
+                   resto.allSatisfy({ $0.isASCII && $0.isNumber }),
                    resto.first != "0" { return "button" }
             }
             return nil
@@ -657,7 +785,7 @@ struct DocumentoControles: Equatable {
         guard texto.hasPrefix("#") else { return false }
         let hex = texto.dropFirst()
         return (hex.count == 6 || hex.count == 8)
-            && hex.allSatisfy { $0.isHexDigit }
+            && hex.allSatisfy { $0.isASCII && $0.isHexDigit }
     }
 
     private static let camposDoc: Set<String> = ["format", "version", "name", "look", "screens"]
@@ -688,7 +816,11 @@ struct DocumentoControles: Equatable {
         }
         guard v <= version else { throw ErrorPnc.versionMasNueva }
         var doc = DocumentoControles()
-        if let nombre = m["name"]?.texto { doc.nombre = nombre }
+        if let nombre = m["name"]?.texto {
+            doc.nombre = ModsYTrucosAplicados
+                .nombreVisibleSeguro(textoAcotado(
+                    nombre, maximo: 128))
+        }
         if case .objeto(let look)? = m["look"] {
             doc.look = try leerLook(look)
         }
@@ -699,12 +831,12 @@ struct DocumentoControles: Equatable {
             }
             for (forma, valor) in mapa {
                 guard esForma(forma) else {
-                    throw ErrorPnc.danado("una pantalla no tiene tamaño (\(forma))")
+                    throw ErrorPnc.danado("una pantalla no tiene tamaño (\(textoSeguroAcotado(forma, maximo: 64)))")
                 }
                 guard case .objeto(let pantalla) = valor,
                       case .lista(let lista)? = pantalla["controls"]
                 else {
-                    throw ErrorPnc.danado("la pantalla \(forma) no tiene controles")
+                    throw ErrorPnc.danado("la pantalla \(textoSeguroAcotado(forma, maximo: 64)) no tiene controles")
                 }
                 doc.pantallas[forma] = try controles(pantalla: forma, lista: lista)
                 let extra = pantalla.filter { $0.key != "controls" }
@@ -716,10 +848,14 @@ struct DocumentoControles: Equatable {
 
     static func leerLook(_ m: [String: ValorJSON]) throws -> Look {
         var look = Look()
-        if let preset = m["preset"]?.texto { look.preset = preset }
+        if let preset = m["preset"]?.texto {
+            look.preset = ModsYTrucosAplicados
+                .nombreVisibleSeguro(textoAcotado(
+                    preset, maximo: 64))
+        }
         if let base = m["base"]?.texto {
             guard esColor(base) else {
-                throw ErrorPnc.danado("un color no es un color (\(base))")
+                throw ErrorPnc.danado("un color no es un color (\(textoSeguroAcotado(base, maximo: 64)))")
             }
             look.base = base
         }
@@ -727,10 +863,10 @@ struct DocumentoControles: Equatable {
             for (id, valor) in colores {
                 let color = valor.texto ?? ""
                 guard tipoDe(id) != nil else {
-                    throw ErrorPnc.danado("un color es para un control que no tiene (\(id))")
+                    throw ErrorPnc.danado("un color es para un control que no tiene (\(textoSeguroAcotado(id, maximo: 64)))")
                 }
                 guard esColor(color) else {
-                    throw ErrorPnc.danado("un color no es un color (\(color))")
+                    throw ErrorPnc.danado("un color no es un color (\(textoSeguroAcotado(color, maximo: 64)))")
                 }
                 look.colores[id] = color
             }
@@ -769,7 +905,7 @@ struct DocumentoControles: Equatable {
         for elemento in lista {
             guard let boton = elemento.texto, pulsaciones.contains(boton) else {
                 throw ErrorPnc.danado(
-                    "el botón \(id) pulsa un botón que la Switch no tiene (\(elemento.texto ?? "?"))")
+                    "el botón \(textoSeguroAcotado(id, maximo: 64)) pulsa un botón que la Switch no tiene (\(textoSeguroAcotado(elemento.texto ?? "?", maximo: 64)))")
             }
             if !salida.contains(boton) { salida.append(boton) }
         }
@@ -787,13 +923,13 @@ struct DocumentoControles: Equatable {
             else {
                 let id: String = { if case .objeto(let m) = elemento {
                     return m["id"]?.texto ?? "?" } else { return "?" } }()
-                throw ErrorPnc.danado("tiene un control que esta versión no conoce (\(id))")
+                throw ErrorPnc.danado("tiene un control que esta versión no conoce (\(textoSeguroAcotado(id, maximo: 64)))")
             }
             guard vistos.insert(id).inserted else {
-                throw ErrorPnc.danado("el control \(id) está dos veces en una pantalla")
+                throw ErrorPnc.danado("el control \(textoSeguroAcotado(id, maximo: 64)) está dos veces en una pantalla")
             }
             if let declarado = m["kind"]?.texto, declarado != tipo {
-                throw ErrorPnc.danado("el control \(id) es del tipo equivocado")
+                throw ErrorPnc.danado("el control \(textoSeguroAcotado(id, maximo: 64)) es del tipo equivocado")
             }
             var control = Control(id: id, tipo: tipo, x: 0, y: 0)
             if tipo == "button" {
@@ -805,41 +941,41 @@ struct DocumentoControles: Equatable {
             }
             if tipo == "dpad" { control.estilo = "round" }
             control.x = try rango(m["x"] ?? .nulo, 0, 1,
-                                  "el control \(id) está colocado fuera de la pantalla")
+                                  "el control \(textoSeguroAcotado(id, maximo: 64)) está colocado fuera de la pantalla")
             control.y = try rango(m["y"] ?? .nulo, 0, 1,
-                                  "el control \(id) está colocado fuera de la pantalla")
+                                  "el control \(textoSeguroAcotado(id, maximo: 64)) está colocado fuera de la pantalla")
             if let tamano = m["size"] {
                 control.tamano = try rango(tamano, 0.5, 4,
-                                           "el control \(id) tiene un tamaño fuera de 0,5 a 4,0")
+                                           "el control \(textoSeguroAcotado(id, maximo: 64)) tiene un tamaño fuera de 0,5 a 4,0")
             }
             if let mostrado = m["shown"] {
                 guard let valor = mostrado.booleano else {
-                    throw ErrorPnc.danado("el control \(id) ni se muestra ni se oculta")
+                    throw ErrorPnc.danado("el control \(textoSeguroAcotado(id, maximo: 64)) ni se muestra ni se oculta")
                 }
                 control.mostrado = valor
             }
             if tipo == "button" {
                 if let pulsa = m["presses"] {
                     guard case .lista(let lista) = pulsa, !lista.isEmpty else {
-                        throw ErrorPnc.danado("el botón \(id) no pulsa nada")
+                        throw ErrorPnc.danado("el botón \(textoSeguroAcotado(id, maximo: 64)) no pulsa nada")
                     }
                     control.pulsa = try pulsacionesDe(id, lista)
                 } else if !pulsaciones.contains(id) {
-                    throw ErrorPnc.danado("el botón \(id) no pulsa nada")
+                    throw ErrorPnc.danado("el botón \(textoSeguroAcotado(id, maximo: 64)) no pulsa nada")
                 }
                 if let turbo = m["turbo"] {
                     let segundos = try m["turboSeconds"].map {
                         try entero($0, 1, 60,
-                                   "el botón \(id) cuenta su turbo en un tiempo fuera de 1 a 60 segundos")
+                                   "el botón \(textoSeguroAcotado(id, maximo: 64)) cuenta su turbo en un tiempo fuera de 1 a 60 segundos")
                     } ?? 1
                     control.turbo = try entero(
                         turbo, 0, 30 * segundos,
-                        "el botón \(id) tiene un turbo fuera de 0 a 30 pulsaciones por segundo")
+                        "el botón \(textoSeguroAcotado(id, maximo: 64)) tiene un turbo fuera de 0 a 30 pulsaciones por segundo")
                     if control.turbo > 0 { control.turboSegundos = segundos }
                 }
                 if let interruptor = m["toggle"] {
                     guard let valor = interruptor.booleano else {
-                        throw ErrorPnc.danado("el botón \(id) ni se queda encendido tras un toque ni no")
+                        throw ErrorPnc.danado("el botón \(textoSeguroAcotado(id, maximo: 64)) ni se queda encendido tras un toque ni no")
                     }
                     control.interruptor = valor
                 }
@@ -854,13 +990,13 @@ struct DocumentoControles: Equatable {
                 guard ["fixed", "floating", "hidden", "swipe"].contains(modo),
                       modo != "swipe" || id == "stick_r"
                 else {
-                    throw ErrorPnc.danado("el stick \(id) tiene un modo que no puede tener (\(modo))")
+                    throw ErrorPnc.danado("el stick \(textoSeguroAcotado(id, maximo: 64)) tiene un modo que no puede tener (\(textoSeguroAcotado(modo, maximo: 64)))")
                 }
                 control.modo = modo
             }
             if tipo == "dpad" {
                 if m["style"]?.texto == "cross" { control.estilo = "cross" }
-                let fuera = "la cruceta \(id) tiene una forma fuera del 50 al 150 %"
+                let fuera = "la cruceta \(textoSeguroAcotado(id, maximo: 64)) tiene una forma fuera del 50 al 150 %"
                 if let brazo = m["arm"] {
                     control.brazo = try rango(brazo, 0.5, 1.5, fuera)
                 }
@@ -872,20 +1008,20 @@ struct DocumentoControles: Equatable {
                 }
                 if let centro = m["centre"] {
                     guard let valor = centro.booleano else {
-                        throw ErrorPnc.danado("el centro de la cruceta \(id) ni está encendido ni apagado")
+                        throw ErrorPnc.danado("el centro de la cruceta \(textoSeguroAcotado(id, maximo: 64)) ni está encendido ni apagado")
                     }
                     control.centro = valor
                 }
             }
             if let color = m["color"] {
                 guard let texto = color.texto, esColor(texto) else {
-                    throw ErrorPnc.danado("el control \(id) tiene un color que no es un color (\(color.texto ?? "?"))")
+                    throw ErrorPnc.danado("el control \(textoSeguroAcotado(id, maximo: 64)) tiene un color que no es un color (\(textoSeguroAcotado(color.texto ?? "?", maximo: 64)))")
                 }
                 control.color = texto
             }
             if let opacidad = m["opacity"] {
                 control.opacidad = try rango(opacidad, 0.1, 1,
-                                             "el control \(id) tiene una opacidad fuera del 10 al 100 %")
+                                             "el control \(textoSeguroAcotado(id, maximo: 64)) tiene una opacidad fuera del 10 al 100 %")
             }
             control.extra = m.filter { !camposControl.contains($0.key) }
             if tipo == "button" || tipo == "dpad" || tipo == "stick" {
@@ -904,24 +1040,24 @@ struct DocumentoControles: Equatable {
         guard case .lista(let lista) = valor,
               !lista.isEmpty, lista.count <= 32
         else {
-            throw ErrorPnc.danado("la macro del botón \(id) no tiene de 1 a 32 pasos")
+            throw ErrorPnc.danado("la macro del botón \(textoSeguroAcotado(id, maximo: 64)) no tiene de 1 a 32 pasos")
         }
         return try lista.map { elemento in
             guard case .objeto(let paso) = elemento,
                   case .lista(let pulsa)? = paso["presses"], !pulsa.isEmpty
             else {
-                throw ErrorPnc.danado("la macro del botón \(id) tiene un paso que no pulsa nada")
+                throw ErrorPnc.danado("la macro del botón \(textoSeguroAcotado(id, maximo: 64)) tiene un paso que no pulsa nada")
             }
             var salida = PasoMacro(pulsa: try pulsacionesDe(id, pulsa))
             if let mantiene = paso["hold"] {
                 salida.mantiene = try entero(
                     mantiene, 10, 10000,
-                    "la macro del botón \(id) mantiene un paso fuera de 10 a 10000 ms")
+                    "la macro del botón \(textoSeguroAcotado(id, maximo: 64)) mantiene un paso fuera de 10 a 10000 ms")
             }
             if let pausa = paso["pause"] {
                 salida.pausa = try entero(
                     pausa, 0, 10000,
-                    "la macro del botón \(id) tiene una pausa fuera de 0 a 10000 ms")
+                    "la macro del botón \(textoSeguroAcotado(id, maximo: 64)) tiene una pausa fuera de 0 a 10000 ms")
             }
             salida.extra = paso.filter { !camposPaso.contains($0.key) }
             return salida
@@ -1034,11 +1170,24 @@ struct DocumentoControles: Equatable {
 enum ZipPnc {
     typealias ErrorPnc = FormatoPncV2.ErrorPnc
 
-    static func escribir(_ entradas: [(nombre: String, datos: Data)]) -> Data {
+    static func escribir(_ entradas: [(nombre: String, datos: Data)])
+        throws -> Data {
+        // Sin zip64: un nombre de skin larguísimo o demasiadas
+        // entradas desbordaban UInt16/UInt32 y crasheaban al
+        // exportar en vez de rechazar el paquete.
+        guard entradas.count <= Int(UInt16.max) else {
+            throw ErrorPnc.demasiadosArchivos
+        }
         var salida = Data()
         var central = Data()
         for entrada in entradas {
             let nombre = Data(entrada.nombre.utf8)
+            guard nombre.count <= Int(UInt16.max),
+                  entrada.datos.count <= Int(UInt32.max),
+                  salida.count <= Int(UInt32.max) else {
+                throw ErrorPnc.demasiadoGrande(
+                    "una entrada pasa de lo que un zip sin zip64 guarda")
+            }
             let crc = crc32(entrada.datos)
             let desplazamiento = salida.count
             salida.append(UInt32(0x0403_4B50).le)      // cabecera local
@@ -1091,10 +1240,23 @@ enum ZipPnc {
     /// locales, como el `ZipInputStream` del original: así un zip con
     /// descriptor de datos (bit 3) también se lee si el directorio
     /// central da los tamaños.
-    static func leer(_ datos: Data) throws -> [(nombre: String, datos: Data)] {
+    /// `maximoTotal`: tope de la suma descomprimida REAL, no
+    /// la declarada. Sin él, un zip cuyo directorio central
+    /// declara poco pero cuyas entradas inflan hasta el tope
+    /// por entrada (96 MiB × 1025) mataba la app aunque el
+    /// llamador hubiera comprobado el total declarado antes.
+    /// `maximoEntradas`: el tope del formato .pnc por
+    /// defecto; un mod/partida/companion en zip declara el
+    /// suyo (200k/100k/20k) y con el del .pnc un zip de
+    /// 1026 archivos no se podía ni escenificar, con un
+    /// mensaje que decía otra cosa.
+    static func leer(_ datos: Data, maximoTotal: Int? = nil,
+                     maximoEntradas: Int = FormatoPncV2.maxEntradas + 1)
+        throws -> [(nombre: String, datos: Data)] {
         let bytes = [UInt8](datos)
         // Directorio central: tamaños y CRC fiables por desplazamiento.
-        var central: [Int: (comprimido: Int, crc: UInt32)] = [:]
+        var central: [Int: (comprimido: Int, descomprimido: Int,
+                            crc: UInt32)] = [:]
         if let fin = buscarFin(bytes) {
             var cursor = fin.inicioCentral
             for _ in 0..<fin.entradas {
@@ -1105,17 +1267,20 @@ enum ZipPnc {
                 let comentarioLargo = Int(u16(bytes, cursor + 32))
                 let desplazamiento = Int(u32(bytes, cursor + 42))
                 central[desplazamiento] = (Int(u32(bytes, cursor + 20)),
+                                           Int(u32(bytes, cursor + 24)),
                                            u32(bytes, cursor + 16))
                 cursor += 46 + nombreLargo + extraLargo + comentarioLargo
             }
         }
         var salida: [(String, Data)] = []
+        var totalReal = 0
         var cursor = 0
         while cursor + 30 <= bytes.count, u32(bytes, cursor) == 0x0403_4B50 {
             let banderas = u16(bytes, cursor + 6)
             let metodo = u16(bytes, cursor + 8)
             var crc = u32(bytes, cursor + 14)
             var comprimido = Int(u32(bytes, cursor + 18))
+            var descomprimido = Int(u32(bytes, cursor + 22))
             let nombreLargo = Int(u16(bytes, cursor + 26))
             let extraLargo = Int(u16(bytes, cursor + 28))
             let inicioNombre = cursor + 30
@@ -1127,19 +1292,37 @@ enum ZipPnc {
                 // Descriptor de datos o tamaño solo en el central.
                 guard let dato = central[cursor] else { throw ErrorPnc.zipIlegible }
                 comprimido = dato.comprimido
+                descomprimido = dato.descomprimido
                 crc = dato.crc
             }
             guard inicioDatos + comprimido <= bytes.count else {
                 throw ErrorPnc.zipIlegible
             }
             let crudo = Data(bytes[inicioDatos..<inicioDatos + comprimido])
+            // Lo que queda del tope total manda al inflar, no
+            // el tamaño que la entrada declara: una que miente
+            // se corta al llegar al tope, no tras inflar 96 MiB.
+            let queda = maximoTotal.map { $0 - totalReal }
+            if let queda, queda < 0 { throw ErrorPnc.zipIlegible }
             let contenido: Data
             switch metodo {
             case 0: contenido = crudo
-            case 8: contenido = try Inflar.descomprimir(crudo)
+            case 8: contenido = try Inflar.descomprimir(
+                        crudo, maximo: queda
+                            ?? FormatoPncV2.maxDesempaquetado)
             default: throw ErrorPnc.zipIlegible
             }
-            guard crc32(contenido) == crc else { throw ErrorPnc.zipIlegible }
+            // El tamaño real es el declarado o el zip miente:
+            // aceptar otro dejaba que la comprobación previa
+            // del total (sobre el central) no valiera nada.
+            guard contenido.count == descomprimido,
+                  crc32(contenido) == crc else {
+                throw ErrorPnc.zipIlegible
+            }
+            totalReal += contenido.count
+            if let maximoTotal, totalReal > maximoTotal {
+                throw ErrorPnc.zipIlegible
+            }
             salida.append((nombre, contenido))
             cursor = inicioDatos + comprimido
             if banderas & 0x08 != 0 {
@@ -1148,10 +1331,21 @@ enum ZipPnc {
                     cursor += 4
                 }
                 cursor += 12
-                // zip64 en el descriptor: no con los topes del formato,
-                // pero si el siguiente no es cabecera ni central, se para.
+                // Descriptor zip64 (tamaños de 8): quedaban
+                // 8 bytes y el bucle paraba en silencio con
+                // las entradas siguientes sin leer, como si
+                // el zip acabara ahí (r56).
+                if cursor + 4 <= bytes.count,
+                   u32(bytes, cursor) != 0x0403_4B50,
+                   u32(bytes, cursor) != 0x0201_4B50,
+                   u32(bytes, cursor) != 0x0605_4B50,
+                   cursor + 8 <= bytes.count,
+                   [0x0403_4B50, 0x0201_4B50, 0x0605_4B50]
+                       .contains(u32(bytes, cursor + 8)) {
+                    cursor += 8
+                }
             }
-            if salida.count > FormatoPncV2.maxEntradas + 1 {
+            if salida.count > maximoEntradas {
                 throw ErrorPnc.demasiadosArchivos
             }
         }
@@ -1165,7 +1359,18 @@ enum ZipPnc {
         let desde = max(0, bytes.count - 22 - 65535)
         var cursor = bytes.count - 22
         while cursor >= desde {
-            if u32(bytes, cursor) == 0x0605_4B50 {
+            // Solo el EOCD de verdad: su comentario cierra
+            // el archivo y el central acaba donde él
+            // empieza. Una firma PK\x05\x06 dentro del
+            // comentario se tomaba por el fin, el central
+            // salía vacío y una entrada con descriptor
+            // que el original en flujo lee se rechazaba
+            // (r55 nombrado, r56).
+            if u32(bytes, cursor) == 0x0605_4B50,
+               cursor + 22 + Int(u16(bytes, cursor + 20))
+                   == bytes.count,
+               Int(u32(bytes, cursor + 16))
+                   + Int(u32(bytes, cursor + 12)) == cursor {
                 return (Int(u16(bytes, cursor + 10)),
                         Int(u32(bytes, cursor + 16)))
             }
@@ -1214,7 +1419,9 @@ private extension UInt32 {
 /// una entrada tramposa no infle sin fin antes de que el lector zip
 /// aplique sus límites por entrada.
 enum Inflar {
-    static func descomprimir(_ datos: Data) throws -> Data {
+    static func descomprimir(
+        _ datos: Data,
+        maximo: Int = FormatoPncV2.maxDesempaquetado) throws -> Data {
         var lector = LectorBits(bytes: [UInt8](datos))
         var salida: [UInt8] = []
         var ultimo = false
@@ -1226,6 +1433,9 @@ enum Inflar {
                 let largo = try lector.bits(16)
                 let complemento = try lector.bits(16)
                 guard largo == (complemento ^ 0xFFFF) else {
+                    throw FormatoPncV2.ErrorPnc.zipIlegible
+                }
+                guard salida.count + largo <= maximo else {
                     throw FormatoPncV2.ErrorPnc.zipIlegible
                 }
                 for _ in 0..<largo {
@@ -1240,7 +1450,8 @@ enum Inflar {
                 let distancias = try Huffman(longitudes:
                     [UInt8](repeating: 5, count: 30))
                 try bloque(lector: &lector, literales: literales,
-                           distancias: distancias, salida: &salida)
+                           distancias: distancias, salida: &salida,
+                           maximo: maximo)
             case 2:
                 let literalesN = try lector.bits(5) + 257
                 let distanciasN = try lector.bits(5) + 1
@@ -1284,13 +1495,13 @@ enum Inflar {
                 let distancias = try Huffman(longitudes:
                     Array(longitudes[literalesN...]))
                 try bloque(lector: &lector, literales: literales,
-                           distancias: distancias, salida: &salida)
+                           distancias: distancias, salida: &salida,
+                           maximo: maximo)
             default:
                 throw FormatoPncV2.ErrorPnc.zipIlegible
             }
-            guard salida.count <= FormatoPncV2.maxDesempaquetado else {
-                throw FormatoPncV2.ErrorPnc.demasiadoGrande(
-                    "Este zip desempaqueta a más de \(FormatoPncV2.maxDesempaquetado >> 20) MB: no es de un mando.")
+            guard salida.count <= maximo else {
+                throw FormatoPncV2.ErrorPnc.zipIlegible
             }
         }
         return Data(salida)
@@ -1312,11 +1523,17 @@ enum Inflar {
     private static func bloque(lector: inout LectorBits,
                                literales: Huffman,
                                distancias: Huffman,
-                               salida: inout [UInt8]) throws {
+                               salida: inout [UInt8],
+                               maximo: Int) throws {
         while true {
             let simbolo = try literales.decodificar(&lector)
             switch simbolo {
             case 0..<256:
+                // También literal a literal: un bloque sin
+                // coincidencias no miraba el tope hasta el final.
+                guard salida.count < maximo else {
+                    throw FormatoPncV2.ErrorPnc.zipIlegible
+                }
                 salida.append(UInt8(simbolo))
             case 256:
                 return
@@ -1336,14 +1553,16 @@ enum Inflar {
                 guard distancia >= 1, distancia <= salida.count else {
                     throw FormatoPncV2.ErrorPnc.zipIlegible
                 }
+                guard salida.count + largo <= maximo else {
+                    throw FormatoPncV2.ErrorPnc.zipIlegible
+                }
                 var desde = salida.count - distancia
                 for _ in 0..<largo {
                     salida.append(salida[desde])
                     desde += 1
                 }
-                guard salida.count <= FormatoPncV2.maxDesempaquetado else {
-                    throw FormatoPncV2.ErrorPnc.demasiadoGrande(
-                        "Este zip desempaqueta a más de \(FormatoPncV2.maxDesempaquetado >> 20) MB: no es de un mando.")
+                guard salida.count <= maximo else {
+                    throw FormatoPncV2.ErrorPnc.zipIlegible
                 }
             default:
                 throw FormatoPncV2.ErrorPnc.zipIlegible
@@ -1448,21 +1667,32 @@ extension FormatoPncV2 {
         if let layout = paquete.layout {
             aplicar(layout, a: &disposicion, fuera: &fuera)
             if let opacidad = layout.look.opacidad {
-                disposicion.opacidadGlobal = opacidad
+                // 0,1 como rango() valida: el 0,2 subía
+                // un look al 10 % a 20 al importar (r60).
+                disposicion.opacidadGlobal =
+                    min(max(opacidad, 0.1), 1)
+                disposicion.opacidadGlobalFijada = true
+            }
+            if let tamano = layout.look.tamano {
+                // v1: el tamaño general va en look; sin
+                // aplicarlo el importado volvía al
+                // 100 % (r61). El scale de ajustes, si
+                // viene, pisa después.
+                disposicion.espaciado = min(max(tamano, 0.6), 1.5)
             }
         }
         aplicarAjustes(paquete.ajustes, a: &disposicion, fuera: &fuera)
         if !paquete.juegos.isEmpty {
-            fuera.append("la disposición propia de \(paquete.juegos.count) juego(s)")
+            fuera.append("la disposición propia de " + textoCantidad(paquete.juegos.count, "juego", "juegos"))
         }
         if !paquete.preajustes.isEmpty {
-            fuera.append("las disposiciones con nombre de \(paquete.preajustes.count) juego(s)")
+            fuera.append("las disposiciones con nombre de " + textoCantidad(paquete.preajustes.count, "juego", "juegos"))
         }
         if !paquete.disenos.isEmpty {
-            fuera.append("sus \(paquete.disenos.count) diseño(s) de color guardados")
+            fuera.append("sus " + textoCantidad(paquete.disenos.count, "diseño", "diseños") + " de color " + (paquete.disenos.count == 1 ? "guardado" : "guardados"))
         }
         if !paquete.skins.isEmpty {
-            fuera.append("su(s) skin(s): \(paquete.skins.keys.sorted().joined(separator: ", "))")
+            fuera.append((paquete.skins.count == 1 ? "su skin: " : "sus skins: ") + paquete.skins.keys.sorted(by: antesUTF16).joined(separator: ", "))
         }
         if paquete.fondo != nil {
             fuera.append("su foto de fondo del editor")
@@ -1477,7 +1707,7 @@ extension FormatoPncV2 {
                                 a disposicion: inout DisposicionTactil,
                                 fuera: inout [String]) {
         // La pantalla apaisada de mayor aspecto; si no hay, la primera.
-        let formas = layout.pantallas.keys.sorted()
+        let formas = layout.pantallas.keys.sorted(by: antesUTF16)
         let elegida = formas.max { aspecto($0) < aspecto($1) } ?? ""
         if formas.count > 1 {
             fuera.append("las pantallas \(formas.filter { $0 != elegida }.joined(separator: ", ")) (se usa la \(elegida))")
@@ -1503,10 +1733,32 @@ extension FormatoPncV2 {
                     x: control.x, y: control.y, escala: control.tamano,
                     visible: control.mostrado,
                     opacidad: control.opacidad ?? 1,
-                    color: nombreColor(control.color)))
+                    color: nombreColor(control.color),
+                    opacidadPropia: control.opacidad))
                 continue
             }
             guard let idIOS = idAIOS[control.id] else { continue }
+            // Lo que iOS no tiene se nombra, no se pierde
+            // en silencio (r74): reasignación de un botón
+            // normal (aquí pulsa por id), stick oculto y
+            // forma/centro de la cruceta en cruz.
+            if control.tipo == "button",
+               let pulsa = control.pulsa, pulsa != [control.id] {
+                fuera.append("la reasignación del botón "
+                    + control.id.uppercased() + " (pulsa "
+                    + pulsa.map { nombreBoton($0) }
+                        .joined(separator: "+") + ")")
+            }
+            if control.tipo == "stick", control.modo == "hidden" {
+                fuera.append("el stick oculto ("
+                    + (control.id == "stick_l"
+                       ? "izquierdo" : "derecho") + ")")
+            }
+            if control.tipo == "dpad",
+               control.brazo != 1 || control.ancho != 1
+                || control.alto != 1 || control.centro {
+                fuera.append("la forma de la cruceta en cruz")
+            }
             if control.tipo == "dpad", control.estilo == "cross" {
                 disposicion.crucetaSeparada = true
             }
@@ -1521,7 +1773,8 @@ extension FormatoPncV2 {
                 x: control.x, y: control.y, escala: control.tamano,
                 visible: control.mostrado,
                 opacidad: control.opacidad ?? 1,
-                color: nombreColor(control.color)))
+                color: nombreColor(control.color),
+                opacidadPropia: control.opacidad))
         }
         // Los que el archivo no trae quedan ocultos en su sitio, como
         // el original hace con los que una conversión no trae.
@@ -1532,41 +1785,113 @@ extension FormatoPncV2 {
             elementos.append(oculto)
         }
         disposicion.elementos = elementos
-        disposicion.botonesCombinados = combinados
-        if layout.look.preset != "default" || !layout.look.colores.isEmpty {
-            fuera.append("los colores de su diseño (\(layout.look.preset))")
+        disposicion.botonesCombinados = sinDuplicados(combinados)
+        // Colors.fill: sin color propio manda look.base
+        // aunque el preset sea default; un base rojo con
+        // preset default y sin colores propios pintaba
+        // todo de rojo allí y aquí ni se aplicaba ni se
+        // nombraba fuera.
+        if layout.look.preset != "default"
+            || !layout.look.colores.isEmpty
+            || layout.look.base != nil {
+            fuera.append("los colores de su diseño ("
+                + (layout.look.preset != "default"
+                   ? layout.look.preset : "color base") + ")")
         }
     }
 
     private static func aplicarAjustes(_ ajustes: [String: ValorJSON],
                                        a disposicion: inout DisposicionTactil,
                                        fuera: inout [String]) {
-        for (clave, valor) in ajustes.sorted(by: { $0.key < $1.key }) {
+        for (clave, valor) in ajustes.sorted(by: { antesUTF16($0.key, $1.key) }) {
             switch clave {
             case "opacity":
-                if let n = valor.numero { disposicion.opacidadGlobal = n }
+                // En el rango del editor/decode: importado sin
+                // clamp mandaba en memoria hasta reabrir (una
+                // sensibilidad enorme daba eje NaN y crash).
+                if let n = valor.numero, n.isFinite {
+                    disposicion.opacidadGlobal = min(max(n, 0.1), 1)
+                    disposicion.opacidadGlobalFijada = true
+                }
             case "haptics":
                 if let b = valor.booleano { disposicion.vibracion = b }
             case "haptic_strength":
                 if let n = valor.numero {
-                    disposicion.fuerzaVibracion = min(max(n, 0), 1)
+                    disposicion.fuerzaVibracion = min(max(n, 0.1), 1)
                 }
             case "button":
                 if let b = valor.booleano { disposicion.botonMostrarOcultar = b }
             case "hide_after":
-                if let n = valor.entero { disposicion.ocultarTrasSegundos = n }
+                if let n = valor.entero {
+                    // AutoHide.AFTER: un .pnc del original
+                    // con 30 caía a «Nunca» en silencio.
+                    disposicion.ocultarTrasSegundos =
+                        [0, 3, 5, 10, 30].contains(n) ? n : 0
+                }
             case "grid":
                 if let b = valor.booleano { disposicion.rejilla = b }
             case "invert_y":
                 if let b = valor.booleano { disposicion.invertirStickDerecho = b }
             case "swipe":
-                if let n = valor.numero { disposicion.sensibilidadDeslizar = n }
+                if let n = valor.numero, n.isFinite {
+                    disposicion.sensibilidadDeslizar =
+                        min(max(n, 0.25), 3)
+                }
             case "stick_l", "stick_r":
                 if valor.texto == "floating" {
                     disposicion.sticksNacenBajoPulgar = true
                 }
                 if clave == "stick_r", valor.texto == "swipe" {
                     disposicion.stickDerechoCamara = true
+                }
+            case "scale":
+                // Tamaño global 60–250 % (r61): antes
+                // quedaba fuera y el importado volvía
+                // al 100 %.
+                if let n = valor.numero, n.isFinite {
+                    disposicion.espaciado = min(max(n, 0.6), 2.5)
+                }
+            case "spacing_x@landscape", "spacing_y@landscape",
+                 "offset_x@landscape", "offset_y@landscape",
+                 "spacing_x@portrait", "spacing_y@portrait",
+                 "offset_x@portrait", "offset_y@portrait":
+                // Apaisado y vertical (@portrait): antes el
+                // vertical quedaba fuera al importar (r63).
+                if let n = valor.numero, n.isFinite {
+                    let v = min(max(n, -0.2), 0.2)
+                    switch clave {
+                    case "spacing_x@landscape":
+                        disposicion.espaciadoX = v
+                    case "spacing_y@landscape":
+                        disposicion.espaciadoY = v
+                    case "offset_x@landscape":
+                        disposicion.desplazamientoX = v / 0.05
+                    case "offset_y@landscape":
+                        disposicion.desplazamientoY = v / 0.05
+                    case "spacing_x@portrait":
+                        disposicion.espaciadoXVertical = v
+                    case "spacing_y@portrait":
+                        disposicion.espaciadoYVertical = v
+                    case "offset_x@portrait":
+                        disposicion.desplazamientoXVertical =
+                            v / 0.05
+                    default:
+                        disposicion.desplazamientoYVertical =
+                            v / 0.05
+                    }
+                }
+            case "grid_size":
+                if let n = valor.entero,
+                   [8, 12, 16, 24, 32].contains(n) {
+                    disposicion.tamanoRejilla = n
+                }
+            case "invert_x":
+                if let b = valor.booleano {
+                    disposicion.invertirStickDerechoX = b
+                }
+            case "beside":
+                if let b = valor.booleano {
+                    disposicion.toqueJuntoBotones = b
                 }
             case "backdrop":
                 switch valor.texto {
@@ -1575,9 +1900,40 @@ extension FormatoPncV2 {
                 case "none": disposicion.fondoEditor = "Oscuro"
                 default: break
                 }
-            case "scale", "mode", "fit", "beside", "invert_x", "skin",
-                 "grid_size", "haptic_feel", "haptic_own":
-                fuera.append("el ajuste «\(clave)» del mando")
+            case "mode":
+                // AutoHide.mode: 0 automático, 1 siempre,
+                // 2 nunca; antes se perdía al importar (r62).
+                if let n = valor.entero {
+                    disposicion.mostrarMando = n == 1
+                        ? "Siempre" : n == 2 ? "Nunca"
+                        : "Automático"
+                }
+            case "fit":
+                if let b = valor.booleano {
+                    disposicion.ajustarPantalla = b
+                }
+            case "haptic_feel":
+                if let texto = valor.texto,
+                   SensacionVibracion.presets
+                       .contains(where: { $0.0 == texto }) {
+                    disposicion.sensacionVibracion = texto
+                }
+            case "haptic_own":
+                if let texto = valor.texto {
+                    disposicion.vibracionPropia =
+                        SensacionVibracion.escribir(
+                            SensacionVibracion
+                                .pasosPropios(texto))
+                }
+            case "skin":
+                // «Negrita» es el aspecto iOS sin imágenes y
+                // viaja con ese nombre (r77); una skin con
+                // imágenes sigue fuera, nombrada arriba.
+                if valor.texto == "Negrita" {
+                    disposicion.skin = "Negrita"
+                } else if valor.texto != "Plano" {
+                    fuera.append("el ajuste «\(clave)» del mando")
+                }
             default:
                 if clave.hasPrefix("spacing_") || clave.hasPrefix("offset_") {
                     fuera.append("el ajuste «\(clave)» del mando")
@@ -1620,6 +1976,15 @@ extension FormatoPncV2 {
         }?.0 ?? "Blanco"
     }
 
+    /// Inverso de nombreColor para exportar: el color
+    /// elegido en el editor iOS no salía en el .pnc y al
+    /// compartirlo volvía blanco. Blanco = sin color,
+    /// como el NONE del original.
+    private static func hexColor(_ nombre: String) -> String? {
+        ["Amarillo": "#FFD933", "Verde": "#33CC66",
+         "Azul": "#3380FF", "Rosa": "#FF80CC"][nombre]
+    }
+
     /// El paquete v2 de la disposición iOS actual, para compartir:
     /// una pantalla apaisada (la forma del iPhone, 20x9 como el
     /// original nombra las suyas en pasos de 40 unidades) y los
@@ -1628,19 +1993,35 @@ extension FormatoPncV2 {
     static func paquete(de disposicion: DisposicionTactil,
                         formaPantalla: String = "20x9") -> Paquete {
         var controles: [DocumentoControles.Control] = []
+        var extras: [DocumentoControles.Control] = []
         var numeroExtra = 0
+        var idsVistos: Set<String> = []
         for elemento in disposicion.elementos {
             if elemento.id.hasPrefix("extra") {
+                // Sin pulsación reconocida no sale: antes
+                // salía pulsando A inventado (r73).
+                let pulsa = pulsaciones(
+                    deEtiqueta: elemento.etiqueta)
+                if pulsa.isEmpty { continue }
                 numeroExtra += 1
-                controles.append(DocumentoControles.Control(
+                var extra = DocumentoControles.Control(
                     id: "extra\(numeroExtra)", tipo: "button",
-                    pulsa: pulsaciones(deEtiqueta: elemento.etiqueta),
+                    pulsa: pulsa,
                     x: elemento.x, y: elemento.y, tamano: elemento.escala,
-                    mostrado: elemento.visible))
+                    mostrado: elemento.visible)
+                // Color y opacidad propia del extra, como
+                // los de serie: salían sin ellos y volvían
+                // blancos y opacos al reimportar.
+                extra.color = hexColor(elemento.color)
+                if let propia = elemento.opacidadPropia {
+                    extra.opacidad = max(0.1, propia)
+                }
+                extras.append(extra)
                 continue
             }
             guard let id = idAIOS.first(where: { $0.value == elemento.id })?.key,
-                  let tipo = DocumentoControles.tipoDe(id) else { continue }
+                  let tipo = DocumentoControles.tipoDe(id),
+                  idsVistos.insert(id).inserted else { continue }
             var control = DocumentoControles.Control(
                 id: id, tipo: tipo, x: elemento.x, y: elemento.y,
                 tamano: elemento.escala, mostrado: elemento.visible)
@@ -1654,23 +2035,41 @@ extension FormatoPncV2 {
             if tipo == "dpad" {
                 control.estilo = disposicion.crucetaSeparada ? "cross" : "round"
             }
-            if elemento.opacidad < 1 {
-                control.opacidad = max(0.1, elemento.opacidad)
+            if let propia = elemento.opacidadPropia {
+                control.opacidad = max(0.1, propia)
             }
+            control.color = hexColor(elemento.color)
             controles.append(control)
         }
         for combinado in disposicion.botonesCombinados
-        where !controles.contains(where: {
+        where !(controles + extras).contains(where: {
             $0.id.hasPrefix("extra")
                 && ($0.pulsa ?? []).map { nombreBoton($0) }
                     .joined(separator: "+") == combinado
         }) {
+            let pulsa = pulsaciones(deEtiqueta: combinado)
+            if pulsa.isEmpty { continue }
             numeroExtra += 1
-            controles.append(DocumentoControles.Control(
+            extras.append(DocumentoControles.Control(
                 id: "extra\(numeroExtra)", tipo: "button",
-                pulsa: pulsaciones(deEtiqueta: combinado),
+                pulsa: pulsa,
                 x: 0.5, y: 0.5, mostrado: true))
         }
+        // Ida y vuelta: leer rechaza más de 24 controles
+        // de anfitrión por pantalla (maxAnfitrion) y un
+        // extra100 no es un id válido, pero exportar no
+        // miraba ninguno: una disposición con decenas de
+        // combinados (RetroArch, JSON legado) compartía
+        // un .pnc que ni esta app ni el original podían
+        // reimportar. Los de serie primero; los extra
+        // que no caben quedan fuera y quien comparte lo
+        // dice (controlesExportables cuenta lo mismo).
+        let anfitriones = controles.filter {
+            ["button", "dpad", "stick"].contains($0.tipo)
+        }.count
+        let caben = max(0, DocumentoControles.maxAnfitrion
+                            - anfitriones)
+        controles += extras.prefix(min(caben, 99))
         var layout = DocumentoControles()
         layout.nombre = "Mi disposición"
         layout.pantallas[formaPantalla] = controles
@@ -1685,24 +2084,102 @@ extension FormatoPncV2 {
             "hide_after": .numero(Double(disposicion.ocultarTrasSegundos)),
             "grid": .booleano(disposicion.rejilla),
             "invert_y": .booleano(disposicion.invertirStickDerecho),
+            // stick_l/stick_r de Pnc.SETTINGS: el modo
+            // viajaba solo en el layout y el ajuste que
+            // el original lee al importar no salía.
+            "stick_l": .texto(disposicion.sticksNacenBajoPulgar
+                              ? "floating" : "fixed"),
+            "stick_r": .texto(disposicion.stickDerechoCamara
+                              ? "swipe"
+                              : disposicion.sticksNacenBajoPulgar
+                              ? "floating" : "fixed"),
             "swipe": .numero(disposicion.sensibilidadDeslizar),
+            "scale": .numero(disposicion.espaciado),
+            "spacing_x@landscape": .numero(disposicion.espaciadoX),
+            "spacing_y@landscape": .numero(disposicion.espaciadoY),
+            "offset_x@landscape":
+                .numero(disposicion.desplazamientoX * 0.05),
+            "offset_y@landscape":
+                .numero(disposicion.desplazamientoY * 0.05),
+            "spacing_x@portrait":
+                .numero(disposicion.espaciadoXVertical),
+            "spacing_y@portrait":
+                .numero(disposicion.espaciadoYVertical),
+            "offset_x@portrait": .numero(
+                disposicion.desplazamientoXVertical * 0.05),
+            "offset_y@portrait": .numero(
+                disposicion.desplazamientoYVertical * 0.05),
+            "fit": .booleano(disposicion.ajustarPantalla),
+            "haptic_feel": .texto(
+                disposicion.sensacionVibracion),
+            "haptic_own": .texto(
+                disposicion.vibracionPropia),
+            "grid_size": .numero(Double(disposicion.tamanoRejilla)),
+            "invert_x": .booleano(disposicion.invertirStickDerechoX),
+            "beside": .booleano(disposicion.toqueJuntoBotones),
+            "mode": .numero(disposicion.mostrarMando == "Siempre"
+                            ? 1 : disposicion.mostrarMando == "Nunca"
+                            ? 2 : 0),
             "backdrop": .texto(disposicion.fondoEditor == "Foto propia"
                                ? "own"
                                : disposicion.fondoEditor == "Último juego"
                                    ? "game" : "none"),
         ]
+        // Sin esto «Negrita» se perdía al reimportar el
+        // propio .pnc; «Plano» es el defecto y no viaja,
+        // como la skin vacía del original (r77).
+        if disposicion.skin == "Negrita" {
+            paquete.ajustes["skin"] = .texto("Negrita")
+        }
         return paquete
     }
 
+    /// Cuántos combinados/extra no caben en el .pnc
+    /// exportado (ver paquete): para decirlo al
+    /// compartir en vez de perderlos en silencio.
+    static func extrasQueNoCaben(
+        _ disposicion: DisposicionTactil) -> Int {
+        let paquete = paquete(de: disposicion)
+        let enPaquete = paquete.layout?.pantallas.values
+            .first?.filter { $0.id.hasPrefix("extra") }.count ?? 0
+        let etiquetasExtra = Set(disposicion.elementos
+            .filter { $0.id.hasPrefix("extra") }
+            .map(\.etiqueta))
+        let combinados = sinDuplicados(
+            disposicion.botonesCombinados.filter {
+                !etiquetasExtra.contains($0)
+            }).count
+        let total = disposicion.elementos.filter {
+            $0.id.hasPrefix("extra")
+        }.count + combinados
+        return max(0, total - enPaquete)
+    }
+
     /// «ZL+ZR» → ["zl", "zr"]; «−++» → ["minus", "plus"].
+    /// La misma lectura que bitsCombinado (el toque en
+    /// juego): antes toda parte vacía era Plus («A+»
+    /// exportaba A+Plus y en juego pulsaba solo A; «   »
+    /// exportaba Plus y no pulsaba nada) y una etiqueta
+    /// sin botón conocido salía pulsando A inventado.
+    /// Sin pulsación reconocida, [] y quien exporta lo
+    /// deja fuera avisando (extrasQueNoCaben) (r73).
     private static func pulsaciones(deEtiqueta etiqueta: String) -> [String] {
         var salida: [String] = []
+        let limpio = etiqueta.trimmingCharacters(
+            in: .whitespaces)
+        if limpio == "+" || limpio.contains("++")
+            || (limpio.hasPrefix("+") && limpio.count > 1) {
+            salida.append("plus")
+        }
         for parte in etiqueta.split(separator: "+", omittingEmptySubsequences: false) {
             let nombre = parte.trimmingCharacters(in: .whitespaces)
             let pulsa: String
             switch nombre {
             case "−", "-": pulsa = "minus"
-            case "": pulsa = "plus"     // el «+» de «−++» tras partir
+            case "←": pulsa = "left"
+            case "↑": pulsa = "up"
+            case "→": pulsa = "right"
+            case "↓": pulsa = "down"
             default: pulsa = nombre.lowercased()
             }
             if DocumentoControles.pulsaciones.contains(pulsa),
@@ -1710,6 +2187,6 @@ extension FormatoPncV2 {
                 salida.append(pulsa)
             }
         }
-        return salida.isEmpty ? ["a"] : salida
+        return salida
     }
 }

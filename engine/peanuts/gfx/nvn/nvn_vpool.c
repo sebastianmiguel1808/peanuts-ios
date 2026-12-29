@@ -155,7 +155,7 @@ static void vpool_bbox_update_locked(void) {   // caller holds g_vp_mu
     }
     uint64_t s = atomic_load_explicit(&g_vp_bbox_seq, memory_order_relaxed);
     atomic_store_explicit(&g_vp_bbox_seq, s + 1, memory_order_relaxed);
-    atomic_thread_fence(memory_order_release);
+    atomic_thread_fence(memory_order_seq_cst);   /* r81: idem seqlock ARM */
     atomic_store_explicit(&g_vp_min_lo, lo, memory_order_relaxed);
     atomic_store_explicit(&g_vp_max_hi, hi, memory_order_relaxed);
     atomic_store_explicit(&g_vp_bbox_seq, s + 2, memory_order_release);
@@ -896,15 +896,22 @@ void nvn_shadow_sync(void) {
     pthread_mutex_unlock(&g_vp_mu);
     if (copied) { uint64_t n = atomic_fetch_add(&g_sh_sync, 1) + 1; if (n == 1 || !(n & (n - 1))) LOG("[nvn] sparse pool shadow copies: %llu CPU syncs (last %llu KB)", (unsigned long long)n, (unsigned long long)(copied >> 10)); }
 }
+/* r98: (uint64_t)off + size envolvía (voff=8192, size=2^64-4096 sumaba
+ * 4096) y poff negativo pasaba en la ruta alias (poff=-4096+4096=0):
+ * rangos fuera del pool llegaban a la tabla de páginas / o->mem antes
+ * del pool físico. Rango válido sin sumar. */
+static int req_range_ok(int64_t off, uint64_t size, uint64_t total) {
+    return off >= 0 && size <= total && (uint64_t)off <= total - size;
+}
 static int vpool_overwrites(const struct vpool *v, const map_req *r) {   // does a mapping request put new pages over pages mapped before? Caller holds g_vp_mu
-    if (!r->phys || r->voff < 0 || (uint64_t)r->voff + r->size > v->size) return 0;
+    if (!r->phys || !req_range_ok(r->voff, r->size, v->size)) return 0;
     for (uint64_t o = 0; o < r->size; o += 0x1000) { const vpte *e = vpt_get(v, (uint64_t)r->voff + o); if (e && e->live) return 1; }
     return 0;
 }
 static int vpool_changes_mapping(const struct vpool *v, const map_req *r) {   // does a remap replace any currently mapped page with a different physical page? Caller holds g_vp_mu
-    if (!r->phys || r->voff < 0 || (uint64_t)r->voff + r->size > v->size) return 0;
+    if (!r->phys || !req_range_ok(r->voff, r->size, v->size)) return 0;
     const pool_t *ph = (const pool_t *)r->phys;
-    if (!ph->mem || r->poff < 0 || (uint64_t)r->poff + r->size > ph->size) return 0;
+    if (!ph->mem || !req_range_ok(r->poff, r->size, ph->size)) return 0;
     const uint8_t *src = ph->mem + r->poff;
     for (uint64_t o = 0; o < r->size; o += 0x1000) {
         const vpte *e = vpt_get(v, (uint64_t)r->voff + o);
@@ -939,10 +946,10 @@ static int vshadow_batch(const struct vpool *v, const map_req *r, int n, map_req
 }
 static int vpool_map(struct vpool *v, const map_req *r) {   // caller holds g_vp_mu; → 0 on failure
     uint64_t pg = vp_host_page();
-    if (r->voff < 0 || (uint64_t)r->voff + r->size > v->size) { LOG("[RED] virtual pool %p: request at %#llx+%#llx is beyond the pool's %#llx", (const void *)v->pool, (unsigned long long)r->voff, (unsigned long long)r->size, (unsigned long long)v->size); return 0; }
+    if (!req_range_ok(r->voff, r->size, v->size)) { LOG("[RED] virtual pool %p: request at %#llx+%#llx is beyond the pool's %#llx", (const void *)v->pool, (unsigned long long)r->voff, (unsigned long long)r->size, (unsigned long long)v->size); return 0; }
     if (((uint64_t)r->voff | r->size | (uint64_t)r->poff) & 0xFFF) { LOG("[RED] virtual pool %p: request %#llx+%#llx (physical offset %#llx) is not 4 KB aligned", (const void *)v->pool, (unsigned long long)r->voff, (unsigned long long)r->size, (unsigned long long)r->poff); return 0; }
     const pool_t *ph = (const pool_t *)r->phys;
-    if (ph && (!ph->mem || r->poff < 0 || (uint64_t)r->poff + r->size > ph->size)) { LOG("[RED] virtual pool %p: physical pool %p (%#llx bytes, storage %p) cannot supply %#llx+%#llx", (const void *)v->pool, (const void *)ph, (unsigned long long)ph->size, (void *)ph->mem, (unsigned long long)r->poff, (unsigned long long)r->size); return 0; }
+    if (ph && (!ph->mem || !req_range_ok(r->poff, r->size, ph->size))) { LOG("[RED] virtual pool %p: physical pool %p (%#llx bytes, storage %p) cannot supply %#llx+%#llx", (const void *)v->pool, (const void *)ph, (unsigned long long)ph->size, (void *)ph->mem, (unsigned long long)r->poff, (unsigned long long)r->size); return 0; }
     uint8_t *to = v->base + r->voff;
     // Not directly vm_remap-able (beyond reservation, or misaligned to host page): misaligned physical sources with host-page-aligned virtual ranges become per-run shadow copies; others stay in the page table only
     int misaligned = (uint64_t)r->voff + r->size > v->len || (((uintptr_t)to | r->size | (uint64_t)r->voff) & (pg - 1)) ||
@@ -976,6 +983,7 @@ static int vpool_map(struct vpool *v, const map_req *r) {   // caller holds g_vp
     return 1;
 }
 NVN(nvnMemoryPoolMapVirtual, NVNboolean, NVNmemoryPool *p, int n, const NVNmappingRequest *rq) {
+    if (!p || n < 0 || (n > 0 && !rq)) return 0;   /* r98 */
     pool_t *o = (pool_t *)p; const map_req *r = (const map_req *)rq;
     pthread_mutex_lock(&g_vp_mu);
     if (o->vp && o->vmode == 0 && n > 0) {   // the first mapping decides (see the sparse pools above)
@@ -1043,8 +1051,8 @@ NVN(nvnMemoryPoolMapVirtual, NVNboolean, NVNmemoryPool *p, int n, const NVNmappi
     if (v) {
         for (int d = 0; d < ndrop; d++) mtl_alias_drop_range(o, vbase, drops[d].lo, drops[d].hi - drops[d].lo);
         if (drops != drop_stack) free(drops);
-        for (int i = 0; i < n; i++) if (r[i].phys) pc_use((const pool_t *)r[i].phys, 'm', r[i].poff, r[i].size);
-        for (int i = 0; i < n; i++) if (r[i].phys && ((const pool_t *)r[i].phys)->mem) shp_bind(SHK_MAP, (uint64_t)(uintptr_t)((const pool_t *)r[i].phys)->mem + r[i].poff, r[i].size);
+        for (int i = 0; i < n; i++) if (r[i].phys && req_range_ok(r[i].poff, r[i].size, ((const pool_t *)r[i].phys)->size)) pc_use((const pool_t *)r[i].phys, 'm', r[i].poff, r[i].size);   /* r98: no censar rangos inválidos */
+        for (int i = 0; i < n; i++) if (r[i].phys && ((const pool_t *)r[i].phys)->mem && req_range_ok(r[i].poff, r[i].size, ((const pool_t *)r[i].phys)->size)) shp_bind(SHK_MAP, (uint64_t)(uintptr_t)((const pool_t *)r[i].phys)->mem + r[i].poff, r[i].size);
         return (NVNboolean)ok;
     }
     if (drops != drop_stack) free(drops);
@@ -1052,8 +1060,8 @@ NVN(nvnMemoryPoolMapVirtual, NVNboolean, NVNmemoryPool *p, int n, const NVNmappi
         const pool_t *ph = (const pool_t *)r[i].phys;
         if (!ph) continue;   // Unmapping (null physical pool): the host keeps the storage as is
         if (!ph->mem) { LOG("[RED] MapVirtual: physical pool %p has no storage", (const void *)ph); return 0; }
+        if (!req_range_ok(r[i].voff, r[i].size, o->size) || !req_range_ok(r[i].poff, r[i].size, ph->size)) { LOG("[RED] MapVirtual: request out of range (virtual %#llx+%#llx / pool %#llx, physical %#llx / pool %#llx)", (unsigned long long)r[i].voff, (unsigned long long)r[i].size, (unsigned long long)o->size, (unsigned long long)r[i].poff, (unsigned long long)ph->size); return 0; }
         uint8_t *base = ph->mem + r[i].poff - r[i].voff;
-        if (r[i].voff < 0 || (uint64_t)r[i].voff + r[i].size > o->size || (uint64_t)r[i].poff + r[i].size > ph->size) { LOG("[RED] MapVirtual: request out of range (virtual %#llx+%#llx / pool %#llx, physical %#llx / pool %#llx)", (unsigned long long)r[i].voff, (unsigned long long)r[i].size, (unsigned long long)o->size, (unsigned long long)r[i].poff, (unsigned long long)ph->size); return 0; }
         if (o->mem && o->mem != base) { LOG("[RED] MapVirtual: non-contiguous mapping (true sparse) not implemented: virtual pool %p already maps to %p, this request wants %p", (void *)o, (void *)o->mem, (void *)base); return 0; }
         if (!o->mem) LOG("[nvn] MapVirtual: the storage of virtual pool %p (%#llx bytes) points at physical pool %p + %#llx", (void *)o, (unsigned long long)o->size, (const void *)ph, (unsigned long long)(r[i].poff - r[i].voff));
         o->mem = base;
@@ -1061,8 +1069,8 @@ NVN(nvnMemoryPoolMapVirtual, NVNboolean, NVNmemoryPool *p, int n, const NVNmappi
         // content Metal keeps apart (tex_bytes_elsewhere), so the mapping does not put the physical pool into the raw pool table; a buffer or the pool's address given out later does.
         if (o->asked || !(o->flags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS)) mtl_pool_addressed(o->mem, o->size);
     }
-    for (int i = 0; i < n; i++) if (r[i].phys) pc_use((const pool_t *)r[i].phys, 'm', r[i].poff, r[i].size);
-    for (int i = 0; i < n; i++) if (r[i].phys && ((const pool_t *)r[i].phys)->mem) shp_bind(SHK_MAP, (uint64_t)(uintptr_t)((const pool_t *)r[i].phys)->mem + r[i].poff, r[i].size);
+    for (int i = 0; i < n; i++) if (r[i].phys && req_range_ok(r[i].poff, r[i].size, ((const pool_t *)r[i].phys)->size)) pc_use((const pool_t *)r[i].phys, 'm', r[i].poff, r[i].size);
+    for (int i = 0; i < n; i++) if (r[i].phys && ((const pool_t *)r[i].phys)->mem && req_range_ok(r[i].poff, r[i].size, ((const pool_t *)r[i].phys)->size)) shp_bind(SHK_MAP, (uint64_t)(uintptr_t)((const pool_t *)r[i].phys)->mem + r[i].poff, r[i].size);
     return 1;
 }
 

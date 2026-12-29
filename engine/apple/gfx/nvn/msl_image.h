@@ -10,8 +10,10 @@ int getpagesize(void);   // tanda 23 (CI #47): idem nvn_rows.h
 
 // A file by name in the image's root, NULL when it has none. Read only: any thread
 static const img_ent *msl_image_find(const romfs_img *m, const char *name) {
+    if (!m || !m->e || !m->names || !name || !*name || strchr(name, '/') || strchr(name, '\\') || !strcmp(name, ".") || !strcmp(name, "..") || !m->n) return NULL;
     size_t len = strlen(name);
     uint64_t lo = m->e[0].a, hi = lo + m->e[0].b;
+    if (hi < lo || hi > m->n) return NULL;   // a root run past the index would binary-search outside it
     while (lo < hi) {
         uint64_t mid = lo + (hi - lo) / 2; const img_ent *x = &m->e[mid];
         int c = memcmp(m->names + x->name, name, x->nlen < len ? x->nlen : len);
@@ -26,8 +28,11 @@ static const img_ent *msl_image_find(const romfs_img *m, const char *name) {
 // MAP_SHARED: nothing writes through a read-only mapping, an image never changes in place (shader_lib.py publishes a new one by rename), and on a file this size a private mapping costs about 80 µs against 0.9 µs (Skyward Sword HD's 127 MB image)
 typedef struct { const void *data; size_t size; void *base; size_t base_len; } msl_map;
 static int msl_image_map(const romfs_img *m, const img_ent *x, msl_map *out) {
-    if (!x->b) { errno = EINVAL; return 0; }
-    uint64_t delta = x->a % (uint64_t)getpagesize();
+    if (!m || m->fd < 0 || !x || !out || !x->type || !x->b) { errno = EINVAL; return 0; }
+    int ps = getpagesize();
+    if (ps <= 0 || (ps & (ps - 1))) { errno = EINVAL; return 0; }   // r33: % 0 crashed, a non-power-of-two misaligns the map
+    uint64_t delta = x->a % (uint64_t)ps;
+    if (x->b > (uint64_t)SIZE_MAX - delta || x->a - delta > (uint64_t)INT64_MAX) { errno = EINVAL; return 0; }   // length/offset would wrap
     void *p = mmap(NULL, (size_t)(x->b + delta), PROT_READ, MAP_SHARED, m->fd, (off_t)(x->a - delta));
     if (p == MAP_FAILED) return 0;
     out->base = p; out->base_len = (size_t)(x->b + delta); out->data = (const char *)p + delta; out->size = (size_t)x->b;

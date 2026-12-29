@@ -32,26 +32,44 @@ static int copy_fd(int in, int out) {
         for (ssize_t done = 0; done < n;) {
             ssize_t w = write(out, buf + done, (size_t)(n - done));
             if (w < 0) { if (errno == EINTR) continue; return -1; }
+            if (!w) return -1;   /* write 0: el bucle no avanzaba nunca */
             done += w;
         }
     }
 }
 
-// Plain copy, same answers as Peanuts' weak default.
+// Plain copy, same answers as Peanuts' weak default. Beside the
+// destination under a .nosync temp and renamed over it, as store:
+// opening local O_TRUNC first destroyed the previous save when the
+// copy then failed (and unlink(local) finished the job).
+static int open_regular(const char *path) {   /* un FIFO colgaba el open/read para siempre */
+    int fd = open(path, O_RDONLY | O_NONBLOCK);
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode)) { close(fd); errno = EINVAL; return -1; }
+    return fd;
+}
 static int fetch_copy(const char *cloud, const char *local) {
-    int in = open(cloud, O_RDONLY); if (in < 0) return errno == ENOENT ? 0 : -1;
-    int out = open(local, O_WRONLY | O_CREAT | O_TRUNC, 0644); if (out < 0) { close(in); return -1; }
+    int in = open_regular(cloud); if (in < 0) return errno == ENOENT ? 0 : -1;
+    char part[PATH_MAX];
+    if (snprintf(part, sizeof part, "%s.XXXXXX.nosync", local) >= (int)sizeof part) { close(in); return -1; }
+    int out = mkstemps(part, 7); if (out < 0) { close(in); return -1; }
     int r = copy_fd(in, out); close(in);
+    if (!r && fsync(out)) r = -1;
     if (close(out)) r = -1;
-    if (r) unlink(local);
+    if (!r && rename(part, local)) r = -1;
+    if (r) unlink(part);
     return r ? -1 : 1;
 }
 
 // Written beside the cloud file under a .nosync name (iCloud Drive does not upload those) and renamed over it: iCloud sees one whole new file.
+// mkstemps, not a predictable pid name with O_TRUNC: a planted symlink
+// at that name redirected the write outside the cloud folder.
 static int store_copy(const char *local, const char *cloud) {
-    char part[PATH_MAX]; snprintf(part, sizeof part, "%s.%d.nosync", cloud, (int)getpid());
-    int in = open(local, O_RDONLY); if (in < 0) return 0;
-    int out = open(part, O_WRONLY | O_CREAT | O_TRUNC, 0644); if (out < 0) { close(in); return 0; }
+    char part[PATH_MAX];
+    if (snprintf(part, sizeof part, "%s.XXXXXX.nosync", cloud) >= (int)sizeof part) return 0;
+    int in = open_regular(local); if (in < 0) return 0;
+    int out = mkstemps(part, 7); if (out < 0) { close(in); return 0; }
     int r = copy_fd(in, out);
     if (!r && fsync(out)) r = -1;
     close(in);
@@ -62,9 +80,15 @@ static int store_copy(const char *local, const char *cloud) {
 }
 
 int front_save_sync_fetch(const char *cloud, const char *local) {
+    if (!cloud || !*cloud || !local || !*local) return -1;
     @autoreleasepool {
         NSFileManager *fm = [NSFileManager new];
-        NSURL *src = [NSURL fileURLWithPath:@(cloud)];
+        /* r96: una ruta no-UTF8 daba @(cloud)=nil y fileURLWithPath:nil
+         * lanzaba NSInvalidArgumentException: el host moría en vez de
+         * responder -1 como el default débil. */
+        NSString *cloud_s = @(cloud);
+        if (!cloud_s) { errno = EINVAL; return -1; }
+        NSURL *src = [NSURL fileURLWithPath:cloud_s];
         // Not there, not even as the placeholder iCloud lists for a file it has not downloaded (.<name>.icloud): no save in the cloud yet
         NSString *placeholder = [src.URLByDeletingLastPathComponent URLByAppendingPathComponent:[NSString stringWithFormat:@".%@.icloud", src.lastPathComponent]].path;
         struct stat st;
@@ -110,8 +134,11 @@ int front_save_sync_fetch(const char *cloud, const char *local) {
 }
 
 int front_save_sync_store(const char *local, const char *cloud) {
+    if (!local || !*local || !cloud || !*cloud) return 0;
     @autoreleasepool {
-        NSURL *dst = [NSURL fileURLWithPath:@(cloud)];
+        NSString *cloud_s = @(cloud);   /* r96: idem, no-UTF8 = excepción */
+        if (!cloud_s) { errno = EINVAL; return 0; }
+        NSURL *dst = [NSURL fileURLWithPath:cloud_s];
         __block int r = 0;
         __block int saved_errno = 0;
         NSError *error = nil;
@@ -130,9 +157,12 @@ int front_save_sync_store(const char *local, const char *cloud) {
 }
 
 void front_save_backup_exclude(const char *dir) {
+    if (!dir || !*dir) return;
 #if !TARGET_OS_OSX
     @autoreleasepool {
-        NSURL *u = [NSURL fileURLWithPath:@(dir) isDirectory:YES];
+        NSString *dir_s = @(dir);   /* r96: idem, no-UTF8 = excepción */
+        if (!dir_s) return;
+        NSURL *u = [NSURL fileURLWithPath:dir_s isDirectory:YES];
         NSError *e = nil;
         if (![u setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:&e])
             fprintf(stderr, "[dm] save backup: %s could not be excluded from device backup: %s\n",

@@ -27,9 +27,9 @@ struct mav1 {
 };
 static int hw_av1(void) { const char *e = getenv("DM_AV1_DAV1D"); return !(e && *e && *e != '0') && VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1); }
 mav1 *mav1_new(void) { mav1 *a = calloc(1, sizeof *a); if (!a) die("movie: AV1 decoder allocation failed"); a->soft = !hw_av1(); a->history.control = &a->control; return a; }
-void mav1_set_time(mav1 *a, int64_t ts) { a->next_ts = ts; }   // the next temporal unit's time; a picture that comes out later carries it (has_pts)
+void mav1_set_time(mav1 *a, int64_t ts) { if (a) a->next_ts = ts; }   // the next temporal unit's time; a picture that comes out later carries it (has_pts)
 int mav1_async(const mav1 *a) { (void)a; return 0; }   // no frame-parallel emit path here: dav1d already frame-threads inside mav1_decode, pictures leave through it in order
-const char *mav1_backend(const mav1 *a) { return a->soft ? "dav1d" : "VideoToolbox"; }
+const char *mav1_backend(const mav1 *a) { return a && a->soft ? "dav1d" : "VideoToolbox"; }
 static void unlock_picture(mav1 *a) {
     if (a->locked) { CVPixelBufferUnlockBaseAddress(a->locked, kCVPixelBufferLock_ReadOnly); CVPixelBufferRelease(a->locked); a->locked = NULL; }
     if (a->has_pic) { dav1d_picture_unref(&a->pic); a->has_pic = 0; }
@@ -39,7 +39,7 @@ static void av1_close(mav1 *a) {
     if (a->fd) { CFRelease(a->fd); a->fd = NULL; }
     if (a->got) { CVPixelBufferRelease(a->got); a->got = NULL; }
 }
-void mav1_reset(mav1 *a) { unlock_picture(a); av1_close(a); movie_vt_clear(&a->history); a->nseq = 0; if (a->in.sz) dav1d_data_unref(&a->in); if (a->dav1d) dav1d_flush(a->dav1d); a->draining = 0; a->soft = !hw_av1(); }
+void mav1_reset(mav1 *a) { if (!a) return; unlock_picture(a); av1_close(a); movie_vt_clear(&a->history); a->nseq = 0; if (a->in.sz) dav1d_data_unref(&a->in); if (a->dav1d) dav1d_flush(a->dav1d); a->draining = 0; a->soft = !hw_av1(); }
 void mav1_free(mav1 *a) { if (a) { mav1_reset(a); if (a->dav1d) dav1d_close(&a->dav1d); free(a->y8); free(a->uv); free(a); } }
 
 // ---- The sequence header (AV1 5.5), read as far as the colour config ----
@@ -57,6 +57,7 @@ static size_t leb128(const uint8_t *p, size_t n, uint64_t *v) {
     return 0;
 }
 int mav1_av1c(const uint8_t *obu, size_t n, uint8_t c[4], int *w, int *h) {
+    if (!obu || !c || !w || !h) return 0;
     if (n < 2 || (obu[0] >> 3 & 15) != 1 || !(obu[0] & 2)) return 0;   // a sequence header with a size field
     size_t at = obu[0] & 4 ? 2 : 1; uint64_t size;
     size_t l = at < n ? leb128(obu + at, n - at, &size) : 0;
@@ -152,18 +153,24 @@ static int av1_open(mav1 *a, const uint8_t *seq, size_t n) {
     av1_close(a);
     uint8_t rec[4 + sizeof a->seq]; int w = 0, h = 0;
     if (n > sizeof a->seq || !mav1_av1c(seq, n, rec, &w, &h)) { if (!a->red++) LOG("[RED] movie: an AV1 sequence header the host cannot read (%zu bytes)", n); return 0; }
+    if (w > 8192 || h > 8192) { if (!a->red++) LOG("[RED] movie: AV1 size %dx%d over 8192", w, h); return 0; }
     memcpy(rec + 4, seq, n);
     CFDataRef data = CFDataCreate(NULL, rec, (CFIndex)(4 + n));
+    if (!data) return 0;   /* NULL en el diccionario / CFRelease(NULL) */
     const void *ak[] = {CFSTR("av1C")}, *av[] = {data};
     CFDictionaryRef atoms = CFDictionaryCreate(NULL, ak, av, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks); CFRelease(data);
+    if (!atoms) return 0;
     const void *ek[] = {kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms}, *ev[] = {atoms};
     CFDictionaryRef ext = CFDictionaryCreate(NULL, ek, ev, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks); CFRelease(atoms);
+    if (!ext) return 0;
     OSStatus st = CMVideoFormatDescriptionCreate(NULL, kCMVideoCodecType_AV1, w, h, ext, &a->fd); CFRelease(ext);
     if (st) { if (!a->red++) LOG("[RED] movie: no format description for AV1 (%d)", (int)st); return 0; }
     int32_t pf = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
     CFNumberRef num = CFNumberCreate(NULL, kCFNumberSInt32Type, &pf);
+    if (!num) return 0;
     const void *k[] = {kCVPixelBufferPixelFormatTypeKey}, *v[] = {num};
     CFDictionaryRef attrs = CFDictionaryCreate(NULL, k, v, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks); CFRelease(num);
+    if (!attrs) return 0;
     VTDecompressionOutputCallbackRecord cb = {av1_on_frame, a};
     st = movie_vt_create(&a->history, a->fd, attrs, &cb, &a->vs); CFRelease(attrs);
     if (st == MOVIE_VT_CANCELLED) return -1;
@@ -216,6 +223,11 @@ static int dav1d_open_once(mav1 *a) {
     if (a->dav1d) return 1;
     Dav1dSettings st; dav1d_default_settings(&st);
     st.n_threads = DAV1D_THREADS; st.max_frame_delay = DAV1D_FRAMES;
+    /* r96: sin límite (default 0) una cabecera de secuencia de
+     * 65536x65536 hacía asignar a dav1d varios GiB y el jetsam
+     * mataba el proceso; el camino VideoToolbox ya acota a
+     * 8192x8192 (av1_open), el mismo tope en píxeles aquí. */
+    st.frame_size_limit = 8192u * 8192u;
     st.logger.cookie = a; st.logger.callback = d_log;
     if (dav1d_open(&a->dav1d, &st)) { a->dav1d = NULL; if (!a->red++) LOG("[RED] movie: dav1d could not be opened"); return 0; }
     static int once; if (!once++) LOG("[movie] AV1: dav1d %s decoding, %d threads on %d frames at once (%s)", dav1d_version(), st.n_threads, st.max_frame_delay,
@@ -265,9 +277,10 @@ static int decode_dav1d(mav1 *a, const uint8_t *data, size_t n, int64_t ts, mav1
     memcpy(buf, data, n); a->in.m.timestamp = ts;
     return dav1d_step(a, 0, out);
 }
-int mav1_next(mav1 *a, int drain, mav1_picture *out) { return a->soft && a->dav1d ? dav1d_step(a, drain, out) : 0; }
+int mav1_next(mav1 *a, int drain, mav1_picture *out) { return a && out && a->soft && a->dav1d ? dav1d_step(a, drain, out) : 0; }
 
 int mav1_decode(mav1 *a, const uint8_t *data, size_t n, mav1_picture *out) {
+    if (!a || !out) return -1;
     int64_t ts = a->next_ts;
     if (!data || !n) return a->soft && a->dav1d ? dav1d_step(a, 1, out) : 0;   // end of stream: drain dav1d; VideoToolbox gave its picture in the unit's own call
     if (a->soft) return decode_dav1d(a, data, n, ts, out);
@@ -319,6 +332,7 @@ int mav1_decode(mav1 *a, const uint8_t *data, size_t n, mav1_picture *out) {
 
 // mav1_async is 0, so the caller takes mav1_decode; these stay correct if called: one unit in, its pictures out through emit, in order
 int mav1_send(mav1 *a, const uint8_t *data, size_t n, int64_t ts, mav1_emit emit, void *ctx) {
+    if (!a || !emit) return -1;
     mav1_picture p; int count = 0;
     mav1_set_time(a, ts);
     int r = mav1_decode(a, data, n, &p);
@@ -328,6 +342,7 @@ int mav1_send(mav1 *a, const uint8_t *data, size_t n, int64_t ts, mav1_emit emit
     return count;
 }
 int mav1_flush(mav1 *a, mav1_emit emit, void *ctx) {
+    if (!a || !emit) return -1;
     mav1_picture p; int count = 0;
     while (mav1_decode(a, NULL, 0, &p) == 1) { emit(ctx, &p, p.has_pts ? p.pts : a->next_ts); count++; }
     return count;

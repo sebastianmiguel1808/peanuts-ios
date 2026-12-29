@@ -114,6 +114,7 @@ int cap_rec_fields(uint32_t op, uint8_t *payload, uint32_t size, const cap_ops *
 
 // ---------- Chunk file ----------
 int cap_open(cap_writer *w, const char *path) {
+    if (!w || !path) return 0;   // r91: memset/fopen through null
     memset(w, 0, sizeof *w);
     if (!(w->f = fopen(path, "wb"))) return 0;
     uint32_t v[2] = {CAP_VERSION, 0};
@@ -121,12 +122,13 @@ int cap_open(cap_writer *w, const char *path) {
     return 1;
 }
 void cap_put(cap_writer *w, uint32_t tag, uint32_t submit, const void *data, uint64_t n, int compress) {
-    if (!w->f) return;
+    if (!w || !w->f) return;   // r91
+    if (n && !data) { w->err = 1; return; }
     cap_chunk c = {tag, CAP_RAW, n, n, submit, 0};
     uint8_t *z = NULL;
     if (compress && n >= 256) {
         size_t cap = (size_t)n + n / 16 + 4096;
-        if ((z = malloc(cap))) {
+        if (n <= SIZE_MAX - n / 16 - 4096 && (z = malloc(cap))) {   // a wrapped cap would hand the encoder a buffer smaller than the chunk
             size_t zn = compression_encode_buffer(z, cap, data, (size_t)n, NULL, COMPRESSION_LZFSE);
             if (zn && zn < n) { c.codec = CAP_LZFSE; c.stored = zn; } else { free(z); z = NULL; }
         }
@@ -136,14 +138,15 @@ void cap_put(cap_writer *w, uint32_t tag, uint32_t submit, const void *data, uin
     free(z);
 }
 int cap_close(cap_writer *w) {
-    if (!w->f) return 0;
+    if (!w || !w->f) return 0;   // r91
     cap_put(w, CAP_END_, 0, NULL, 0, 0);
     int ok = !w->err && fclose(w->f) == 0; w->f = NULL; return ok;
 }
 int cap_load(cap_reader *r, const char *path) {
+    if (!r || !path) return 0;   // r91
     memset(r, 0, sizeof *r);
     FILE *f = fopen(path, "rb"); if (!f) return 0;
-    fseeko(f, 0, SEEK_END); off_t n = ftello(f); fseeko(f, 0, SEEK_SET);
+    if (fseeko(f, 0, SEEK_END)) { fclose(f); return 0; } off_t n = ftello(f); if (n < 0 || fseeko(f, 0, SEEK_SET)) { fclose(f); return 0; }
     if (n < 16 || !(r->buf = malloc((size_t)n)) || fread(r->buf, 1, (size_t)n, f) != (size_t)n) { fclose(f); free(r->buf); r->buf = NULL; return 0; }
     fclose(f); r->n = (size_t)n;
     uint32_t ver; memcpy(&ver, r->buf + 8, 4);
@@ -151,20 +154,37 @@ int cap_load(cap_reader *r, const char *path) {
     r->pos = 16; return 1;
 }
 int cap_next(cap_reader *r, cap_chunk *c, uint8_t **data) {
+    if (!r || !c || !data) return -1;   // r91: *data through null
     *data = NULL;
-    if (r->pos + sizeof *c > r->n) return -1;
+    if (!r->buf || r->pos > r->n || r->n - r->pos < sizeof *c) return -1;   // r91: pos past the end underflowed the stored check below
     memcpy(c, r->buf + r->pos, sizeof *c); r->pos += sizeof *c;
     if (c->stored > r->n - r->pos) return -1;
     if (c->tag == CAP_END_) return 0;
+    /* r91: the raw length was malloc'd before the codec and the stored
+     * length were checked: a corrupt chunk header (codec 99, raw
+     * 16 GiB, stored 0) allocated its raw size and only then was
+     * refused -- on iOS that is a jetsam kill, not a malloc failure.
+     * Validate first, and no chunk of a frame capture is past 2 GiB. */
+    if (c->raw > (2ull << 30)) return -1;
+    if (c->codec == CAP_RAW && c->stored != c->raw) return -1;
+    if (c->codec == CAP_LZFSE && c->raw && !c->stored) return -1;
+    if (c->codec != CAP_RAW && c->codec != CAP_LZFSE) return -1;
     uint8_t *d = malloc(c->raw ? (size_t)c->raw : 1); if (!d) return -1;
-    if (c->codec == CAP_RAW) { if (c->stored != c->raw) { free(d); return -1; } memcpy(d, r->buf + r->pos, (size_t)c->raw); }
-    else if (c->codec == CAP_LZFSE) { if (compression_decode_buffer(d, (size_t)c->raw, r->buf + r->pos, (size_t)c->stored, NULL, COMPRESSION_LZFSE) != c->raw) { free(d); return -1; } }
-    else { free(d); return -1; }
+    if (c->codec == CAP_RAW) { memcpy(d, r->buf + r->pos, (size_t)c->raw); }
+    else if (compression_decode_buffer(d, (size_t)c->raw, r->buf + r->pos, (size_t)c->stored, NULL, COMPRESSION_LZFSE) != c->raw) { free(d); return -1; }
     r->pos += c->stored; *data = d; return 1;
 }
-void cap_unload(cap_reader *r) { free(r->buf); memset(r, 0, sizeof *r); }
+void cap_unload(cap_reader *r) { if (!r) return; free(r->buf); memset(r, 0, sizeof *r); }   // r91
 void cap_buf_put(cap_buf *b, const void *data, size_t n) {
-    if (b->n + n > b->cap) { size_t c = b->cap ? b->cap : 4096; while (c < b->n + n) c *= 2; b->p = realloc(b->p, c); b->cap = c; }
+    if (!b || b->oom || !n) return;
+    if (!data || n > SIZE_MAX - b->n) { b->oom = 1; return; }
+    if (b->n + n > b->cap) {
+        size_t c = b->cap ? b->cap : 4096;
+        while (c < b->n + n) { if (c > SIZE_MAX / 2) { c = b->n + n; break; } c *= 2; }
+        uint8_t *grown = realloc(b->p, c);
+        if (!grown) { b->oom = 1; return; }   // the old buffer stays: dropping the put beats memcpy through the null realloc returned
+        b->p = grown; b->cap = c;
+    }
     memcpy(b->p + b->n, data, n); b->n += n;
 }
 

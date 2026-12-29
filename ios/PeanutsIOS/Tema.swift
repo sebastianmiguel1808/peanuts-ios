@@ -29,6 +29,16 @@ struct TemaPeanuts: Identifiable {
     /// Color que sigue el modo claro/oscuro del sistema, como
     /// los dos juegos de colores del Clásico del original
     /// (values/ y values-night/peanuts_classic_colors.xml).
+    /// Aviso (naranja) legible en los dos esquemas: el
+    /// naranja del sistema da 2,1:1 sobre las tarjetas
+    /// claras (Clásico de día, Papel, Escarcha) y los
+    /// avisos en caption no se leían; este da ≥4,5:1
+    /// sobre tarjeta clara y conserva el del sistema
+    /// en oscuro, donde ya daba ~8:1 (r85). Dinámico:
+    /// sigue el esquema que temaFormulario fuerza.
+    static let aviso = dinamico(claro: 0x9A5200,
+                                 oscuro: 0xFF9F0A)
+
     static func dinamico(claro: UInt32, oscuro: UInt32) -> Color {
         Color(uiColor: UIColor { rasgos in
             let valor: UInt32 = rasgos.userInterfaceStyle == .dark
@@ -219,13 +229,7 @@ struct TemaPeanuts: Identifiable {
     static func personalizado(fondo: String, acento: String,
                               color: String?,
                               atenuacion: Double) -> TemaPeanuts {
-        let g: (UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32)
-        switch fondo {
-        case "Medianoche": g = (0x0B1020, 0x141A2E, 0x26304A, 0x1C2440, 0xEEF2F8, 0xA9B4C8, 0x7FD6A6, 0xFF8F85, 0)
-        case "Bosque": g = (0x0C1511, 0x14201A, 0x25352C, 0x1C2B23, 0xEDF3EE, 0xA6B8AD, 0x8EDDB0, 0xFF8C82, 0)
-        case "Claro": g = (0xF4F1EC, 0xFFFFFF, 0xE2DDD4, 0xECE7DF, 0x1E2226, 0x59606A, 0x2E7A4E, 0xB3261E, 1)
-        default: g = (0x0E0D0C, 0x191714, 0x2C2925, 0x242120, 0xF7F2EA, 0xB8AFA3, 0x7FC79A, 0xFF8A65, 0)
-        }
+        let g = suelo(fondo)
         // Acento en versión para fondos oscuros o para Claro, como el original.
         let claro = g.8 == 1
         let a: (UInt32, UInt32)
@@ -268,6 +272,29 @@ struct TemaPeanuts: Identifiable {
                            hoja: hex(g.6), peligro: hex(g.7))
     }
 
+    private static func suelo(_ fondo: String)
+        -> (UInt32, UInt32, UInt32, UInt32, UInt32, UInt32,
+            UInt32, UInt32, UInt32) {
+        switch fondo {
+        case "Medianoche": return (0x0B1020, 0x141A2E, 0x26304A, 0x1C2440, 0xEEF2F8, 0xA9B4C8, 0x7FD6A6, 0xFF8F85, 0)
+        case "Bosque": return (0x0C1511, 0x14201A, 0x25352C, 0x1C2B23, 0xEDF3EE, 0xA6B8AD, 0x8EDDB0, 0xFF8C82, 0)
+        case "Claro": return (0xF4F1EC, 0xFFFFFF, 0xE2DDD4, 0xECE7DF, 0x1E2226, 0x59606A, 0x2E7A4E, 0xB3261E, 1)
+        default: return (0x0E0D0C, 0x191714, 0x2C2925, 0x242120, 0xF7F2EA, 0xB8AFA3, 0x7FC79A, 0xFF8A65, 0)
+        }
+    }
+
+    /// La mínima del color/fondo elegidos: el slider de
+    /// atenuación nace ahí, como ThemePage (r61).
+    static func atenuacionMinima(fondo: String,
+                                 color: String?) -> Double {
+        guard let color,
+              let elegido = coloresPersonalizados.first(
+                where: { $0.nombre == color }) else { return 0 }
+        let g = suelo(fondo)
+        return atenuacionMinima(color: elegido.valor,
+                                fondo: g.0, textoTranquilo: g.5)
+    }
+
     /// Tema efectivo según ajustes (incluye Personalizado).
     /// Invierno sin desbloquear lee como Clásico, como
     /// `Themes.current` con una elección restaurada.
@@ -299,6 +326,11 @@ struct TemaPeanuts: Identifiable {
     /// (Shade.blend).
     static func mezclado(_ color: UInt32, hacia: UInt32,
                          parte: Double) -> UInt32 {
+        // parte fuera de 0...1 (o NaN de un ajuste
+        // guardado roto) salía de 0...255 y UInt32(...)
+        // crasheaba al pintar el tema.
+        let parte = parte.isFinite
+            ? min(1, max(0, parte)) : 0
         func canal(_ desplazamiento: UInt32) -> UInt32 {
             let a: Double = Double((color >> desplazamiento) & 0xFF)
             let b: Double = Double((hacia >> desplazamiento) & 0xFF)
@@ -354,12 +386,18 @@ struct TemaPeanuts: Identifiable {
         guard let texto = entradaDesbloqueo(datos) else { return nil }
         var tema: String?
         var codigo: String?
-        for linea in texto.components(separatedBy: .newlines) {
+        // Como ThemeUnlock: split("\\r?\\n") y trim()
+        // de Java. .newlines partía también por
+        // U+2028/CR suelto y .whitespaces recortaba el
+        // NBSP: un archivo que allí no desbloquea
+        // desbloqueaba aquí (r54).
+        for linea in texto.split(separator: "\n",
+                                 omittingEmptySubsequences: false) {
             guard let corte = linea.firstIndex(of: "=") else { continue }
-            let clave = linea[..<corte]
-                .trimmingCharacters(in: .whitespaces)
-            let valor = linea[linea.index(after: corte)...]
-                .trimmingCharacters(in: .whitespaces)
+            let clave = ModKits.recortarJava(
+                String(linea[..<corte]))
+            let valor = ModKits.recortarJava(
+                String(linea[linea.index(after: corte)...]))
             if clave == "theme" { tema = valor }
             if clave == "code" { codigo = valor }
         }
@@ -374,6 +412,287 @@ struct TemaPeanuts: Identifiable {
     /// FormatoPncV2). Solo se mira la primera entrada con ese
     /// nombre; un zip ilegible no desbloquea nada.
     private static func entradaDesbloqueo(_ datos: Data) -> String? {
+        // Primero el directorio central: un zip escrito en
+        // flujo (data descriptor, bit 3) lleva los tamaños
+        // a cero en la cabecera local y el escaneo local no
+        // encontraba la entrada ni saltaba a la siguiente,
+        // aunque el ZipInputStream del original lo lee sin
+        // problema (r35). Sin directorio central legible se
+        // cae al escaneo local de siempre.
+        let central = entradaDesbloqueoCentral([UInt8](datos))
+        if central.encontrada { return central.texto }
+        return entradaDesbloqueoLocal(datos)
+    }
+
+    /// La entrada según el directorio central (EOCD +
+    /// cabeceras PK\x01\x02), con el extra zip64 cuando un
+    /// tamaño o el desplazamiento vienen saturados.
+    /// `encontrada` distingue «no hay directorio/entrada»
+    /// (se prueba el escaneo local) de «la entrada está
+    /// pero no vale» (no desbloquea, como el original).
+    private static func entradaDesbloqueoCentral(
+        _ bytes: [UInt8]) -> (encontrada: Bool, texto: String?) {
+        func u16(_ i: Int) -> Int? {
+            guard i >= 0, i + 1 < bytes.count else { return nil }
+            return Int(bytes[i]) | Int(bytes[i + 1]) << 8
+        }
+        func u32(_ i: Int) -> Int? {
+            guard i >= 0, i + 3 < bytes.count else { return nil }
+            return Int(bytes[i]) | Int(bytes[i + 1]) << 8
+                | Int(bytes[i + 2]) << 16 | Int(bytes[i + 3]) << 24
+        }
+        func u64(_ i: Int) -> UInt64? {
+            guard i >= 0, i + 7 < bytes.count else { return nil }
+            var valor: UInt64 = 0
+            for k in 0..<8 {
+                valor |= UInt64(bytes[i + k]) << UInt64(8 * k)
+            }
+            return valor
+        }
+        guard bytes.count >= 22 else { return (false, nil) }
+        // EOCD: firma PK\x05\x06 con su comentario cerrando
+        // el archivo, en los últimos 64 KB + 22.
+        var eocd: Int?
+        let suelo = max(0, bytes.count - 22 - 65_535)
+        var i = bytes.count - 22
+        while i >= suelo {
+            if bytes[i] == 0x50, bytes[i + 1] == 0x4B,
+               bytes[i + 2] == 0x05, bytes[i + 3] == 0x06,
+               let comentario = u16(i + 20),
+               i + 22 + comentario == bytes.count {
+                eocd = i
+                break
+            }
+            i -= 1
+        }
+        guard let eocd, let entradas16 = u16(eocd + 10),
+              let cdTam32 = u32(eocd + 12),
+              let cdInicio32 = u32(eocd + 16)
+        else { return (false, nil) }
+        var entradas = entradas16
+        var cdTam = cdTam32
+        var cdInicio = cdInicio32
+        if entradas == 0xFFFF || cdTam == 0xFFFF_FFFF
+            || cdInicio == 0xFFFF_FFFF {
+            // EOCD zip64 (localizador PK\x06\x07 justo
+            // antes del EOCD y registro PK\x06\x06):
+            // un zip pequeño escrito con extensiones
+            // zip64 saturaba los campos clásicos y
+            // caía al escaneo local, que con
+            // descriptor de datos no encuentra la
+            // entrada; el lector en flujo del
+            // original lo desbloquea (r73).
+            let loc = eocd - 20
+            guard loc >= 0,
+                  bytes[loc] == 0x50, bytes[loc + 1] == 0x4B,
+                  bytes[loc + 2] == 0x06,
+                  bytes[loc + 3] == 0x07,
+                  u32(loc + 4) == 0, u32(loc + 16) == 1,
+                  let rec64 = u64(loc + 8),
+                  rec64 <= UInt64(bytes.count),
+                  let total64 = u64(Int(rec64) + 32),
+                  let tam64 = u64(Int(rec64) + 40),
+                  let inicio64 = u64(Int(rec64) + 48),
+                  Int(rec64) + 56 <= loc,
+                  bytes[Int(rec64)] == 0x50,
+                  bytes[Int(rec64) + 1] == 0x4B,
+                  bytes[Int(rec64) + 2] == 0x06,
+                  bytes[Int(rec64) + 3] == 0x06,
+                  u32(Int(rec64) + 16) == 0,
+                  u32(Int(rec64) + 20) == 0,
+                  total64 <= UInt64(bytes.count),
+                  tam64 <= UInt64(bytes.count),
+                  inicio64 <= UInt64(bytes.count)
+            else { return (false, nil) }
+            entradas = Int(total64)
+            cdTam = Int(tam64)
+            cdInicio = Int(inicio64)
+        }
+        guard cdInicio + cdTam <= bytes.count
+        else { return (false, nil) }
+        // Duplicadas con el mismo nombre: el original lee
+        // en flujo y gana la primera del archivo; el
+        // central puede listarlas en otro orden y aquí
+        // ganaba la primera del central, otra entrada
+        // (r55). Se elige la de menor desplazamiento
+        // local antes de procesar ninguna.
+        var posElegida: Int?
+        var offsetElegido = Int.max
+        var pre = cdInicio
+        for _ in 0..<entradas {
+            guard pre + 46 <= cdInicio + cdTam,
+                  bytes[pre] == 0x50, bytes[pre + 1] == 0x4B,
+                  bytes[pre + 2] == 0x01, bytes[pre + 3] == 0x02,
+                  let nLargo = u16(pre + 28),
+                  let eLargo = u16(pre + 30),
+                  let cLargo = u16(pre + 32),
+                  let off = u32(pre + 42),
+                  pre + 46 + nLargo + eLargo + cLargo
+                      <= cdInicio + cdTam
+            else { return (false, nil) }
+            if String(bytes: bytes[(pre + 46)
+                                   ..<(pre + 46 + nLargo)],
+                      encoding: .utf8)
+                == "peanuts-unlock.txt",
+               off < offsetElegido {
+                offsetElegido = off
+                posElegida = pre
+            }
+            pre += 46 + nLargo + eLargo + cLargo
+        }
+        var pos = cdInicio
+        for _ in 0..<entradas {
+            guard pos + 46 <= cdInicio + cdTam,
+                  bytes[pos] == 0x50, bytes[pos + 1] == 0x4B,
+                  bytes[pos + 2] == 0x01, bytes[pos + 3] == 0x02,
+                  let banderas = u16(pos + 8),
+                  let metodo = u16(pos + 10),
+                  let crcCentral = u32(pos + 16),
+                  let comprimido32 = u32(pos + 20),
+                  let sinComprimir32 = u32(pos + 24),
+                  let nombreLargo = u16(pos + 28),
+                  let extraLargo = u16(pos + 30),
+                  let comentarioLargo = u16(pos + 32),
+                  let offset32 = u32(pos + 42)
+            else { return (false, nil) }
+            let nombreInicio = pos + 46
+            let extraInicio = nombreInicio + nombreLargo
+            let siguiente = extraInicio + extraLargo + comentarioLargo
+            guard siguiente <= cdInicio + cdTam else {
+                return (false, nil)
+            }
+            let nombre = String(
+                bytes: bytes[nombreInicio..<extraInicio],
+                encoding: .utf8)
+            if nombre == "peanuts-unlock.txt",
+               pos == posElegida {
+                var comprimido = UInt64(comprimido32)
+                var sinComprimir = UInt64(sinComprimir32)
+                var offset = UInt64(offset32)
+                if comprimido32 == 0xFFFF_FFFF
+                    || sinComprimir32 == 0xFFFF_FFFF
+                    || offset32 == 0xFFFF_FFFF {
+                    // Extra zip64 (0x0001): sin comprimir,
+                    // comprimido y desplazamiento, solo los
+                    // que venían saturados, en ese orden.
+                    var campo = extraInicio
+                    var resuelto = false
+                    while campo + 4 <= extraInicio + extraLargo {
+                        guard let id = u16(campo),
+                              let tam = u16(campo + 2),
+                              campo + 4 + tam
+                                <= extraInicio + extraLargo
+                        else { break }
+                        if id == 0x0001 {
+                            // Cada valor dentro del campo
+                            // extra: u64 solo miraba el
+                            // archivo entero y un extra
+                            // truncado leía el campo o el
+                            // comentario siguiente como
+                            // tamaño/desplazamiento.
+                            let finCampo = campo + 4 + tam
+                            var cursor = campo + 4
+                            if sinComprimir32 == 0xFFFF_FFFF {
+                                guard cursor + 8 <= finCampo,
+                                      let v = u64(cursor)
+                                else { return (true, nil) }
+                                sinComprimir = v
+                                cursor += 8
+                            }
+                            if comprimido32 == 0xFFFF_FFFF {
+                                guard cursor + 8 <= finCampo,
+                                      let v = u64(cursor)
+                                else { return (true, nil) }
+                                comprimido = v
+                                cursor += 8
+                            }
+                            if offset32 == 0xFFFF_FFFF {
+                                guard cursor + 8 <= finCampo,
+                                      let v = u64(cursor)
+                                else { return (true, nil) }
+                                offset = v
+                            }
+                            resuelto = true
+                            break
+                        }
+                        campo += 4 + tam
+                    }
+                    guard resuelto else { return (true, nil) }
+                }
+                // Sin comprimir declarado dentro del
+                // tope antes de copiar/inflar, y sin
+                // cifrar (bit 0): una entrada guardada
+                // de MiB se copiaba entera para tirar
+                // luego por el tope de 4 KB.
+                guard offset <= UInt64(bytes.count),
+                      comprimido <= UInt64(bytes.count),
+                      sinComprimir <= 4096,
+                      metodo != 0 || comprimido <= 4096,
+                      banderas & 1 == 0
+                else { return (true, nil) }
+                let local = Int(offset)
+                guard local + 30 <= bytes.count,
+                      bytes[local] == 0x50, bytes[local + 1] == 0x4B,
+                      bytes[local + 2] == 0x03,
+                      bytes[local + 3] == 0x04,
+                      let banderasLocal = u16(local + 6),
+                      let metodoLocal = u16(local + 8),
+                      let nombreLocal = u16(local + 26),
+                      let extraLocal = u16(local + 28),
+                      banderasLocal & 1 == 0,
+                      metodoLocal == metodo
+                else { return (true, nil) }
+                // La cabecera local tiene que ser la
+                // misma entrada que nombra el central:
+                // sin contrastar, un central falso
+                // apuntaba a los datos de otra entrada
+                // y desbloqueaba con un código que el
+                // lector en flujo del original nunca
+                // veía bajo ese nombre (r36 nombrado).
+                let nombreLocalInicio = local + 30
+                guard nombreLocalInicio + nombreLocal
+                        <= bytes.count,
+                      String(
+                          bytes: bytes[nombreLocalInicio
+                              ..<(nombreLocalInicio
+                                  + nombreLocal)],
+                          encoding: .utf8)
+                          == "peanuts-unlock.txt"
+                else { return (true, nil) }
+                let datosInicio = local + 30 + nombreLocal + extraLocal
+                let datosFin = datosInicio + Int(comprimido)
+                guard datosInicio <= bytes.count,
+                      datosFin <= bytes.count
+                else { return (true, nil) }
+                let crudo = Data(bytes[datosInicio..<datosFin])
+                let claro: Data?
+                switch metodo {
+                case 0: claro = crudo
+                case 8: claro = try? Inflar.descomprimir(
+                    crudo, maximo: 4096)
+                default: claro = nil
+                }
+                // CRC como ZipInputStream: sin mirarlo, una
+                // entrada corrupta con el código legible
+                // desbloqueaba aquí y allí no (r55).
+                guard let claro, claro.count <= 4096,
+                      ZipPnc.crc32(claro) == UInt32(crcCentral)
+                else {
+                    return (true, nil)
+                }
+                // Con reemplazo, como el toString(UTF-8)
+                // del original: un byte Latin-1 en un
+                // comentario rechazaba aquí el archivo
+                // entero y allí desbloqueaba (r55).
+                return (true, String(decoding: claro,
+                                     as: UTF8.self))
+            }
+            pos = siguiente
+        }
+        return (false, nil)
+    }
+
+    private static func entradaDesbloqueoLocal(_ datos: Data) -> String? {
         let bytes: [UInt8] = [UInt8](datos)
         func u16(_ i: Int) -> Int? {
             guard i + 1 < bytes.count else { return nil }
@@ -389,8 +708,11 @@ struct TemaPeanuts: Identifiable {
         while i + 30 <= bytes.count, bytes[i] == 0x50,
               bytes[i + 1] == 0x4B, bytes[i + 2] == 0x03,
               bytes[i + 3] == 0x04 {
-            guard let metodo = u16(i + 8),
+            guard let banderas = u16(i + 6),
+                  let metodo = u16(i + 8),
+                  let crcLocal = u32(i + 14),
                   let comprimido = u32(i + 18),
+                  let sinComprimir = u32(i + 22),
                   let nombreLargo = u16(i + 26),
                   let extraLargo = u16(i + 28) else { return nil }
             let nombreInicio: Int = i + 30
@@ -402,15 +724,32 @@ struct TemaPeanuts: Identifiable {
                 bytes: bytes[nombreInicio..<(nombreInicio + nombreLargo)],
                 encoding: .utf8)
             if nombre == "peanuts-unlock.txt" {
+                // Cifrada o con más de 4 KB declarados no
+                // vale, como en la vía central: sin esto
+                // una guardada de MiB se copiaba entera
+                // para tirarla por el tope.
+                guard banderas & 1 == 0, sinComprimir <= 4096,
+                      metodo != 0 || comprimido <= 4096
+                else { return nil }
                 let crudo = Data(bytes[datosInicio..<(datosInicio + comprimido)])
                 let claro: Data?
                 switch metodo {
                 case 0: claro = crudo
-                case 8: claro = try? Inflar.descomprimir(crudo)
+                // Tope al inflar, no después: la entrada vale
+                // 4 KB y sin tope inflaba hasta 96 MiB.
+                case 8: claro = try? Inflar.descomprimir(
+                    crudo, maximo: 4096)
                 default: claro = nil
                 }
-                guard let claro, claro.count <= 4096 else { return nil }
-                return String(data: claro, encoding: .utf8)
+                // CRC de la cabecera local, como la vía
+                // central (con descriptor va a cero aquí y
+                // manda el central; esta vía es el respaldo).
+                guard let claro, claro.count <= 4096,
+                      banderas & 8 != 0
+                          || ZipPnc.crc32(claro)
+                              == UInt32(crcLocal)
+                else { return nil }
+                return String(decoding: claro, as: UTF8.self)
             }
             i = datosInicio + comprimido
         }

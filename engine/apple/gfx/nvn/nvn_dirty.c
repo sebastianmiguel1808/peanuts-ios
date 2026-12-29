@@ -79,12 +79,12 @@ static inline va_chunk_t *va_bucket_head(uintptr_t chunk_idx) {
     if (!t1) return NULL;
     return atomic_load_explicit(&t1->b[chunk_idx & VA_L1_MASK], memory_order_acquire);
 }
-static void va_bucket_add_locked(uintptr_t chunk_idx, int slot) {
+static int va_bucket_add_locked(uintptr_t chunk_idx, int slot) {   /* 0 = sin memoria: el llamante pasa a fallback, no die() al registrar un pool guest */
     uintptr_t l0 = chunk_idx >> VA_L1_SHIFT, l1 = chunk_idx & VA_L1_MASK;
     va_l1_t *t1 = atomic_load_explicit(&g_va_l0[l0], memory_order_relaxed);
     if (!t1) {
         t1 = calloc(1, sizeof *t1);
-        if (!t1) die("dirty-page tracking VA L1 allocation failed");
+        if (!t1) return 0;
         atomic_store_explicit(&g_va_l0[l0], t1, memory_order_release);
     }
     uint32_t enc = (uint32_t)(slot + 1);
@@ -93,15 +93,16 @@ static void va_bucket_add_locked(uintptr_t chunk_idx, int slot) {
         for (int k = 0; k < VA_CHUNK_CAP; k++) {
             if (!atomic_load_explicit(&c->slots[k], memory_order_relaxed)) {
                 atomic_store_explicit(&c->slots[k], enc, memory_order_release);
-                return;
+                return 1;
             }
         }
     }
     va_chunk_t *nc = calloc(1, sizeof *nc);
-    if (!nc) die("dirty-page tracking VA chunk allocation failed");
+    if (!nc) return 0;
     atomic_store_explicit(&nc->next, head, memory_order_relaxed);
     atomic_store_explicit(&nc->slots[0], enc, memory_order_relaxed);
     atomic_store_explicit(&t1->b[l1], nc, memory_order_release);
+    return 1;
 }
 static void va_bucket_del_locked(uintptr_t chunk_idx, int slot) {
     uintptr_t l0 = chunk_idx >> VA_L1_SHIFT, l1 = chunk_idx & VA_L1_MASK;
@@ -121,7 +122,12 @@ static void va_index_add_locked(int slot, range_t *r, uintptr_t base, uintptr_t 
     if (end > base && (end - base) < BIG_RANGE_THRESH && va_in_range(end - 1)) {
         r->big_idx = -1;
         uintptr_t b0 = base >> VA_CHUNK_SHIFT, b1 = (end - 1) >> VA_CHUNK_SHIFT;
-        for (uintptr_t b = b0; b <= b1; b++) va_bucket_add_locked(b, slot);
+        for (uintptr_t b = b0; b <= b1; b++) if (!va_bucket_add_locked(b, slot)) {
+            for (uintptr_t u = b0; u < b; u++) va_bucket_del_locked(u, slot);   /* rollback parcial */
+            r->big_idx = -2; atomic_fetch_add_explicit(&g_va_fallback, 1, memory_order_release);
+            LOG("[RED] dirty-page tracking: sin memoria para el índice VA, fallback completo");
+            return;
+        }
         return;
     }
     int bn = atomic_load_explicit(&g_big_nr, memory_order_relaxed);
@@ -159,7 +165,7 @@ static _Atomic uint64_t g_touches;   // nvn_dirty_touch calls, folded into every
 static _Atomic uint64_t g_faults, g_preps;
 static _Atomic uint64_t g_adds_total;
 static _Atomic int g_live, g_live_peak;   // number of registered pools and peak (for the memory readout line)
-void nvn_dirty_stat(int *live, int *peak, int *cap) { *live = atomic_load(&g_live); *peak = atomic_load(&g_live_peak); *cap = MAX_RANGE; }
+void nvn_dirty_stat(int *live, int *peak, int *cap) { if (live) *live = atomic_load(&g_live); if (peak) *peak = atomic_load(&g_live_peak); if (cap) *cap = MAX_RANGE; }
 static _Atomic int g_overflow_logged;
 static pthread_mutex_t g_slot_mu = PTHREAD_MUTEX_INITIALIZER;   // Pool creation, retirement and protection serialize descriptor lifetime; the page-fault path does not touch this mutex
 // Even epochs describe a stable registry. Registration and retirement make the
@@ -176,7 +182,7 @@ static void mp(uintptr_t a, size_t len, int prot) {
     if (r) { atomic_store(&g_mp_errno, e); atomic_fetch_add(&g_mp_fail, 1); }
     atomic_fetch_add(&g_mp_ticks, mach_absolute_time() - t); atomic_fetch_add(&g_mp_calls, 1); atomic_fetch_add(&g_mp_pages, len >> g_shift);
 }
-void nvn_dirty_mp_fail(uint64_t *fails, int *err) { *fails = atomic_load(&g_mp_fail); *err = atomic_load(&g_mp_errno); }
+void nvn_dirty_mp_fail(uint64_t *fails, int *err) { if (fails) *fails = atomic_load(&g_mp_fail); if (err) *err = atomic_load(&g_mp_errno); }
 // Peanuts' movie decoder holds a frame's pages unprotected in bulk (hle_codec_video.c, weak): the open/close pair is the same bulk unprotect here -- open makes the
 // covered protected pages writable without stamping them written, close re-protects and stamps what changed (hash) -- so a decoder write still reaches the textures.
 void nvn_dirty_hold(const void *addr, size_t len) { nvn_dirty_open(addr, len); }
@@ -213,7 +219,7 @@ static int pin(range_t *r) {
 static void unpin(range_t *r) { atomic_fetch_sub_explicit(&r->pins, 1, memory_order_release); }
 // r pinned when it is live and holds all of [a, a+len); NULL otherwise
 static range_t *pin_holding(range_t *r, uintptr_t a, size_t len) {
-    if (!r || !pin(r)) return NULL;
+    if (!r || len > UINTPTR_MAX - a || !pin(r)) return NULL;   /* a+len envolvía */
     if (a >= rb(r) && a + len <= re(r)) return r;
     unpin(r); return NULL;
 }
@@ -235,6 +241,7 @@ enum { SPAN_CACHE_SIZE = 8, SPAN_CACHE_MASK = SPAN_CACHE_SIZE - 1 };
 static range_t *find_span(uintptr_t start, size_t length) {
     static _Thread_local cached_span_t recent_spans[SPAN_CACHE_SIZE];
     static _Thread_local unsigned next_cache_slot;
+    if (length > UINTPTR_MAX - start) return NULL;   /* end envolvía a un span válido */
     uintptr_t end = start + length;
     uint64_t epoch = atomic_load_explicit(&g_range_epoch, memory_order_acquire);
 
@@ -399,7 +406,7 @@ static void dlog_record_into(dlog_ent *ring, _Atomic uint64_t *head, uintptr_t p
     uint64_t s = atomic_fetch_add_explicit(head, 1, memory_order_release);
     dlog_ent *e = &ring[s & DLOG_MASK];
     atomic_store_explicit(&e->seq, 0, memory_order_relaxed);
-    atomic_thread_fence(memory_order_release);
+    atomic_thread_fence(memory_order_seq_cst);   /* r81: idem seqlock ARM */
     atomic_store_explicit(&e->page, page, memory_order_relaxed);
     atomic_store_explicit(&e->seq, s + 1, memory_order_release);
 }
@@ -412,6 +419,7 @@ enum { ADDLOG_N = 64, ADDLOG_MASK = ADDLOG_N - 1 };
 static uintptr_t g_add_log[ADDLOG_N][2];   // under g_slot_mu: [base, end) of each nvn_dirty_add_range
 static _Atomic uint64_t g_add_log_head;
 int nvn_dirty_add_take(uint64_t *cursor, uintptr_t (*ranges)[2], size_t max_ranges) {
+    if (!cursor || (max_ranges && !ranges)) return -1;   /* r83: -1 = escaneo completo, no desreferenciar NULL */
     uint64_t cur = *cursor;
     uint64_t head = atomic_load_explicit(&g_add_log_head, memory_order_acquire);
     if (head == cur) return 0;
@@ -434,6 +442,7 @@ int nvn_dirty_add_take(uint64_t *cursor, uintptr_t (*ranges)[2], size_t max_rang
     return (int)n;
 }
 static int dlog_take_from(const dlog_ent *ring, _Atomic uint64_t *head_p, uint64_t *cursor, uintptr_t *pages, size_t max_pages) {
+    if (!cursor || (max_pages && !pages)) return -1;   /* r83: idem */
     uint64_t cur = *cursor;
     uint64_t head = atomic_load_explicit(head_p, memory_order_acquire);
     if (head == cur) return 0;
@@ -522,7 +531,12 @@ static int release_page(range_t *r, uintptr_t p, _Atomic uint64_t *count) {
 // The kernel's protection of the host page at a now: writable (and not executable). One vm_region call, made only for a fault no range claimed
 static int page_writable(uintptr_t a) {
     vm_address_t pg = a & ~(g_pg - 1), va = pg; vm_size_t vs = 0; vm_region_basic_info_data_64_t bi; mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64; mach_port_t obj = MACH_PORT_NULL;
-    if (vm_region_64(mach_task_self(), &va, &vs, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&bi, &cnt, &obj) != KERN_SUCCESS || va > pg) return 0;
+    kern_return_t kr = vm_region_64(mach_task_self(), &va, &vs, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&bi, &cnt, &obj);
+    /* El puerto objeto es una referencia contada: sin soltarla, cada
+     * fallo no reclamado fugaba un send right hasta agotar la tabla
+     * de puertos del proceso. */
+    if (obj != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), obj);
+    if (kr != KERN_SUCCESS || va > pg) return 0;
     return (bi.protection & (VM_PROT_WRITE | VM_PROT_EXECUTE)) == VM_PROT_WRITE;
 }
 // A write that faulted on a protected page may be handled only after a pool over it was retired: nvn_dirty_remove_range makes the pages writable, then drops the range, and the
@@ -696,6 +710,12 @@ static void rem_shared_cb(int slot, range_t *c, void *ctx) {
 }
 
 void nvn_dirty_add_range(const void *mem, size_t size) {
+    /* Pool guest absurdo: np páginas pedían calloc de np·9 bytes y el fallo era die().
+     * Sin seguir, como cuando la tabla está llena: 2^28 páginas ya es 1-4 TB. */
+    if (!mem || !size || size > UINTPTR_MAX - (uintptr_t)mem - (g_pg - 1) || size > (size_t)1 << 40) {   /* el redondeo a página también envuelve */
+        LOG("[RED] dirty-page tracking: pool %p+%zu no registrable, sin seguir", mem, size);
+        return;
+    }
     atomic_fetch_add(&g_adds_total, 1);
     pthread_mutex_lock(&g_slot_mu);
     int n = atomic_load(&g_nr);
@@ -714,7 +734,8 @@ void nvn_dirty_add_range(const void *mem, size_t size) {
         }
         slot = n;
         if (!atomic_load_explicit(&g_blk[n >> BLK_SHIFT], memory_order_acquire)) {   // published before g_nr counts the slot (the scans read g_nr first)
-            range_t *b = calloc(BLK, sizeof *b); if (!b) die("dirty-page tracking range table allocation failed (block %d)", n >> BLK_SHIFT);
+            range_t *b = calloc(BLK, sizeof *b);
+            if (!b) { LOG("[RED] dirty-page tracking: sin memoria para la tabla de rangos, pool %p sin seguir", mem); pthread_mutex_unlock(&g_slot_mu); return; }
             atomic_store_explicit(&g_blk[n >> BLK_SHIFT], b, memory_order_release);
         }
     }
@@ -730,7 +751,15 @@ void nvn_dirty_add_range(const void *mem, size_t size) {
     if (r->cap < np) {
         free((void *)state); free((void *)gen); free((void *)atomic_load(&r->watch));   // no reader holds them: none is pinned, and a reader pins before it reads the pointers
         state = calloc(np, 1); gen = calloc(np, sizeof *gen);
-        if (!state || !gen) die("dirty-page table allocation failed (%zu pages)", np);
+        if (!state || !gen) {   /* OOM al registrar: sin seguir, no morir; el slot queda limpio para reusarlo */
+            LOG("[RED] dirty-page tracking: sin memoria para %zu páginas, pool %p sin seguir", np, mem);
+            free((void *)state); free((void *)gen);
+            r->state = NULL; r->gen = NULL; r->cap = 0; atomic_store(&r->watch, NULL);
+            if (slot < g_free_hint) g_free_hint = slot;
+            atomic_fetch_sub(&g_live, 1);
+            atomic_fetch_add(&g_range_epoch, 1);   /* la época quedaba impar para siempre: la siguiente registración mutaba con época par y la caché validaba contra un registro a medias */
+            pthread_mutex_unlock(&g_slot_mu); return;
+        }
         atomic_store(&r->watch, NULL);   // sized for the old cap
         r->cap = np;
     } else {
@@ -846,9 +875,23 @@ static void open_range_cb(int slot, range_t *r, void *ctx) {
         if (st == PG_BUSY) busy_wait(r, i);   // another thread's unprotect: it finishes without taking g_slot_mu or waiting for another page
     }
 }
+static _Atomic uintptr_t g_open_owner;   // hilo que tiene g_slot_mu por un open sin close
+static int g_open_depth;                 // bajo g_slot_mu (o del dueño anidado)
 void nvn_dirty_open(const void *addr, size_t len) {
-    pthread_mutex_lock(&g_slot_mu);
-    g_nopen = 0;
+    /* Anidado en el mismo hilo (hold del decodificador + pool_buf, o
+     * dos buffers seguidos): el segundo open caía en el mutex no
+     * recursivo y colgaba el hilo. Con dueño+profundidad, el open
+     * interior añade sus páginas y solo el close exterior
+     * reprotege. */
+    int anidado = atomic_load_explicit(&g_open_owner, memory_order_acquire)
+                      == (uintptr_t)pthread_self();
+    if (!anidado) {
+        pthread_mutex_lock(&g_slot_mu);
+        atomic_store_explicit(&g_open_owner, (uintptr_t)pthread_self(),
+                              memory_order_release);
+        g_nopen = 0;
+    }
+    g_open_depth++;
     uintptr_t a = (uintptr_t)addr, e = a + len;
     // Every range's protected pages are hashed and taken before any page is opened, so each hash is of a read-only page: adjacent pools share their first / last host page, and opening one
     // range's pages before hashing the next let a write to the shared page into that range's first hash, which then matched at the close (the write missed; t_dirty_race open_shared_page).
@@ -866,6 +909,15 @@ void nvn_dirty_open(const void *addr, size_t len) {
     atomic_fetch_add(&g_opened, g_nopen);
 }
 void nvn_dirty_close(void) {
+    if (atomic_load_explicit(&g_open_owner, memory_order_acquire)
+            != (uintptr_t)pthread_self() || g_open_depth <= 0) {
+        /* Close sin open (o de otro hilo): desbloquear un mutex que
+         * no se tiene es UB y dejaba g_slot_mu libre con páginas
+         * abiertas de otro. */
+        LOG("[RED] dirty-page tracking: close sin open en este hilo, ignorado");
+        return;
+    }
+    if (--g_open_depth > 0) return;   /* close interior: sigue abierto */
     size_t changed = 0;
     if (g_nopen) atomic_fetch_add(&g_prot_begun, 1);
     for (size_t j = 0; j < g_nopen; ) {
@@ -881,9 +933,10 @@ void nvn_dirty_close(void) {
     if (g_nopen) atomic_fetch_add(&g_prot_done, 1);
     atomic_fetch_add(&g_open_changed, changed);
     g_nopen = 0;
+    atomic_store_explicit(&g_open_owner, 0, memory_order_release);
     pthread_mutex_unlock(&g_slot_mu);
 }
-void nvn_dirty_open_stats(uint64_t *opened, uint64_t *changed) { *opened = atomic_load(&g_opened); *changed = atomic_load(&g_open_changed); }
+void nvn_dirty_open_stats(uint64_t *opened, uint64_t *changed) { if (opened) *opened = atomic_load(&g_opened); if (changed) *changed = atomic_load(&g_open_changed); }
 // Lock-free: pin the live range containing cur that extends furthest toward end
 // (or immediately covers all of [cur, end)).
 static range_t *pin_prefix(uintptr_t cur, uintptr_t end) {
@@ -957,7 +1010,14 @@ int nvn_dirty_tracked(const void *addr, size_t len) {
 const void *nvn_dirty_span(const void *addr, size_t len) { return len ? find_span((uintptr_t)addr, len) : NULL; }
 static void mark_watch_locked(range_t *r, uintptr_t p, uintptr_t q, uint8_t bits) {
     _Atomic uint8_t *w = atomic_load(&r->watch);
-    if (!w) { w = calloc(r->cap, 1); atomic_store_explicit(&r->watch, w, memory_order_release); }
+    if (!w) {
+        w = calloc(r->cap, 1);
+        /* Sin watch, sparse/shadow nunca se invalidaban (textura
+         * rancia en silencio): como el resto de asignaciones de
+         * este módulo, es die, no un hueco mudo. */
+        if (!w) die("dirty-page tracking: out of memory for %zu watch bytes", r->cap);
+        atomic_store_explicit(&r->watch, w, memory_order_release);
+    }
     if (w) for (uintptr_t i = p; i <= q; i++) atomic_fetch_or_explicit(&w[i], bits, memory_order_release);
 }
 // Set read-only over [lo, hi) within r (caller holds g_slot_mu): mark the pages BUSY first and mark them PROT only after mprotect has landed (for the order and the invariant see the state notes at the top of the file)
@@ -1036,7 +1096,8 @@ static void protect_span(const void *addr, size_t len, uint8_t watch) {
     // never read an unstamped sibling range.
     uintptr_t a_pg = a & ~(g_pg - 1), last_pg = (end - 1) & ~(g_pg - 1);
     size_t nov = 0;
-    va_for_each_overlap_locked(a_pg, last_pg + g_pg, collect_ov_cb, &nov);
+    /* last_pg+g_pg envolvía junto al máximo de direcciones y no se protegía nada. */
+    va_for_each_overlap_locked(a_pg, last_pg > UINTPTR_MAX - g_pg ? UINTPTR_MAX : last_pg + g_pg, collect_ov_cb, &nov);
     if (nov == 0) { pthread_mutex_unlock(&g_slot_mu); return; }
     if (nov == 1) {
         uintptr_t lo = a > rb(g_ov[0]) ? a : rb(g_ov[0]), hi = end < re(g_ov[0]) ? end : re(g_ov[0]);
@@ -1169,6 +1230,7 @@ static int range_dirty(range_t *r, uintptr_t lo, uintptr_t hi, uint64_t stamp) {
     return 0;
 }
 int nvn_dirty_since_cached(const void **span, const void *addr, size_t len, uint64_t stamp) {
+    if (!span) { const void *tmp = NULL; return nvn_dirty_since_cached(&tmp, addr, len, stamp); }
     if (!len) return 0;
     uintptr_t a = (uintptr_t)addr, end = a + len;
     if (end < a) return 1;
@@ -1199,7 +1261,10 @@ int nvn_dirty_since(const void *addr, size_t len, uint64_t stamp) { return nvn_d
 // the page's generation). nvn_mtl.m's DM_NVN_REUPLOADS line counts with no exception
 size_t nvn_dirty_since_except(const void *span, const void *addr, size_t len, uint64_t stamp, const uintptr_t (*ex)[2], int nex, uintptr_t *first) {
     if (!len) return 0;
-    uintptr_t a = (uintptr_t)addr; range_t *r = pin_span((range_t *)span, a, len);
+    if (nex > 0 && !ex) return SIZE_MAX;
+    uintptr_t a = (uintptr_t)addr;
+    if (a + len < a) return SIZE_MAX;   /* q envolvía y devolvía 0: limpio falso */
+    range_t *r = pin_span((range_t *)span, a, len);
     if (!r) return SIZE_MAX;
     uintptr_t p = (a - rb(r)) >> g_shift, q = (a + len - 1 - rb(r)) >> g_shift; size_t n = 0; int before = stamp < atomic_load_explicit(&r->born, memory_order_relaxed);   // every page counts (born)
     if (!before && stamp >= atomic_load_explicit(&r->max_gen, memory_order_acquire)) { unpin(r); return 0; }
@@ -1218,6 +1283,7 @@ size_t nvn_dirty_since_except(const void *span, const void *addr, size_t len, ui
 // protected that the kernel has writable lost its protection behind the tracker (a map or protection call over a neighbour's 4 KB page in the same 16 KB host page); one the
 // kernel has read-only with a generation no newer than the stamp was changed by a writer that does not fault (the GPU, or another mapping of the same memory)
 void nvn_dirty_describe(const void *addr, const void *span, char *out, size_t n) {
+    if (!out) return;
     static const char *const st[] = {"none", "prot", "busy", "open"};
     uintptr_t a = (uintptr_t)addr; int k = atomic_load(&g_nr); size_t o = 0; int found = 0;
     if (!n) return;
@@ -1235,6 +1301,7 @@ void nvn_dirty_describe(const void *addr, const void *span, char *out, size_t n)
     if (!found && o < n) { int w = snprintf(out + o, n - o, "no live range"); if (w > 0) o += (size_t)w; }
     vm_address_t va = a & ~(g_pg - 1); vm_size_t vs = 0; vm_region_basic_info_data_64_t bi; mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64; mach_port_t obj = MACH_PORT_NULL;
     kern_return_t kr = vm_region_64(mach_task_self(), &va, &vs, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&bi, &cnt, &obj);
+    if (obj != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), obj);
     if (o < n) {
         if (kr != KERN_SUCCESS || va > (a & ~(g_pg - 1))) snprintf(out + o, n - o, "; kernel: not mapped");
         else snprintf(out + o, n - o, "; kernel: %s%s%s%s", bi.protection & VM_PROT_READ ? "r" : "-", bi.protection & VM_PROT_WRITE ? "w" : "-", bi.shared ? " shared" : "",
@@ -1244,10 +1311,15 @@ void nvn_dirty_describe(const void *addr, const void *span, char *out, size_t n)
 void nvn_dirty_slot_stats(int *live, int *used_slots, uint64_t *adds_total) {
     int n = atomic_load(&g_nr), active = 0;
     for (int i = 0; i < n; i++) active += live_at(i) != 0;
-    *live = active; *used_slots = n; *adds_total = atomic_load(&g_adds_total);
+    if (live) *live = active; if (used_slots) *used_slots = n; if (adds_total) *adds_total = atomic_load(&g_adds_total);
 }
-void nvn_dirty_stats(uint64_t *faults, uint64_t *preps) { *faults = atomic_load(&g_faults); *preps = atomic_load(&g_preps); }
+void nvn_dirty_stats(uint64_t *faults, uint64_t *preps) { if (faults) *faults = atomic_load(&g_faults); if (preps) *preps = atomic_load(&g_preps); }
+static mach_timebase_info_data_t g_mp_tb;
+static void mp_tb_init(void) { mach_timebase_info(&g_mp_tb); }
 void nvn_dirty_mp_stats(uint64_t *calls, uint64_t *pages, uint64_t *ns) {
-    static mach_timebase_info_data_t tb; if (!tb.denom) mach_timebase_info(&tb);
-    *calls = atomic_load(&g_mp_calls); *pages = atomic_load(&g_mp_pages); *ns = atomic_load(&g_mp_ticks) * tb.numer / tb.denom;
+    static pthread_once_t once = PTHREAD_ONCE_INIT;   /* la estática pelada era una carrera entre hilos de stats */
+    pthread_once(&once, mp_tb_init);
+    if (calls) *calls = atomic_load(&g_mp_calls);
+    if (pages) *pages = atomic_load(&g_mp_pages);
+    if (ns) *ns = g_mp_tb.denom ? atomic_load(&g_mp_ticks) * g_mp_tb.numer / g_mp_tb.denom : 0;
 }

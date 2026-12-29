@@ -8,6 +8,7 @@
 #include <unistd.h>
 #include <limits.h>
 #include "hle.h"
+#include "bounded_row.h"   // r29: pack tables read in bounded rows, never getline-allocated whole
 
 module_t *g_mod;
 int g_nmod;
@@ -25,26 +26,101 @@ void gate_register(uint64_t ret_addr, const char *kind, int arg, uint64_t orig);
 static void tsd_check(void) { plat_slot_check(*(uint64_t *)(g_mod[0].base + g_mod[0].key_page_off + g_mod[0].key_idx[KEY_K18] * 8)); }
 
 static void build_symhash(module_t *m);
+// r24: every offset the module's own tables name is checked against the
+// image before it becomes a pointer. parse_dynamic used to trust MOD0,
+// the dynamic array, DT_SYMTAB/DT_STRTAB and every st_name: one malformed
+// module (a torn pack, an NRO the game hands over) read host memory in
+// strcmp instead of stopping the start with a reason.
+static const char *sym_name(module_t *m, const Elf64_Sym *sym) {
+    if (!m->strtab || sym->st_name >= m->strtab_size ||
+        !memchr(m->strtab + sym->st_name, 0, (size_t)(m->strtab_size - sym->st_name)))
+        die("%s: symbol name at strtab+%u is outside the string table (%#llx bytes)",
+            m->name, sym->st_name, (unsigned long long)m->strtab_size);
+    return m->strtab + sym->st_name;
+}
 static void parse_dynamic(module_t *m) {
-    uint32_t mod0 = *(uint32_t *)(m->base + 4);
-    if (memcmp(m->base + mod0, "MOD0", 4)) die("%s: no MOD0", m->name);
-    m->dyn = (const Elf64_Dyn *)(m->base + mod0 + *(int32_t *)(m->base + mod0 + 4));
-    for (const Elf64_Dyn *d = m->dyn; d->d_tag; d++) switch (d->d_tag) {
-        case DT_SYMTAB: m->symtab = (const Elf64_Sym *)(m->base + d->d_un.d_ptr); break;
-        case DT_STRTAB: m->strtab = (const char *)(m->base + d->d_un.d_ptr); break;
-        case DT_INIT: m->init = d->d_un.d_ptr; break;
-        case DT_FINI: m->fini = d->d_un.d_ptr; break;
-        case DT_INIT_ARRAY: m->init_array = d->d_un.d_ptr; break;
-        case DT_INIT_ARRAYSZ: m->init_arraysz = d->d_un.d_val; break;
+    if (m->size < 8) die("%s: image too small for MOD0", m->name);
+    uint32_t mod0;
+    memcpy(&mod0, m->base + 4, sizeof mod0);
+    if ((mod0 & 3) || mod0 > m->size || m->size - mod0 < 8 ||
+        memcmp(m->base + mod0, "MOD0", 4))
+        die("%s: no MOD0 inside the module", m->name);
+    int32_t dyn_rel;
+    memcpy(&dyn_rel, m->base + mod0 + 4, sizeof dyn_rel);
+    int64_t dyn_off = (int64_t)mod0 + dyn_rel;
+    if (dyn_off < 0 || (dyn_off & 7) || (uint64_t)dyn_off > m->size ||
+        m->size - (uint64_t)dyn_off < sizeof(Elf64_Dyn))
+        die("%s: dynamic table at %#llx is outside the module (%#zx bytes)",
+            m->name, (unsigned long long)dyn_off, m->size);
+    m->dyn = (const Elf64_Dyn *)(m->base + dyn_off);
+    uint64_t symtab = 0, strtab = 0, strsz = 0, syment = 0;
+    int have_symtab = 0, have_strtab = 0, have_strsz = 0, terminated = 0;
+    /* r27: the singleton tags were last-wins: a torn dynamic table
+     * naming DT_SYMTAB/DT_INIT_ARRAY twice took the second pair in
+     * silence, and DT_INIT_ARRAY=0 with a size passed the range test
+     * below (0 is not > size), so DM_MOD_INIT_ARRAY=1 read the module
+     * header as function pointers and called them. */
+    int have_syment = 0, have_init = 0, have_fini = 0, have_init_array = 0, have_init_arraysz = 0;
+    uint64_t max_dyn = (m->size - (uint64_t)dyn_off) / sizeof(Elf64_Dyn);
+    for (uint64_t i = 0; i < max_dyn; i++) {
+        const Elf64_Dyn *d = &m->dyn[i];
+        if (!d->d_tag) { terminated = 1; break; }
+        switch (d->d_tag) {
+            case DT_SYMTAB: if (have_symtab) die("%s: DT_SYMTAB appears twice", m->name); symtab = d->d_un.d_ptr; have_symtab = 1; break;
+            case DT_STRTAB: if (have_strtab) die("%s: DT_STRTAB appears twice", m->name); strtab = d->d_un.d_ptr; have_strtab = 1; break;
+            case DT_STRSZ: if (have_strsz) die("%s: DT_STRSZ appears twice", m->name); strsz = d->d_un.d_val; have_strsz = 1; break;
+            case DT_SYMENT: if (have_syment) die("%s: DT_SYMENT appears twice", m->name); syment = d->d_un.d_val; have_syment = 1; break;
+            case DT_INIT: if (have_init) die("%s: DT_INIT appears twice", m->name); m->init = d->d_un.d_ptr; have_init = 1; break;
+            case DT_FINI: if (have_fini) die("%s: DT_FINI appears twice", m->name); m->fini = d->d_un.d_ptr; have_fini = 1; break;
+            case DT_INIT_ARRAY: if (have_init_array) die("%s: DT_INIT_ARRAY appears twice", m->name); m->init_array = d->d_un.d_ptr; have_init_array = 1; break;
+            case DT_INIT_ARRAYSZ: if (have_init_arraysz) die("%s: DT_INIT_ARRAYSZ appears twice", m->name); m->init_arraysz = d->d_un.d_val; have_init_arraysz = 1; break;
+        }
     }
-    m->nsym = (unsigned)(((const uint8_t *)m->strtab - (const uint8_t *)m->symtab) / sizeof(Elf64_Sym));
+    if (!terminated) die("%s: dynamic table has no DT_NULL inside the module", m->name);
+    if (!have_symtab || !have_strtab)
+        die("%s: dynamic table lacks DT_SYMTAB or DT_STRTAB", m->name);
+    if (syment && syment != sizeof(Elf64_Sym))
+        die("%s: DT_SYMENT is %llu, not %zu", m->name,
+            (unsigned long long)syment, sizeof(Elf64_Sym));
+    /* r29: DT_SYMTAB=0 passed (0 is inside the image): the module
+     * header was read as the symbol table. 0 is no table, as with
+     * DT_INIT_ARRAY=0 in r27. */
+    if (!symtab || (symtab & 7) || symtab >= m->size || strtab >= m->size || strtab <= symtab)
+        die("%s: symbol/string tables at %#llx/%#llx are outside the module (%#zx bytes)",
+            m->name, (unsigned long long)symtab, (unsigned long long)strtab, m->size);
+    if ((strtab - symtab) % sizeof(Elf64_Sym))
+        die("%s: symbol table size %#llx is not a whole number of symbols",
+            m->name, (unsigned long long)(strtab - symtab));
+    uint64_t nsym = (strtab - symtab) / sizeof(Elf64_Sym);
+    if (!nsym || nsym > 0xffffffffULL)
+        die("%s: symbol count %llu is not usable", m->name, (unsigned long long)nsym);
+    if (have_strsz) {
+        if (!strsz || strsz > m->size - strtab)
+            die("%s: DT_STRSZ %#llx runs outside the module", m->name,
+                (unsigned long long)strsz);
+    } else strsz = m->size - strtab;
+    m->symtab = (const Elf64_Sym *)(m->base + symtab);
+    m->strtab = (const char *)(m->base + strtab);
+    m->strtab_size = strsz;
+    if (m->strtab[0] || m->strtab[strsz - 1])
+        die("%s: string table is not NUL-bracketed", m->name);
+    if ((m->init && m->init >= m->size) || (m->fini && m->fini >= m->size) ||
+        (m->init_array && (m->init_array > m->size ||
+                           m->init_arraysz > m->size - m->init_array)))
+        die("%s: DT_INIT/DT_FINI/DT_INIT_ARRAY outside the module", m->name);
+    if ((have_init_arraysz && m->init_arraysz && !have_init_array) ||
+        (have_init_array && !m->init_array && m->init_arraysz) ||
+        (m->init_array & 7) || (m->init_arraysz & 7))
+        die("%s: DT_INIT_ARRAY %#llx with DT_INIT_ARRAYSZ %#llx is not a whole array inside the module",
+            m->name, (unsigned long long)m->init_array, (unsigned long long)m->init_arraysz);
+    m->nsym = (unsigned)nsym;
     build_symhash(m);
 }
 
 static void *module_sym_linear(module_t *m, const char *name) {
     for (unsigned i = 1; i < m->nsym; i++) {
         const Elf64_Sym *s = &m->symtab[i];
-        if (s->st_shndx && !strcmp(m->strtab + s->st_name, name)) return m->base + s->st_value;
+        if (s->st_shndx && !strcmp(sym_name(m, s), name)) return m->base + s->st_value;
     }
     return NULL;
 }
@@ -52,14 +128,17 @@ static void *module_sym_linear(module_t *m, const char *name) {
 // Of the 91–99 ms of ① host loading, relocation + forced take-over took 77–86 ms, mainly because every by-name relocation scanned the symbol tables of two modules linearly
 static uint32_t sym_hash(const char *s) { uint32_t h = 2166136261u; while (*s) h = (h ^ (uint8_t)*s++) * 16777619u; return h; }
 static void build_symhash(module_t *m) {
-    unsigned cap = 16; while (cap < m->nsym * 2) cap <<= 1;
-    m->symh = calloc(cap, sizeof *m->symh); m->symh_mask = cap - 1;
+    uint64_t cap = 16; while (cap < (uint64_t)m->nsym * 2) cap <<= 1;
+    if (cap > 0xffffffffULL) die("%s: too many symbols to hash", m->name);
+    m->symh = calloc((size_t)cap, sizeof *m->symh);
+    if (!m->symh) die("%s: symbol hash allocation", m->name);
+    m->symh_mask = (unsigned)cap - 1;
     for (unsigned i = 1; i < m->nsym; i++) {
         const Elf64_Sym *s = &m->symtab[i]; if (!s->st_shndx) continue;
-        const char *nm = m->strtab + s->st_name;
+        const char *nm = sym_name(m, s);
         for (unsigned j = sym_hash(nm) & m->symh_mask;; j = (j + 1) & m->symh_mask) {
             if (!m->symh[j]) { m->symh[j] = i; break; }
-            if (!strcmp(m->strtab + m->symtab[m->symh[j]].st_name, nm)) break;   // The same name already exists with a smaller index: keep that one
+            if (!strcmp(sym_name(m, &m->symtab[m->symh[j]]), nm)) break;   // The same name already exists with a smaller index: keep that one
         }
     }
 }
@@ -70,9 +149,9 @@ void *module_sym(module_t *m, const char *name) {
     void *r = NULL;
     for (unsigned j = sym_hash(name) & m->symh_mask; m->symh[j]; j = (j + 1) & m->symh_mask) {
         const Elf64_Sym *s = &m->symtab[m->symh[j]];
-        if (!strcmp(m->strtab + s->st_name, name)) { r = m->base + s->st_value; break; }
+        if (!strcmp(sym_name(m, s), name)) { r = m->base + s->st_value; break; }
     }
-    static int chk = -1; if (chk < 0) chk = getenv("DM_SYMCHECK") != NULL;
+    static int chk = -1; if (chk < 0) { const char *e = getenv("DM_SYMCHECK"); chk = e && *e && strcmp(e, "0"); }   /* r21: =0 apaga */
     if (chk) { void *l = module_sym_linear(m, name); g_symchk_n++; nq = g_symchk_n;
                if (l != r) { g_symchk_bad++; LOG("[RED] DM_SYMCHECK: %s in %s hash %p ≠ linear %p", name, m->name, r, l); } }
     return r;
@@ -112,7 +191,7 @@ int dm_game_imports(const char *prefix) {
     size_t n = strlen(prefix);
     for (int i = 0; i < g_nmod; i++) if (g_mod[i].nro || !strcmp(g_mod[i].name, "main")) {
         module_t *m = &g_mod[i];
-        for (unsigned k = 1; k < m->nsym; k++) if (!m->symtab[k].st_shndx && !strncmp(m->strtab + m->symtab[k].st_name, prefix, n)) return 1;
+        for (unsigned k = 1; k < m->nsym; k++) if (!m->symtab[k].st_shndx && !strncmp(sym_name(m, &m->symtab[k]), prefix, n)) return 1;
     }
     return 0;
 }
@@ -181,6 +260,12 @@ static void nvn2_find_switch(void) {
                 if (!tb || !adr || lim <= 1 || !ldrb || !br) continue;
                 const char *ro = (const char *)g_mod[i].base + g_mod[i].ro_off, *ro_end = (const char *)g_mod[i].base + g_mod[i].key_page_off;
                 if ((const char *)tb < ro || (const char *)tb + lim >= ro_end) continue;
+                // r25: the case words are read as cases[table[item]] with
+                // a byte index: the adr target was never bounded, so a
+                // look-alike switch near the text end read host memory
+                // past the module instead of answering "no switch".
+                if ((const char *)adr < (const char *)g_mod[i].base ||
+                    (const char *)adr + 256 * 4 > (const char *)g_mod[i].base + g_mod[i].text_end) continue;
                 table = tb; cases = adr; last = (unsigned)lim; found = 1;
             }
         }
@@ -210,8 +295,11 @@ static void force_init(void) {
     unsigned long sz; g_force = (const hle_force_ent *)plat_table("swforce", &sz);
     g_nforce = g_force ? (unsigned)(sz / sizeof *g_force) : 0;
     g_force_hits = calloc(g_nforce + 1, sizeof *g_force_hits);
-    unsigned cap = 16; while (cap < g_nforce * 2) cap <<= 1;
-    g_fidx = calloc(cap, sizeof *g_fidx); g_fmask = cap - 1;
+    if (!g_force_hits) die("forced takeover hits allocation");
+    uint64_t cap64 = 16; while (cap64 < (uint64_t)g_nforce * 2) cap64 <<= 1;
+    if (cap64 > 0xffffffffULL) die("too many forced takeover entries to hash");
+    unsigned cap = (unsigned)cap64;
+    g_fidx = calloc(cap, sizeof *g_fidx); if (!g_fidx) die("forced takeover hash allocation"); g_fmask = cap - 1;
     for (unsigned i = 0; i < g_nforce; i++)   // insertion doubles as the duplicate check (a wrong list must still fail loudly, at once)
         for (unsigned j = sym_hash(g_force[i].name) & g_fmask;; j = (j + 1) & g_fmask) {
             if (!g_fidx[j]) { g_fidx[j] = i + 1; break; }
@@ -237,7 +325,7 @@ static void *force_lookup(const char *name) {
 }
 // Generic host: the list serves several games, so entries a game does not reference are only noted; with DM_FORCE_STRICT=1 it still fails loudly (for checking a mistyped list)
 static void force_check(void) {
-    unsigned unused = 0; int strict = getenv("DM_FORCE_STRICT") != NULL;
+    unsigned unused = 0; const char *se = getenv("DM_FORCE_STRICT"); int strict = se && *se && strcmp(se, "0");   /* r21: DM_FORCE_STRICT=0 no fuerza el fallo que documenta =1 */
     for (unsigned i = 0; i < g_nforce; i++)
         if (!g_force_hits[i]) { if (strict || g_flag.imports) LOG("forced takeover entry with no reference at all: %s", g_force[i].name); unused++; }
     if (unused && strict) die("forced takeover list is wrong");
@@ -250,10 +338,79 @@ static void read_layout(module_t *m, const char *dir) {
     FILE *f = fopen(path, "r");
     if (!f) die("open %s", path);
     static const char *kn[KEY_N] = {"K18", "KTLS", "KTLR", "KGATE"};
-    char line[256], key[48]; unsigned long v; unsigned seen = 0, android = 0;
-    while (fgets(line, sizeof line, f)) {
-        if (sscanf(line, "# %47s %lx", key, &v) != 2) die("%s: the output comes from an old rewriter; rewrite the modules again with packer/patch_nso.py", path);
-        if (!strcmp(key, "PATCH_OFF")) m->patch_off = strtoll(line + 2 + strlen(key), NULL, 16);   // may be negative (patch area before the base)
+    char line[256]; size_t got; int row_bad;
+    char key[128]; unsigned long v; unsigned seen = 0, android = 0;
+    /* r26: every field row was last-wins and %lx accepted a sign and
+     * trailing junk ("-1" became a huge offset, "123abc" became
+     * 0x123): a torn or mixed fixups.tsv (two builds' headers
+     * concatenated) silently took the second build's key slots and
+     * segment offsets instead of stopping. The writer emits each
+     * field once, as clean hex; anything else is not its output.
+     * BUILD_ID (a hex string) and KEY_*_IDX (value, tab, index) keep
+     * their own shapes below. */
+    static const char *const fields[] = {
+        "PATCH_OFF", "IMAGE_SIZE", "FILE_IMAGE_LEN", "BACK_OFF", "BACK_LEN",
+        "KEY_PAGE_OFF", "KEY_PAGE_SIZE", "TEXT_END", "RO_OFF", "DATA_OFF",
+        "FPS_STATE_OFF", "FPS_LIMIT_STATE_OFF", "UE_MALLOC_VT",
+        "UE_MALLOC_SLOT", "UE_MALLOC_SELF", "UE_MALLOC_SELF_PTR",
+        "UE_TLS_ALLOC", "UE_TLS_FREE", "UE3_GMALLOC_OBJ", "UE3_GMALLOC_VT",
+        "UE3_GMALLOC_CUT", "FPS_TARGET_PTR", "FPS_TARGET_FIELD",
+        "BUILD_ID", "TARGET_ANDROID",
+    };
+    unsigned seen_fields = 0;
+    while (pn_bounded_row(f, line, sizeof line, &got, &row_bad)) {
+        char tok[160];
+        /* r27: a row longer than the buffer was parsed from its
+         * prefix, and a third token was ignored: a torn row could
+         * still name a layout. The writer emits "# KEY\tvalue".
+         * r28: the row's real length, so an embedded NUL (even in
+         * the last row, at EOF) is seen, not strlen's prefix.
+         * r29: bounded_row.h: getline allocated the whole row
+         * before this check could refuse it. */
+        (void)got;
+        if (row_bad)
+            die("%s: a fixups row is longer than 255 bytes or holds a NUL: not the rewriter's output", path);
+        int used = 0;
+        if (sscanf(line, "# %127s %159s%n", key, tok, &used) != 2) die("%s: the output comes from an old rewriter; rewrite the modules again with packer/patch_nso.py", path);
+        int is_key_idx = !strncmp(key, "KEY_", 4) && strlen(key) > 8 &&
+                         !strcmp(key + strlen(key) - 4, "_IDX");
+        if (!is_key_idx)   // KEY_*_IDX keeps its tab-index shape below
+            for (const char *rest = line + used; *rest; rest++)
+                if (*rest != ' ' && *rest != '\t' && *rest != '\r' && *rest != '\n')
+                    die("%s: %s row has trailing junk (%s): not the rewriter's output", path, key, rest);
+        if (strcmp(key, "BUILD_ID") && !is_key_idx) {
+            const char *t = tok;
+            int neg = *t == '-';
+            if (neg && strcmp(key, "PATCH_OFF"))
+                die("%s: %s has a negative value (%s): not the rewriter's output", path, key, tok);
+            if (neg || *t == '+') t++;
+            /* r27: the writer emits %#x; r26's clean-hex test forgot
+             * the 0x and rejected every real fixups.tsv. */
+            if (t[0] == '0' && (t[1] == 'x' || t[1] == 'X')) t += 2;
+            if (!*t) die("%s: %s has no value", path, key);
+            for (const char *c = t; *c; c++)
+                if (!((*c >= '0' && *c <= '9') || (*c >= 'a' && *c <= 'f') ||
+                      (*c >= 'A' && *c <= 'F')))
+                    die("%s: %s value %s is not clean hex: not the rewriter's output", path, key, tok);
+            errno = 0;
+            v = strtoul(tok, NULL, 16);
+            if (errno == ERANGE) die("%s: %s value %s overflows", path, key, tok);
+        } else v = 0;
+        for (unsigned fi = 0; fi < sizeof fields / sizeof *fields; fi++)
+            if (!strcmp(key, fields[fi])) {
+                if (seen_fields & (1u << fi))
+                    die("%s: %s appears twice: a torn or mixed fixups table, rewrite the modules again", path, key);
+                seen_fields |= 1u << fi;
+            }
+        if (!strcmp(key, "PATCH_OFF")) {
+            /* r27: strtoll saturation was unchecked: a magnitude past
+             * LLONG_MAX became LLONG_MIN and only died later, if at
+             * all, as a layout mismatch. */
+            errno = 0; char *end = NULL;
+            long long pv = strtoll(tok, &end, 16);   // may be negative (patch area before the base)
+            if (errno == ERANGE || !end || *end) die("%s: PATCH_OFF value %s overflows", path, tok);
+            m->patch_off = pv;
+        }
         else if (!strcmp(key, "IMAGE_SIZE")) m->image_size = v;
         else if (!strcmp(key, "FILE_IMAGE_LEN")) m->file_image_len = v;
         else if (!strcmp(key, "BACK_OFF")) m->back_off = v;
@@ -266,7 +423,11 @@ static void read_layout(module_t *m, const char *dir) {
         else if (!strcmp(key, "FPS_STATE_OFF")) m->fps_state_off = v;
         else if (!strcmp(key, "FPS_LIMIT_STATE_OFF")) m->fps_limit_state_off = v;
         else if (!strcmp(key, "UE_MALLOC_VT")) m->ue_malloc_vt = v;
-        else if (!strcmp(key, "UE_MALLOC_SLOT")) m->ue_malloc_slot = (unsigned)v;
+        else if (!strcmp(key, "UE_MALLOC_SLOT")) {
+            /* r27: a value past 32 bits wrapped to a known slot layout. */
+            if (v > 0xffffffffUL) die("%s: UE_MALLOC_SLOT value %s overflows", path, tok);
+            m->ue_malloc_slot = (unsigned)v;
+        }
         else if (!strcmp(key, "UE_MALLOC_SELF")) m->ue_malloc_self = v;
         else if (!strcmp(key, "UE_MALLOC_SELF_PTR")) m->ue_malloc_self_ptr = v;
         else if (!strcmp(key, "UE_TLS_ALLOC")) m->ue_tls_alloc = v;
@@ -275,17 +436,43 @@ static void read_layout(module_t *m, const char *dir) {
         else if (!strcmp(key, "UE3_GMALLOC_VT")) m->ue3_gmalloc_vt = v;
         else if (!strcmp(key, "UE3_GMALLOC_CUT")) m->ue3_gmalloc_cut = v;
         else if (!strcmp(key, "FPS_TARGET_PTR")) m->fps_target_ptr = v;
-        else if (!strcmp(key, "FPS_TARGET_FIELD")) m->fps_target_field = (uint32_t)v;
+        else if (!strcmp(key, "FPS_TARGET_FIELD")) {
+            if (v > 0xffffffffUL) die("%s: FPS_TARGET_FIELD value %s overflows", path, tok);
+            m->fps_target_field = (uint32_t)v;
+        }
         else if (!strncmp(key, "UE_CVAR:", 8)) {
             if (m->n_ue_cvar == (int)(sizeof m->ue_cvar / sizeof *m->ue_cvar) || strlen(key + 8) >= sizeof m->ue_cvar[0].name) die("%s: too many Unreal console variables, or too long a name: %s", path, key);
+            for (int k = 0; k < m->n_ue_cvar; k++)
+                if (!strcmp(m->ue_cvar[k].name, key + 8)) die("%s: Unreal console variable %s appears twice: a torn or mixed fixups table", path, key + 8);
             strcpy(m->ue_cvar[m->n_ue_cvar].name, key + 8); m->ue_cvar[m->n_ue_cvar++].off = v;
         }
-        else if (!strcmp(key, "BUILD_ID")) sscanf(line, "# %*s %32s", m->build_id);
+        else if (!strcmp(key, "BUILD_ID")) {
+            size_t bl = strlen(tok);
+            if (!bl || bl > 32) die("%s: BUILD_ID is not 16 bytes of hex: %s", path, tok);
+            for (size_t i = 0; i < bl; i++)
+                if (!((tok[i] >= '0' && tok[i] <= '9') || (tok[i] >= 'a' && tok[i] <= 'f') ||
+                      (tok[i] >= 'A' && tok[i] <= 'F')))
+                    die("%s: BUILD_ID is not hex: %s", path, tok);
+            snprintf(m->build_id, sizeof m->build_id, "%s", tok);
+        }
         else if (!strcmp(key, "TARGET_ANDROID")) android = v != 0;   // patch_nso.py --target android: the slot base the rewritten code reads (plat.h "Guest thread slots")
         else for (int k = 0; k < KEY_N; k++) {
             size_t n = strlen(kn[k]);
             if (!strncmp(key, "KEY_", 4) && !strncmp(key + 4, kn[k], n) && !strcmp(key + 4 + n, "_IDX")) {
-                m->key_idx[k] = (unsigned)strtoul(strrchr(line, '\t') + 1, 0, 10); seen |= 1u << k;
+                // r25: strrchr(line, '\t') + 1 dereferenced NULL on a
+                // row without a tab, and the index was never bounded:
+                // install_key_page wrote page[key_idx] unchecked, so a
+                // torn fixups.tsv was a host write outside the key page
+                // instead of a stopped start with a reason.
+                const char *tab = strrchr(line, '\t');
+                char *end = NULL;
+                unsigned long idx = tab ? strtoul(tab + 1, &end, 10) : 0;
+                if (!tab || end == tab + 1 || idx >= 0x4000 / 8)
+                    die("%s: key slot index row is malformed or out of the key page: %s", path, line);
+                while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n') end++;
+                if (*end) die("%s: key slot index row has trailing junk: %s", path, line);
+                if (seen & (1u << k)) die("%s: %s appears twice: a torn or mixed fixups table", path, key);
+                m->key_idx[k] = (unsigned)idx; seen |= 1u << k;
             }
         }
     }
@@ -293,10 +480,20 @@ static void read_layout(module_t *m, const char *dir) {
     if ((int)android != PLAT_ANDROID) die("%s: rewritten for %s, this host runs on %s: rewrite the modules with packer/patch_nso.py%s", path, android ? "Android" : "Apple", PLAT_ANDROID ? "Android" : "Apple", PLAT_ANDROID ? " --target android" : "");
     if (!m->patch_off || m->key_page_off % 0x4000 || m->key_page_size != 0x4000 || seen != (1u << KEY_N) - 1)
         die("%s: the output comes from an old rewriter; rewrite the modules again with packer/patch_nso.py", path);
+    // r25: segment offsets the rest of the loader trusts (reloc_slot's
+    // sealed-text rounding, dm_sdk_major's ro..key scan, map_image's
+    // mprotect lengths) were never ordered or bounded: a text_end near
+    // 2^64 wrapped the rounding and unsealed the text, a ro_off past
+    // the key page made the scan length huge.
+    if (!m->key_page_off || m->text_end > m->key_page_off || m->ro_off > m->key_page_off ||
+        m->data_off > m->key_page_off || m->ro_off > m->data_off)
+        die("%s: segment offsets (text %#llx ro %#llx data %#llx key page %#llx) are not in image order", path,
+            (unsigned long long)m->text_end, (unsigned long long)m->ro_off,
+            (unsigned long long)m->data_off, (unsigned long long)m->key_page_off);
     if (m->patch_off < 0 && (!m->image_size || !m->file_image_len || m->file_image_len % 0x4000 || m->patch_off % 0x4000 || m->key_page_off + m->key_page_size > m->image_size))
         die("%s: patch area before the base, but IMAGE_SIZE / FILE_IMAGE_LEN missing or wrong", path);
     if ((m->back_off || m->back_len) && (m->patch_off >= 0 || !m->back_len || m->back_off % 0x4000 || m->back_len % 0x4000 || m->back_off < m->key_page_off + m->key_page_size
-                                         || m->back_off + m->back_len != m->image_size))
+                                         || m->back_len > m->image_size || m->back_off != m->image_size - m->back_len))   // r28: back_off + back_len wrapped to image_size
         die("%s: back patch area, but BACK_OFF / BACK_LEN missing or wrong", path);
 }
 
@@ -308,7 +505,9 @@ uint32_t *dm_fps_limit_state;   // selected host cap, separate from dm_fps_state
 static const char *g_fps_mod;   // the module holding the state page (for the log)
 static void install_fps_state(module_t *m) {
     size_t used = 0x40;
-    if (m->fps_state_off + used > m->size || m->fps_state_off < m->key_page_off + m->key_page_size) die("%s: frame step state page out of range", m->name);
+    /* r26: fps_state_off + used wrapped for an offset near 2^64 and
+     * the huge pointer was kept for dm_fps_state_apply's memcpy. */
+    if (m->fps_state_off > m->size || m->size - m->fps_state_off < used || m->fps_state_off < m->key_page_off + m->key_page_size) die("%s: frame step state page out of range", m->name);
     dm_fps_state = m->base + m->fps_state_off; g_fps_mod = m->name;
 }
 
@@ -333,7 +532,10 @@ void dm_fps_state_apply(void) {
     // Render scale of the 3D views (the stubs at Tears of the Kingdom's main+0xd5cc0, Breath of the Wild's main+0x1266880): 1.0 keeps the game's own size and dynamic resolution;
     // another factor fixes the size at that fraction (DM_RENDER_SCALE, 0.5 to 1.0). Independent of the frame step: written at target 0 too
     const char *rs = getenv("DM_RENDER_SCALE"); float sc = 1.0f;
-    if (rs) { char *end; sc = strtof(rs, &end); if (end == rs || *end || !(sc >= 0.5f && sc <= 1.0f)) { LOG("[RED] DM_RENDER_SCALE=%s: must be 0.5 to 1.0; keeping the game's size", rs); sc = 1.0f; } else LOG("%s: 3D views rendered at %.2f of the game's size (DM_RENDER_SCALE)", g_fps_mod, sc); }
+    if (rs && *rs) {   /* r21: coma decimal ("0,75", teclado en español; el catálogo lo declara text y la UI solo corrige la coma en los number) y vacío = sin escala, no un [RED] */
+        char buf[32]; snprintf(buf, sizeof buf, "%s", rs);
+        if (!strchr(buf, '.')) { char *cm = strchr(buf, ','); if (cm) *cm = '.'; }
+        char *end; sc = strtof(buf, &end); if (end == buf || *end || !(sc >= 0.5f && sc <= 1.0f)) { LOG("[RED] DM_RENDER_SCALE=%s: must be 0.5 to 1.0; keeping the game's size", rs); sc = 1.0f; } else LOG("%s: 3D views rendered at %.2f of the game's size (DM_RENDER_SCALE)", g_fps_mod, sc); }
     memcpy(dm_fps_state + 0x10, &sc, sizeof sc);
     char cap[32]; snprintf(cap, sizeof cap, ", capped at %d fps", t);
     // Report the active clock mode in the launch log.
@@ -347,7 +549,10 @@ static void install_key_page(module_t *m) {
     if (m->key_page_off + m->key_page_size > m->size) die("%s: key page out of range", m->name);
     uint64_t *page = (uint64_t *)(m->base + m->key_page_off);
     memset(page, 0, m->key_page_size);
-    for (unsigned i = 0; i < KEY_N; i++) page[m->key_idx[i]] = plat_slot_key_entry(i);
+    for (unsigned i = 0; i < KEY_N; i++) {
+        if (m->key_idx[i] >= m->key_page_size / 8) die("%s: key slot index %u out of the key page", m->name, m->key_idx[i]);
+        page[m->key_idx[i]] = plat_slot_key_entry(i);
+    }
     // Apple: an entry is pthread key × 8, and 0 means the key was never created (the game would read TSD slot 0, the pthread self pointer). Android: the entries are the slots'
     // offsets in the thread's slot block, and K18's is 0 by design. On both, two slots must not share an entry
     for (int k = 0; k < KEY_N; k++) for (int j = 0; j < k; j++) if (page[m->key_idx[k]] == page[m->key_idx[j]]) die("%s: key page entries %d and %d are both %#llx", m->name, j, k, (unsigned long long)page[m->key_idx[k]]);
@@ -363,15 +568,89 @@ static void install_key_page(module_t *m) {
     }
 }
 
+/* r27: sscanf("%lx %15s %d %lx") accepted trailing junk, truncated a
+ * long kind to a valid-looking prefix, overflowed %d, and silently
+ * skipped every malformed row -- a torn gates.tsv lost gates instead
+ * of stopping, and the first svc through one died as "unknown gate"
+ * far from the cause. The writer emits ret, kind, arg, orig, tab
+ * separated, ret/orig as %#x (negative into the patch area before
+ * the base). Parse exactly that, signed, and stop on anything else. */
+static int gate_hex(const char **pp, int64_t *out) {
+    const char *p = *pp;
+    int neg = *p == '-';
+    if (neg || *p == '+') p++;
+    if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) p += 2;
+    if (!((*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'f') || (*p >= 'A' && *p <= 'F'))) return 0;
+    uint64_t v = 0;
+    for (;; p++) {
+        unsigned d;
+        if (*p >= '0' && *p <= '9') d = (unsigned)(*p - '0');
+        else if (*p >= 'a' && *p <= 'f') d = (unsigned)(*p - 'a' + 10);
+        else if (*p >= 'A' && *p <= 'F') d = (unsigned)(*p - 'A' + 10);
+        else break;
+        if (v > (UINT64_MAX - d) / 16) return 0;
+        v = v * 16 + d;
+    }
+    if (neg) {
+        if (v > (uint64_t)INT64_MAX + 1) return 0;
+        *out = v == (uint64_t)INT64_MAX + 1 ? INT64_MIN : -(int64_t)v;
+    } else {
+        if (v > (uint64_t)INT64_MAX) return 0;
+        *out = (int64_t)v;
+    }
+    *pp = p;
+    return 1;
+}
 static void register_gates(module_t *m, const char *dir) {
-    char path[1024], line[256]; snprintf(path, sizeof path, "%s/%s.gates.tsv", dir, m->name);
+    char path[1024], line[256]; size_t got; int row_bad;
+    snprintf(path, sizeof path, "%s/%s.gates.tsv", dir, m->name);
     FILE *f = fopen(path, "r");
     int ng = 0;
     if (f) {
-        unsigned long ret, orig; char kind[16]; int arg;
-        while (fgets(line, sizeof line, f))
-            if (sscanf(line, "%lx %15s %d %lx", &ret, kind, &arg, &orig) == 4) { gate_register((uint64_t)m->base + ret, kind, arg, orig); ng++; }
-        fclose(f);
+        while (pn_bounded_row(f, line, sizeof line, &got, &row_bad)) {
+            (void)got;
+            if (row_bad)   // r28: real length; an embedded NUL's prefix parsed as the row. r29: bounded, not getline-allocated
+                die("%s: a gates row is longer than 255 bytes or holds a NUL: a torn gates table", path);
+            const char *p = line;
+            while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+            if (!*p) continue;   // a blank line names no gate
+            int64_t ret, orig;
+            char kind[16];
+            long arg;
+            int ok = gate_hex(&p, &ret);
+            if (ok && (*p != ' ' && *p != '\t')) ok = 0;
+            while (*p == ' ' || *p == '\t') p++;
+            size_t kl = 0;
+            while (p[kl] >= 'a' && p[kl] <= 'z') kl++;
+            if (!kl || kl >= sizeof kind) ok = 0;
+            else { memcpy(kind, p, kl); kind[kl] = '\0'; p += kl; }
+            if (ok && (*p != ' ' && *p != '\t')) ok = 0;
+            while (*p == ' ' || *p == '\t') p++;
+            char *end = NULL;
+            errno = 0;
+            arg = ok ? strtol(p, &end, 10) : 0;
+            if (!ok || errno == ERANGE || end == p || arg < INT32_MIN || arg > INT32_MAX) ok = 0;
+            else p = end;
+            if (ok && (*p != ' ' && *p != '\t')) ok = 0;
+            while (*p == ' ' || *p == '\t') p++;
+            if (ok && !gate_hex(&p, &orig)) ok = 0;
+            while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+            if (!ok || *p)
+                die("%s: malformed gates row (%s): a torn or mixed gates table, rewrite the modules again", path, line);
+            /* r26: ret/orig were never bounded to this module: a
+             * torn gates.tsv registered a gate at base+ret inside
+             * another module of the arena (its svc dispatched as
+             * this row's) or at a wrapped host address. The gate
+             * block lives in the text or the patch area, so the
+             * span is [patch_off, size) with patch_off signed. */
+            int64_t lo = m->patch_off < 0 ? m->patch_off : 0;
+            if (ret < lo || ret >= (int64_t)m->size ||
+                orig < lo || orig >= (int64_t)m->size)
+                die("%s: gate at %#llx (orig %#llx) is outside %s (%#zx bytes): a torn or mixed gates table", path,
+                    (unsigned long long)ret, (unsigned long long)orig, m->name, m->size);
+            gate_register((uint64_t)(m->base + ret), kind, (int)arg, (uint64_t)orig); ng++;
+        }
+            fclose(f);
     }
     LOG("%s: gates %d patch_off %#llx keys %lu/%lu/%lu/%lu", m->name, ng, m->patch_off, (unsigned long)(plat_slot_key_entry(KEY_K18) / 8),
         (unsigned long)(plat_slot_key_entry(KEY_KTLS) / 8), (unsigned long)(plat_slot_key_entry(KEY_KTLR) / 8), (unsigned long)(plat_slot_key_entry(KEY_KGATE) / 8));
@@ -380,14 +659,52 @@ static void register_gates(module_t *m, const char *dir) {
 // DT_RELR (from SDK 20; all three modules of The Legend of Zelda: Breath of the Wild 1.9.0 have it): a compact table of relative relocations with the addend in the slot (*slot += base).
 // Each 8-byte entry: even = a new start offset (relocate it, the pointer moves to the next slot); odd = a bitmap whose bits 1-63 stand for the 63 slots after the pointer, which then moves on by 63 slots.
 // Without it main's GOT and vtables hold module offsets (main's RELA keeps only symbol relocations)
+// r23: a relocation slot must lie inside the module image. The tables come
+// from the game's own files (and, for NROs, from images the game hands over),
+// and relocate()/relr_apply() wrote through base + r_offset unchecked: one
+// malformed offset was a host write at an arbitrary address instead of a
+// stopped start with a reason.
+static uint64_t *reloc_slot(module_t *m, uint64_t off, const char *what) {
+    if (off > m->size || m->size - off < 8 || (off & 7))
+        die("%s: %s slot at %#llx is outside the module (%#llx bytes)", m->name, what,
+            (unsigned long long)off, (unsigned long long)m->size);
+    // r24: a slot in a sealed area (text rounded up to its 16 KiB page,
+    // the key page, the patch/back patch areas: map_image) crashed with
+    // SIGSEGV on the write instead of stopping with a reason. Ro/data
+    // between them stays writable, as map_image leaves it.
+    uint64_t rx = (m->text_end + 0x3fff) & ~0x3fffULL;
+    int sealed = off < rx ||
+        (m->key_page_size && off >= m->key_page_off &&
+         off < m->key_page_off + m->key_page_size) ||
+        (m->patch_off > 0 && off >= ((uint64_t)m->patch_off & ~0x3fffULL)) ||
+        (m->back_len && off >= m->back_off && off < m->back_off + m->back_len);
+    if (sealed)
+        die("%s: %s slot at %#llx is in a sealed code/key area, not writable data",
+            m->name, what, (unsigned long long)off);
+    return (uint64_t *)(m->base + off);
+}
 static unsigned relr_apply(module_t *m, uint64_t relr, uint64_t relrsz, uint64_t delta) {
-    const uint64_t *e = (const uint64_t *)(m->base + relr); uint64_t *where = NULL; unsigned n = 0;
+    if (relr > m->size || relrsz > m->size - relr || (relrsz & 7) || (relr & 7))
+        die("%s: DT_RELR table at %#llx+%#llx is outside the module (%#llx bytes)", m->name,
+            (unsigned long long)relr, (unsigned long long)relrsz, (unsigned long long)m->size);
+    const uint64_t *e = (const uint64_t *)(m->base + relr);
+    uint64_t at = 0; int have_at = 0; unsigned n = 0;
     for (uint64_t i = 0; i < relrsz / 8; i++) {
         uint64_t v = e[i];
-        if (!(v & 1)) { where = (uint64_t *)(m->base + v); *where++ += delta; n++; continue; }
-        if (!where) die("%s: DT_RELR bitmap entry with no start before it", m->name);
-        for (unsigned b = 0; (v >>= 1); b++) if (v & 1) { where[b] += delta; n++; }
-        where += 63;
+        if (!(v & 1)) {
+            *reloc_slot(m, v, "DT_RELR") += delta; n++;
+            if (v > UINT64_MAX - 8) die("%s: DT_RELR cursor overflow", m->name);
+            at = v + 8; have_at = 1; continue;
+        }
+        if (!have_at) die("%s: DT_RELR bitmap entry with no start before it", m->name);
+        for (unsigned b = 0; b < 63; b++)
+            if (v & (1ULL << (b + 1))) {
+                if (at > UINT64_MAX - (uint64_t)b * 8)
+                    die("%s: DT_RELR bitmap cursor overflow", m->name);
+                *reloc_slot(m, at + (uint64_t)b * 8, "DT_RELR bitmap") += delta; n++;
+            }
+        if (at > UINT64_MAX - 63 * 8) die("%s: DT_RELR cursor overflow", m->name);
+        at += 63 * 8;
     }
     return n;
 }
@@ -403,30 +720,30 @@ static int sdk_libopus_table(module_t *m, const Elf64_Sym *s, uint64_t self) {
     if (has_libopus < 0) has_libopus = module_sym(m, "nncodecLibopus_opus_decode") != NULL;
     int object = (s->st_info & 0xf) == 1;   // STT_OBJECT
     int read_only = self >= (uint64_t)m->base + m->ro_off && self < (uint64_t)m->base + m->data_off;
-    if (!has_libopus || !object || !read_only || m->strtab[s->st_name] == '_') return 0;   // '_': C++ names (vtables, typeinfo) keep Horizon's binding
+    if (!has_libopus || !object || !read_only || sym_name(m, s)[0] == '_') return 0;   // '_': C++ names (vtables, typeinfo) keep Horizon's binding
     static int logged;
-    if (!logged++) LOG("sdk: libopus tables (%s, ...) bind to the sdk's own copy (its software OpusDecoder stands in for the hardware decoder)", m->strtab + s->st_name);
+    if (!logged++) LOG("sdk: libopus tables (%s, ...) bind to the sdk's own copy (its software OpusDecoder stands in for the hardware decoder)", sym_name(m, s));
     return 1;
 }
 
 // The address a symbol relocation of module m binds to, as Horizon's rtld would with the modules loaded now (forced take-over, then the loaded modules in load order, then HLE / stub).
 // *other: the module's own definition was taken over by an earlier module's; *weak0: an undefined weak symbol nothing defines, bound to 0
 static uint64_t bind_sym(module_t *m, const Elf64_Sym *s, int *other, int *weak0) {
-    uint64_t v = (uint64_t)force_lookup(m->strtab + s->st_name);
+    uint64_t v = (uint64_t)force_lookup(sym_name(m, s));
     *other = *weak0 = 0;
     // Symbols the module defines itself are also looked up globally in load order (the ELF default; Horizon's rtld does the same): the definition of an earlier-loaded module overrides a later one; only local / non-default visibility binds to itself.
     // Engage's main defines its own operator new / delete (Unity's memory manager) and sdk has a copy too (forwarding to malloc / free): previously sdk bound its own delete,
     // so blocks from main's new were freed by sdk's libc++ string code into the SDK heap, and CentralHeap::Free reported NotNMallocPtr
     if (!v && s->st_shndx) {
         uint64_t self = (uint64_t)m->base + s->st_value;
-        v = ELF64_ST_BIND(s->st_info) == STB_LOCAL || ELF64_ST_VISIBILITY(s->st_other) != STV_DEFAULT ? self : resolve_sym(m, m->strtab + s->st_name);
+        v = ELF64_ST_BIND(s->st_info) == STB_LOCAL || ELF64_ST_VISIBILITY(s->st_other) != STV_DEFAULT ? self : resolve_sym(m, sym_name(m, s));
         if (!v) v = self;
         if (v != self && sdk_libopus_table(m, s, self)) v = self;
         *other = v != self;
     }
     // An undefined weak symbol that no module defines and the host does not implement is 0, as Horizon's rtld binds it: the code tests its address before calling it.
     // Octopath Traveler 0's main imports the thread_local init function _ZTHN13LowLevelTasks5FTask10ActiveTaskE weakly; a named stub made it look defined and the game called it
-    const char *nm = m->strtab + s->st_name;
+    const char *nm = sym_name(m, s);
     *weak0 = !v && !s->st_shndx && ELF64_ST_BIND(s->st_info) == STB_WEAK && !loaded_sym(nm) && !hle_implements(nm);
     if (!v && !*weak0) v = resolve_sym(m, nm);
     return v;
@@ -434,36 +751,68 @@ static uint64_t bind_sym(module_t *m, const Elf64_Sym *s, int *other, int *weak0
 
 typedef struct { const Elf64_Rela *tab[2]; uint64_t n[2]; uint64_t relr, relrsz; } relocs_t;
 static relocs_t relocs_of(const module_t *m) {
-    uint64_t rela = 0, relasz = 0, jmprel = 0, pltsz = 0; relocs_t r = {0};
+    uint64_t rela = 0, relasz = 0, jmprel = 0, pltsz = 0, relaent = 0, pltrel = 0;
+    int have_rela = 0, have_jmprel = 0, have_relr = 0;
+    /* r27: as in parse_dynamic, the singleton relocation tags were
+     * last-wins: a second DT_RELA/DT_RELASZ pair replaced the table
+     * the first named, in silence. */
+    int have_relasz = 0, have_relaent = 0, have_pltsz = 0, have_pltrel = 0, have_relrsz = 0;
+    relocs_t r = {0};
+    // m->dyn was bounded by parse_dynamic (DT_NULL inside the image).
     for (const Elf64_Dyn *d = m->dyn; d->d_tag; d++) switch (d->d_tag) {
-        case DT_RELA: rela = d->d_un.d_ptr; break;
-        case DT_RELASZ: relasz = d->d_un.d_val; break;
-        case DT_JMPREL: jmprel = d->d_un.d_ptr; break;
-        case DT_PLTRELSZ: pltsz = d->d_un.d_val; break;
-        case DT_RELR: r.relr = d->d_un.d_ptr; break;
-        case DT_RELRSZ: r.relrsz = d->d_un.d_val; break;
+        case DT_RELA: if (have_rela) die("%s: DT_RELA appears twice", m->name); rela = d->d_un.d_ptr; have_rela = 1; break;
+        case DT_RELASZ: if (have_relasz) die("%s: DT_RELASZ appears twice", m->name); relasz = d->d_un.d_val; have_relasz = 1; break;
+        case DT_RELAENT: if (have_relaent) die("%s: DT_RELAENT appears twice", m->name); relaent = d->d_un.d_val; have_relaent = 1; break;
+        case DT_JMPREL: if (have_jmprel) die("%s: DT_JMPREL appears twice", m->name); jmprel = d->d_un.d_ptr; have_jmprel = 1; break;
+        case DT_PLTRELSZ: if (have_pltsz) die("%s: DT_PLTRELSZ appears twice", m->name); pltsz = d->d_un.d_val; have_pltsz = 1; break;
+        case DT_PLTREL: if (have_pltrel) die("%s: DT_PLTREL appears twice", m->name); pltrel = d->d_un.d_val; have_pltrel = 1; break;
+        case DT_RELR: if (have_relr) die("%s: DT_RELR appears twice", m->name); r.relr = d->d_un.d_ptr; have_relr = 1; break;
+        case DT_RELRSZ: if (have_relrsz) die("%s: DT_RELRSZ appears twice", m->name); r.relrsz = d->d_un.d_val; have_relrsz = 1; break;
     }
-    r.tab[0] = (const Elf64_Rela *)(m->base + rela); r.tab[1] = (const Elf64_Rela *)(m->base + jmprel);
+    // r24: a size without its table used to read the module start as
+    // relocations; a size that is not a whole number of entries was
+    // truncated in silence. Both stop with a reason now.
+    if (relaent && relaent != sizeof(Elf64_Rela))
+        die("%s: DT_RELAENT is %llu, not %zu", m->name,
+            (unsigned long long)relaent, sizeof(Elf64_Rela));
+    if (pltrel && pltrel != DT_RELA)
+        die("%s: DT_PLTREL is %llu, not DT_RELA", m->name, (unsigned long long)pltrel);
+    /* r29: a table at 0 with a size passed the range test below (0
+     * is inside the image) and the module header was read as
+     * relocations, the DT_INIT_ARRAY=0 class of r27. */
+    if ((relasz && (!have_rela || !rela)) || (pltsz && (!have_jmprel || !jmprel)) || (r.relrsz && (!have_relr || !r.relr)))
+        die("%s: relocation size without its table", m->name);
+    if ((relasz % sizeof(Elf64_Rela)) || (pltsz % sizeof(Elf64_Rela)) || (r.relrsz & 7))
+        die("%s: relocation table size is not a whole number of entries", m->name);
+    if ((have_rela && (rela > m->size || relasz > m->size - rela || (rela & 7))) ||
+        (have_jmprel && (jmprel > m->size || pltsz > m->size - jmprel || (jmprel & 7))) ||
+        (have_relr && (r.relr > m->size || r.relrsz > m->size - r.relr || (r.relr & 7))))
+        die("%s: relocation table outside the module (%#llx bytes)", m->name, (unsigned long long)m->size);
+    r.tab[0] = have_rela ? (const Elf64_Rela *)(m->base + rela) : NULL;
+    r.tab[1] = have_jmprel ? (const Elf64_Rela *)(m->base + jmprel) : NULL;
     r.n[0] = relasz / sizeof(Elf64_Rela); r.n[1] = pltsz / sizeof(Elf64_Rela);
+    if (!have_relr) { r.relr = 0; r.relrsz = 0; }
     return r;
 }
 
 static void relocate(module_t *m) {
     relocs_t rl = relocs_of(m);
     int cnt[3] = {0}, nint = 0, nweak0 = 0;
-    unsigned nrelr = rl.relr ? relr_apply(m, rl.relr, rl.relrsz, (uint64_t)m->base) : 0;
+    unsigned nrelr = rl.relrsz ? relr_apply(m, rl.relr, rl.relrsz, (uint64_t)m->base) : 0;
     for (int t = 0; t < 2; t++)
         for (uint64_t i = 0; i < rl.n[t]; i++) {
             const Elf64_Rela *r = &rl.tab[t][i];
-            uint64_t *where = (uint64_t *)(m->base + r->r_offset);
+            uint64_t *where = reloc_slot(m, r->r_offset, "relocation");
             unsigned type = ELF64_R_TYPE(r->r_info), si = ELF64_R_SYM(r->r_info);
             if (type == R_AARCH64_RELATIVE) { *where = (uint64_t)m->base + r->r_addend; cnt[0]++; continue; }
+            if (si >= m->nsym) die("%s: relocation names symbol %u of %u", m->name, si, m->nsym);
             const Elf64_Sym *s = &m->symtab[si]; int other, weak0;
             uint64_t v = bind_sym(m, s, &other, &weak0);
-            if (other && nint++ < 8) LOG("%s: %s bound to an earlier module's definition (%s)", m->name, m->strtab + s->st_name, module_of((void *)v) ? module_of((void *)v)->name : "?");
-            if (weak0 && nweak0++ < 8) LOG("%s: undefined weak %s bound to 0", m->name, m->strtab + s->st_name);
+            if (other && nint++ < 8) LOG("%s: %s bound to an earlier module's definition (%s)", m->name, sym_name(m, s), module_of((void *)v) ? module_of((void *)v)->name : "?");
+            if (weak0 && nweak0++ < 8) LOG("%s: undefined weak %s bound to 0", m->name, sym_name(m, s));
             if (type == R_AARCH64_JUMP_SLOT) { *where = v; cnt[2]++; }
-            else { *where = v + r->r_addend; cnt[1]++; }       // ABS64 / GLOB_DAT
+            else if (type == R_AARCH64_ABS64 || type == R_AARCH64_GLOB_DAT) { *where = v + r->r_addend; cnt[1]++; }
+            else die("%s: unsupported relocation type %u for %s", m->name, type, sym_name(m, s));   // r24: TLS/IRELATIVE/COPY were written as ABS64 in silence
         }
     if (!m->nro || m->loads <= 1)
         LOG("%s: reloc relative=%d relr=%u abs/glob=%d jump=%d%s", m->name, cnt[0], nrelr, cnt[1], cnt[2], nint ? " (some bound to an earlier module's definition)" : "");
@@ -513,24 +862,69 @@ static void allocate_modules(int n, FILE *nros) {
     g_mod = calloc((size_t)n, sizeof *g_mod); g_loaded = calloc((size_t)n, sizeof *g_loaded);
     if (!g_mod || !g_loaded) die("cannot allocate %d module slots", n);
 }
+// r25: a non-hex hash in nro.tsv parsed as zeroes in silence (sscanf
+// %2hhx failing per byte), so the NRO simply never matched its image
+// and LoadModule failed with no reason naming the manifest row.
+static int hex32(const char *hex, uint8_t out[32]) {
+    for (int k = 0; k < 32; k++) {
+        unsigned v = 0;
+        for (int j = 0; j < 2; j++) {
+            char c = hex[2 * k + j];
+            v <<= 4;
+            if (c >= '0' && c <= '9') v |= (unsigned)(c - '0');
+            else if (c >= 'a' && c <= 'f') v |= (unsigned)(c - 'a' + 10);
+            else if (c >= 'A' && c <= 'F') v |= (unsigned)(c - 'A' + 10);
+            else return 0;
+        }
+        out[k] = (uint8_t)v;
+    }
+    return 1;
+}
 static void preload_nros(const char *dir, FILE *f) {
-    char path[1024], line[512]; snprintf(path, sizeof path, "%s/nro.tsv", dir);
+    char path[1024], line[512]; size_t got; int row_bad;
+    snprintf(path, sizeof path, "%s/nro.tsv", dir);
     const char *off = getenv("DM_NRO");
     if (!f) { if (!(off && !atoi(off))) g_no_nro_tsv = 1; return; }   // logged once if the game turns out to use nn::ro (nro_refused)
     int n0 = g_nmod; size_t data = 0;
-    while (fgets(line, sizeof line, f)) {
+    while (pn_bounded_row(f, line, sizeof line, &got, &row_bad)) {
+        /* r28: an embedded NUL, a row over the buffer, junk after the
+         * size, a negative size (%u wrapped it) or a name over 15
+         * chars (truncated into another module's) were all read as a
+         * valid row. A torn manifest stops, like fixups/gates.
+         * r29: bounded_row.h, not getline's whole-row allocation. */
+        (void)got;
+        if (row_bad) die("%s: torn row", path);
         if (line[0] == '#' || line[0] == '\n') continue;
-        char name[16], hex[65]; unsigned size;
-        if (sscanf(line, "%15s %64s %u", name, hex, &size) != 3 || strlen(hex) != 64) die("%s: bad row %s", path, line);
+        char name[64], hex[65], extra[2]; unsigned size; int used = 0;
+        if (sscanf(line, "%63s %64s %u %1s%n", name, hex, &size, extra, &used) < 3 || strlen(hex) != 64 ||
+            strlen(name) >= 16 || strchr(line, '-')) die("%s: bad row %s", path, line);
+        (void)used;
+        if (strcmp(name, "refused") && sscanf(line, "%*s %*s %*u %1s", extra) == 1) die("%s: bad row %s", path, line);
         if (!strcmp(name, "refused")) {   // an online SDK the pack left out (packer/nro_collect.py ONLINE_SDKS): LoadModule refuses its hash
             if (strstr(line, "(Epic Online Services SDK)")) g_eos_sdk = 1;   // the row's last column names the SDK (nro_collect.py ONLINE_SDKS)
-            if (g_nrefused < (int)(sizeof g_refused / sizeof *g_refused)) for (int k = 0; k < 32; k++) sscanf(hex + 2 * k, "%2hhx", &g_refused[g_nrefused][k]);
+            /* r29: past the 16 stored hashes the row's hash was not
+             * even checked: a torn refused row passed in silence.
+             * Validate every one; only the first 16 are kept (a
+             * refused load past them still fails as unknown). */
+            uint8_t rh[32];
+            if (!hex32(hex, rh)) die("%s: refused row hash is not hex: %s", path, line);
+            if (g_nrefused < (int)(sizeof g_refused / sizeof *g_refused))
+                memcpy(g_refused[g_nrefused], rh, 32);
             g_nrefused++; continue;
         }
         if (g_nmod >= g_mod_capacity) die("%s: NRO manifest grew while loading", path);
+        /* r29: the duplicate test ran only over the NROs: a row
+         * named main/subsdk/sdk loaded a second module under a
+         * loaded module's name (its fixups/gates tables, symbol
+         * lookups by name and the xmod table all take the first). */
+        for (int i = 0; i < g_nmod; i++) {
+            uint8_t h[32];
+            if (!strcmp(g_mod[i].name, name)) die("%s: NRO %s is already a loaded module's name", path, name);
+            if (i >= n0 && hex32(hex, h) && !memcmp(g_mod[i].sha256, h, 32)) die("%s: NRO hash listed twice (%s)", path, name);
+        }
         module_t *m = &g_mod[g_nmod];
         strlcpy(m->name, name, sizeof m->name); m->nro = 1; m->nro_size = size;
-        for (int k = 0; k < 32; k++) sscanf(hex + 2 * k, "%2hhx", &m->sha256[k]);
+        if (!hex32(hex, m->sha256)) die("%s: NRO hash is not hex: %s", path, line);
         read_layout(m, dir); map_image(m, dir); parse_dynamic(m); register_gates(m, dir);
         // The NRO header gives initialized data separately from bss. Keep only those bytes: bss is known zero before the first load, even for FFX's 925 MB static heap.
         m->pristine_len = *(const uint32_t *)(m->base + 0x34);
@@ -559,9 +953,12 @@ static unsigned rebind(module_t *k, module_t *nm, int load) {
             const Elf64_Rela *r = &rl.tab[t][i];
             unsigned type = ELF64_R_TYPE(r->r_info);
             if (type == R_AARCH64_RELATIVE) continue;
+            if (type != R_AARCH64_JUMP_SLOT && type != R_AARCH64_ABS64 && type != R_AARCH64_GLOB_DAT)
+                die("%s: unsupported relocation type %u", k->name, type);
+            if (ELF64_R_SYM(r->r_info) >= k->nsym) die("%s: relocation names symbol %u of %u", k->name, (unsigned)ELF64_R_SYM(r->r_info), k->nsym);
             const Elf64_Sym *s = &k->symtab[ELF64_R_SYM(r->r_info)];
-            uint64_t *where = (uint64_t *)(k->base + r->r_offset), add = type == R_AARCH64_JUMP_SLOT ? 0 : (uint64_t)r->r_addend, cur = *where - add;
-            if (load ? s->st_shndx || !module_sym(nm, k->strtab + s->st_name) : !(cur >= lo && cur < hi)) continue;
+            uint64_t *where = reloc_slot(k, r->r_offset, "relocation"), add = type == R_AARCH64_JUMP_SLOT ? 0 : (uint64_t)r->r_addend, cur = *where - add;
+            if (load ? s->st_shndx || !module_sym(nm, sym_name(k, s)) : !(cur >= lo && cur < hi)) continue;
             int other, weak0; uint64_t v = bind_sym(k, s, &other, &weak0);
             if (v != cur) { *where = v + add; n++; }
         }
@@ -610,27 +1007,23 @@ void nro_unload(module_t *m) {
 // Module base addresses and host ASLR differ every run, and only the values of the relocation slots change with them: copy the image and, using the same relocation table, replace every slot with an address-independent token --
 // RELATIVE → (0, addend); symbol target falls in some module → (1 + module number, offset within the module); otherwise (host forced take-over / host symbol) → (name FNV, addend); all other bytes as is.
 void loader_hash_log(void) {
-    if (!getenv("DM_LOADHASH")) return;
+    { const char *e = getenv("DM_LOADHASH"); if (!e || !*e || !strcmp(e, "0")) return; }   /* r21: =0 apaga */
     for (int k = 0; k < g_nmod; k++) {
         module_t *m = &g_mod[k];
-        uint8_t *cp = malloc(m->size); memcpy(cp, m->base, m->size);
-        uint64_t rela = 0, relasz = 0, jmprel = 0, pltsz = 0, relr = 0, relrsz = 0;
-        for (const Elf64_Dyn *d = m->dyn; d->d_tag; d++) switch (d->d_tag) {
-            case DT_RELA: rela = d->d_un.d_ptr; break; case DT_RELASZ: relasz = d->d_un.d_val; break;
-            case DT_JMPREL: jmprel = d->d_un.d_ptr; break; case DT_PLTRELSZ: pltsz = d->d_un.d_val; break;
-            case DT_RELR: relr = d->d_un.d_ptr; break; case DT_RELRSZ: relrsz = d->d_un.d_val; break;
-        }
-        // DT_RELR slots: subtracting the base makes them address-independent (done on the copy, reusing relr_apply's walk)
-        if (relr) { uint8_t *b = m->base; m->base = cp; relr_apply(m, relr, relrsz, -(uint64_t)b); m->base = b; }
-        const Elf64_Rela *tabs[2] = {(const Elf64_Rela *)(m->base + rela), (const Elf64_Rela *)(m->base + jmprel)};
-        uint64_t sizes[2] = {relasz, pltsz}; unsigned nslot = 0;
+        uint8_t *cp = malloc(m->size ? m->size : 1); if (!cp) die("%s: DM_LOADHASH copy", m->name); memcpy(cp, m->base, m->size);
+        relocs_t rl = relocs_of(m);   // r24: the same bounded tables relocate() used
+        if (rl.relrsz) { uint8_t *b = m->base; m->base = cp; relr_apply(m, rl.relr, rl.relrsz, -(uint64_t)b); m->base = b; }
+        const Elf64_Rela *tabs[2] = {rl.tab[0], rl.tab[1]};
+        uint64_t sizes[2] = {rl.n[0] * sizeof(Elf64_Rela), rl.n[1] * sizeof(Elf64_Rela)}; unsigned nslot = 0;
         for (int t = 0; t < 2; t++)
             for (uint64_t i = 0; i < sizes[t] / sizeof(Elf64_Rela); i++) {
                 const Elf64_Rela *r = &tabs[t][i]; uint64_t tok[1] = {0};
+                (void)reloc_slot(m, r->r_offset, "DM_LOADHASH relocation");
                 if (ELF64_R_TYPE(r->r_info) != R_AARCH64_RELATIVE) {
+                    if (ELF64_R_SYM(r->r_info) >= m->nsym) die("%s: relocation names symbol %u of %u", m->name, (unsigned)ELF64_R_SYM(r->r_info), m->nsym);
                     uint64_t v = *(const uint64_t *)(m->base + r->r_offset); int hit = 0;
                     for (int j = 0; j < g_nmod; j++) if (v >= (uint64_t)g_mod[j].base && v < (uint64_t)g_mod[j].base + g_mod[j].size) { tok[0] = 1 + j; hit = 1; break; }
-                    if (!hit) { const char *nm = m->strtab + m->symtab[ELF64_R_SYM(r->r_info)].st_name; uint64_t h = 0xcbf29ce484222325ull;
+                    if (!hit) { const char *nm = sym_name(m, &m->symtab[ELF64_R_SYM(r->r_info)]); uint64_t h = 0xcbf29ce484222325ull;
                                 for (; *nm; nm++) h = (h ^ (uint8_t)*nm) * 0x100000001b3ull; tok[0] = h | 1ull << 63; }
                 }
                 memcpy(cp + r->r_offset, &tok[0], 8);                // The 8 slot bytes are replaced by the token head; the token tail is appended below in slot order
@@ -640,6 +1033,7 @@ void loader_hash_log(void) {
         for (int t = 0; t < 2; t++)                                // Token tails (addend / offset) are appended in slot order, and together with the slot head uniquely determine the slot value
             for (uint64_t i = 0; i < sizes[t] / sizeof(Elf64_Rela); i++) {
                 const Elf64_Rela *r = &tabs[t][i]; uint64_t tail = (uint64_t)r->r_addend;
+                (void)reloc_slot(m, r->r_offset, "DM_LOADHASH relocation");
                 if (ELF64_R_TYPE(r->r_info) != R_AARCH64_RELATIVE) {
                     uint64_t v = *(const uint64_t *)(m->base + r->r_offset);
                     for (int j = 0; j < g_nmod; j++) if (v >= (uint64_t)g_mod[j].base && v < (uint64_t)g_mod[j].base + g_mod[j].size) { tail = v - (uint64_t)g_mod[j].base; break; }
@@ -669,19 +1063,19 @@ static void window_apply(module_t *m) {
     if (r < 0) {
         unsigned a, b; char x;
         if (own) return;
-        if (sscanf(e, "%ux%u%c", &a, &b, &x) != 2 || !a || !b) { LOG("[RED] DM_WINDOW_SIZE=%s: must be <width>x<height> or original; the size stays the game's", e); return; }
+        if (sscanf(e, "%5ux%5u%c", &a, &b, &x) != 2 || e[0] < '0' || e[0] > '9' || !a || !b) { LOG("[RED] DM_WINDOW_SIZE=%s: must be <width>x<height> or original; the size stays the game's", e); return; }
         LOG("[RED] DM_WINDOW_SIZE=%s: the profile has no window_fn row for main build %s; the window stays the game's", e, m->build_id);
         return;
     }
     unsigned w = rows[r].w, h = rows[r].h;
     if (!own) {
         unsigned a, b; char x;
-        if (sscanf(e, "%ux%u%c", &a, &b, &x) != 2 || !a || !b || a > 0xFFFF || b > 0xFFFF) LOG("[RED] DM_WINDOW_SIZE=%s: must be <width>x<height> or original; the window stays %ux%u", e, w, h);
+        if (sscanf(e, "%5ux%5u%c", &a, &b, &x) != 2 || e[0] < '0' || e[0] > '9' || !a || !b || a > 0xFFFF || b > 0xFFFF) LOG("[RED] DM_WINDOW_SIZE=%s: must be <width>x<height> or original; the window stays %ux%u", e, w, h);
         else w = a, h = b;
     }
     uint64_t fn[2] = {rows[r].wfn, rows[r].hfn}; unsigned v[2] = {w, h}, was[2];
     for (int i = 0; i < 2; i++) {
-        if (fn[i] + 8 > m->text_end) { LOG("[RED] window_fn: main+%#llx is outside main's text; the window stays the pack's", (unsigned long long)fn[i]); return; }
+        if (fn[i] > m->text_end || m->text_end - fn[i] < 8) { LOG("[RED] window_fn: main+%#llx is outside main's text; the window stays the pack's", (unsigned long long)fn[i]); return; }
         const uint32_t *p = (const uint32_t *)(m->base + fn[i]);
         if ((p[0] & 0xFFE0001Fu) != 0x52800000u || p[1] != 0xD65F03C0u) {
             LOG("[RED] window_fn: main+%#llx is %08x %08x, not movz w0,#imm; ret: the window stays the pack's", (unsigned long long)fn[i], p[0], p[1]); return;
@@ -715,12 +1109,23 @@ static void fiber_pac_apply(module_t *m) {
 }
 
 static uint8_t *slurp(const char *path, size_t *n) {
-    int fd = open(path, O_RDONLY);
+    int fd = open(path, O_RDONLY | O_NONBLOCK);   /* r95: un FIFO bloqueaba el open antes del fstat que lo rechaza */
     if (fd < 0) die("open %s", path);
-    struct stat st; fstat(fd, &st);
-    uint8_t *p = malloc(st.st_size);
-    if (read(fd, p, st.st_size) != st.st_size) die("read %s", path);
-    close(fd); *n = st.st_size; return p;
+    struct stat st;
+    /* r29: fstat/malloc were unchecked and one read() was trusted
+     * whole: a torn pack file (or an interrupted read) died as a
+     * short read at best, and malloc's failure was read into. */
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size < 0) die("stat %s", path);
+    uint8_t *p = malloc(st.st_size ? (size_t)st.st_size : 1);
+    if (!p) die("%s: %lld bytes do not fit in memory", path, (long long)st.st_size);
+    size_t done = 0;
+    while (done < (size_t)st.st_size) {
+        ssize_t k = read(fd, p + done, (size_t)st.st_size - done);
+        if (k < 0 && errno == EINTR) continue;
+        if (k <= 0) die("read %s", path);
+        done += (size_t)k;
+    }
+    close(fd); *n = (size_t)st.st_size; return p;
 }
 
 // Pointer authentication, host side. Switch 2 modules return through RETAA/RETAB
@@ -827,7 +1232,15 @@ static size_t module_span(module_t *m, const char *dir) {   // what map_image ma
 }
 static void arena_reserve(module_t *mods, int n, const char *dir) {
     const char *e = getenv("DM_MODULE_ARENA"); if (e && !strcmp(e, "0")) { if (g_hook_pack) { g_hook_pack = 0; LOG("[RED] DM_MODULE_ARENA=0: no shared module memory, the hook module's hooks do not take effect"); } return; }   // the hook-pack part
-    size_t total = 0; for (int i = 0; i < n; i++) total += module_span(&mods[i], dir);
+    size_t total = 0;
+    for (int i = 0; i < n; i++) {
+        size_t span = module_span(&mods[i], dir);
+        /* r29: the sum (and total + ARENA_TAIL below) wrapped for a
+         * torn layout naming a near-SIZE_MAX image: a small arena
+         * was reserved and every module then died fitting into it. */
+        if (span > SIZE_MAX - ARENA_TAIL - total) { LOG("[RED] module arena size overflows: modules mapped apart"); return; }
+        total += span;
+    }
     // 1 MiB more after the last module, for a companion's helper code (dm_module_arena_tail): with the modules back to back and other mappings
     // on both sides of the arena, no other page within a branch's reach of main is free (Pokemon Sword: main first, three modules after it)
     // a run with a hook module: the arena is a memfd, so code can get a second, writable view (svcMapProcessMemory), and the stand-in rtld comes first
@@ -948,6 +1361,7 @@ static void map_image(module_t *m, const char *dir) {
     uint64_t rx = (m->text_end + 0x3FFF) & ~0x3FFFull;
     if (mprotect(m->base, rx, PROT_READ | PROT_EXEC)) die("%s mprotect text", m->name);
     uint64_t po = m->patch_off & ~0x3FFFull;
+    if (po > m->size) die("%s: patch area at %#llx is outside the %#zx-byte image", m->name, (unsigned long long)po, m->size);
     if (mprotect(m->base + po, m->size - po, PROT_READ | PROT_EXEC)) die("%s mprotect patch", m->name);
     fpslocker_seal(m);
 }
@@ -1095,7 +1509,7 @@ void load_modules(const char *dir, const char **names, int n) {
     force_check();
     preload_nros(dir, nros);   // mapped now, relocated when the game loads them (hle_ro.c)
     { void hlecount_seal(void); hlecount_seal(); }   // DM_HLECOUNT: relocation done, seal the counting stub pages as read-only executable
-    if (getenv("DM_SYMCHECK")) LOG("DM_SYMCHECK: %lu symbol lookups at load time, hash and linear disagree %lu", g_symchk_n, g_symchk_bad);
+    { const char *e = getenv("DM_SYMCHECK"); if (e && *e && strcmp(e, "0")) LOG("DM_SYMCHECK: %lu symbol lookups at load time, hash and linear disagree %lu", g_symchk_n, g_symchk_bad); }
     if (g_flag.bootprof) LOG("① breakdown: mapping (read + copy + seal pages) %.1f ms, dynamic section parsing %.1f ms, gate registration %.1f ms, relocation + forced takeover %.1f ms, total %.1f ms",
                              tm / 1e6, tp / 1e6, tg / 1e6, tr / 1e6, (now_ns() - t0) / 1e6);
 }

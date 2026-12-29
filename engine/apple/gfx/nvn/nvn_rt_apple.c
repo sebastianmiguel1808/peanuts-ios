@@ -15,7 +15,7 @@ __attribute__((format(printf, 1, 2))) void dm_log(const char *fmt, ...);
 uint64_t dm_nvn_frame_count(void);   // nvn_present.c
 extern int thread_selfcounts(int type, void *buf, size_t nbytes);   // This thread's cumulative {instructions, cycles} (libSystem private interface, present on both Mac and iOS; declared in hle_nvn.c upstream, tanda 33 CI #79)
 static uint64_t now_ns(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec; }
-static void thr_counts(uint64_t *instr, uint64_t *cyc) { uint64_t c[2] = {0, 0}; thread_selfcounts(1, c, sizeof c); *instr = c[0]; *cyc = c[1]; }
+static void thr_counts(uint64_t *instr, uint64_t *cyc) { uint64_t c[2] = {0, 0}; if (!instr || !cyc) return; thread_selfcounts(1, c, sizeof c); *instr = c[0]; *cyc = c[1]; }   /* r92 */
 static double g_rt_comp_ms;   // The computation the acquire thread declares (ms; 0 = not declared)
 /* Atómicos: acquire y encode pueden llamar a la vez la primera vez y
  * el static pelado era una carrera (mismo valor, pero UB y LOG doble). */
@@ -36,7 +36,9 @@ static int rt_comp_fixed_ms(void) {   // −1 = auto
     int cur = atomic_load_explicit(&v, memory_order_acquire);
     if (cur == -2) {
         const char *e = getenv("DM_RT_COMP");
-        int nv = e && *e && strcmp(e, "auto") ? atoi(e) : -1;
+        /* r92: atoi de un valor enorme es UB; strtol con tope */
+        int nv = -1;
+        if (e && *e && strcmp(e, "auto")) { char *end; long v = strtol(e, &end, 10); nv = end != e && !*end && v > 0 && v <= 1000 ? (int)v : -1; }
         if (atomic_compare_exchange_strong_explicit(&v, &cur, nv,
                 memory_order_acq_rel, memory_order_acquire)) cur = nv;
     }
@@ -68,8 +70,18 @@ static rt_thr *rt_register(const char *name, int acq) {   // on the thread itsel
     rt_thr *t = &g_rtt[i]; rt_init(t, name, acq, rt_self_tid()); return t;
 }
 static int rt_allowed(const rt_thr *t) { return rt_on() && (t->acq || rt_frame_on()); }
+static mach_timebase_info_data_t g_tb;
+static void tb_init(void) { mach_timebase_info(&g_tb); }
 static void rt_declare(rt_thr *t, uint64_t period_ns, double comp_ms) {
-    static mach_timebase_info_data_t tb; if (!tb.denom) mach_timebase_info(&tb);
+    /* tb estática sin sincronizar: frame y acquire a la vez la
+     * primera vez = carrera de escritura. pthread_once. */
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, tb_init);
+    mach_timebase_info_data_t tb = g_tb;
+    if (!t || !tb.numer || !period_ns || !(comp_ms > 0) || !isfinite(comp_ms)) return;   /* r92: división por tb.numer / comp inf */   /* comp NaN: cast UB; periodo 0: comp>periodo */
+    /* period_ns * denom desbordaba y el cast a uint32 truncaba la
+     * política a un periodo absurdo: capar a 1 s (ningún frame). */
+    if (period_ns > 1000000000ull) period_ns = 1000000000ull;
     double cap = period_ns * 0.9 / 1e6; if (comp_ms > cap) comp_ms = cap; if (comp_ms < 1) comp_ms = 1;
     uint64_t comp_ns = (uint64_t)(comp_ms * 1e6);
     thread_time_constraint_policy_data_t p = {
@@ -81,7 +93,7 @@ static void rt_declare(rt_thr *t, uint64_t period_ns, double comp_ms) {
         LOG("[nvn] %s time-constraint policy (period %.3f ms, computation %.3f ms) %s%s", t->name, period_ns / 1e6, comp_ms, kr == KERN_SUCCESS ? "set" : "failed to set", t->ndecl == 20 ? "; further declarations of this thread only in the thread policy line" : "");
 }
 // On the thread itself, before each piece of its work: one sample a presented frame (its CPU and cycles, its priority), and the declaration when the period or the need moved
-static void rt_tick(rt_thr *t, uint64_t period_ns) {
+static void rt_tick(rt_thr *t, uint64_t period_ns) { if (!t) return;   /* r92 */
     uint64_t f = dm_nvn_frame_count(), declared = atomic_load_explicit(&t->period_ns, memory_order_relaxed);
     int period_moved = period_ns && period_ns != declared && (t->acq || t->r.comp_ms > 0);
     if (f == t->r.frame && !period_moved) return;
@@ -131,7 +143,7 @@ static void rt_retire(const rt_thr *self) {
 // on the standard policy, also when that comes after the demotion, 100% and its own time. A timer on a host queue looks every 100 ms, as the thread itself runs guest code.
 // Its next acquire declares at once what it had (rt_acquire). The caller holds no lock
 #define RT_STALL_NS 250000000ull
-static uint64_t rt_stall_wait(uint64_t pn) { return pn * 8 > RT_STALL_NS ? pn * 8 : RT_STALL_NS; }
+static uint64_t rt_stall_wait(uint64_t pn) { if (pn > 1000000000ull) pn = 1000000000ull; return pn * 8 > RT_STALL_NS ? pn * 8 : RT_STALL_NS; }   /* r92: pn*8 envolvía y retiraba al instante */
 static int rt_any_stalled(uint64_t now) {   // lock-free fast path so the utility timer does not take g_rt_mu against the RT acquire thread during normal frames
     int nt = atomic_load(&g_rtt_n); if (nt > RT_THREADS) nt = RT_THREADS;
     for (int i = 0; i < nt; i++) { rt_thr *o = &g_rtt[i];
@@ -185,7 +197,7 @@ static void rt_acquire(uint64_t period_ns) {
     if (rt_on()) { static dispatch_once_t once; dispatch_once_f(&once, NULL, rt_stall_init); }
 #endif
 }
-void *nvn_rt_join(const char *name) { return rt_register(name, 0); }
+void *nvn_rt_join(const char *name) { return rt_register(name ? name : "frame thread", 0); }   /* r92: %s de NULL en el log de declare */
 void nvn_rt_tick(void *h) { if (h) rt_tick(h, atomic_load_explicit(&g_rt_frame_ns, memory_order_relaxed)); }
 // Peanuts' acquire-side deadline declaration (Android: ADPF session, vka_perf.c): on iOS it is the time-constraint policy above.
 void dm_perf_time_constraint(uint64_t period_ns) { if (period_ns) rt_acquire(period_ns); }

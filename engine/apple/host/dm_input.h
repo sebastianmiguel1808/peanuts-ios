@@ -26,6 +26,7 @@ enum {
 // dm_face_by_letter turns the buttons of the positions into those of the letters (A and B, X and Y trade places); the non-Nintendo pad readers call it:
 // GameController (pad_apple.h), raw HID (pad_hid.h), Steam Controller (pad_steam.h), USB Xbox One GIP (pad_gip.h), and USB Xbox 360 XUSB (pad_xusb.h).
 int dm_pad_letters(void);
+int dm_pad_labelled_mode(void);   /* r21: 0 por posición, 1 por letra (DM_PAD_LETTERS>0 / DM_PAD_LABELLED=1), 2 DM_PAD_LABELLED=2 (A/B por letra, X/Y por posición) */
 void dm_pad_letters_reset(void);
 static inline uint64_t dm_face_by_letter(uint64_t m) {
     return (m & ~(uint64_t)(DM_BTN_A | DM_BTN_B | DM_BTN_X | DM_BTN_Y)) |

@@ -20,7 +20,7 @@
 #include <time.h>
 
 #define FONT_ENG_SLOTS 64
-typedef struct { void *self; uint64_t owner; int inside, waiters; } font_eng_t;   // owner: a guest thread's ID (dm_thread_id_self), a host thread's FONT_HOST_ID; 0 = free
+typedef struct { void *self; uint64_t owner; int inside, waiters, dead; } font_eng_t;   // dead: Finalize ran while waiters queued (r85)   // owner: a guest thread's ID (dm_thread_id_self), a host thread's FONT_HOST_ID; 0 = free
 static font_eng_t font_eng[FONT_ENG_SLOTS];
 static int font_eng_n;
 static pthread_mutex_t font_eng_mu = PTHREAD_MUTEX_INITIALIZER;   // lock order: an HLE call's own mutex, then font_eng_mu, then hle_thread.c's G
@@ -53,6 +53,7 @@ static void font_release_self(void) {
     pthread_mutex_lock(&font_eng_mu); font_release_locked(me); pthread_mutex_unlock(&font_eng_mu);
 }
 static font_eng_t *font_slot(void *self) {   // holding font_eng_mu; NULL when the table is full
+    if (!self) return NULL;   // a NULL engine would match every empty slot
     font_eng_t *free_slot = NULL;
     for (int i = 0; i < font_eng_n; i++) {
         if (font_eng[i].self == self) return &font_eng[i];
@@ -67,7 +68,7 @@ static font_eng_t *font_enter(void *self, const char *what) {
     pthread_mutex_lock(&font_eng_mu);
     font_eng_t *e = font_slot(self);
     if (!e) {
-        static int said; if (!said++) LOG("[RED] more than %d font engines: engine %p is used without the exclusion of a core (hle_fontll.c)", FONT_ENG_SLOTS, self);
+        static int said; if (self && !said++) LOG("[RED] more than %d font engines: engine %p is used without the exclusion of a core (hle_fontll.c)", FONT_ENG_SLOTS, self);
         pthread_mutex_unlock(&font_eng_mu); return NULL;
     }
     while (e->owner && e->owner != me) {
@@ -76,14 +77,14 @@ static font_eng_t *font_enter(void *self, const char *what) {
             unsigned n = ++font_eng_takes;
             if (!(n & (n - 1))) {
                 char *a = font_who[0], *b = font_who[1]; dm_thread_describe(me >> 63 ? 0 : me, a, sizeof font_who[0]); dm_thread_describe(e->owner >> 63 ? 0 : e->owner, b, sizeof font_who[1]);
-                LOG("font engine %p: %s takes it in %s from %s between two of its calls (take-over %u)", self, a, what, b, n);
+                LOG("font engine %p: %s takes it in %s from %s between two of its calls (take-over %u)", self, a, what ? what : "a call", b, n);
             }
             break;
         }
         unsigned n = ++font_eng_waits;
         if (!(n & (n - 1))) {
             char *a = font_who[0], *b = font_who[1]; dm_thread_describe(me >> 63 ? 0 : me, a, sizeof font_who[0]); dm_thread_describe(e->owner >> 63 ? 0 : e->owner, b, sizeof font_who[1]);
-            LOG("font engine %p: %s waits in %s for %s, %s (wait %u; two threads of one core in one engine, which Horizon's core keeps apart)", self, a, what, b,
+            LOG("font engine %p: %s waits in %s for %s, %s (wait %u; two threads of one core in one engine, which Horizon's core keeps apart)", self, a, what ? what : "a call", b,
                 in_call ? "inside a call" : "until it blocks", n);
         }
         font_release_locked(me);   // a wait blocks this thread: the engines it holds go back, as its core would
@@ -96,7 +97,7 @@ static font_eng_t *font_enter(void *self, const char *what) {
         pthread_mutex_unlock(&font_eng_mu); dm_thread_native_wait(0); pthread_mutex_lock(&font_eng_mu);
         e->waiters--;
     }
-    e->owner = me; e->inside++;
+    e->owner = me; if (e->inside < 1000000) e->inside++;
     if (!(me >> 63)) dm_core_excl_held = 1;
     pthread_mutex_unlock(&font_eng_mu);
     return e;
@@ -104,9 +105,16 @@ static font_eng_t *font_enter(void *self, const char *what) {
 static void font_leave(font_eng_t *e, int finalized) {
     if (!e) return;
     pthread_mutex_lock(&font_eng_mu);
-    if (!--e->inside) {
-        if (e->waiters) pthread_cond_broadcast(&font_eng_cv);
-        else if (finalized) e->self = NULL, e->owner = 0;   // Finalize: the slot is free for another engine (an engine made again at the same address takes it anew)
+    if (e->inside > 0 && !--e->inside) {
+        if (e->waiters) {
+            // r85: Finalize with waiters queued kept self/owner forever: the
+            // slot was never freed (64 such engines exhausted the table and
+            // later engines ran with no exclusion at all). Mark it dead and
+            // release ownership now; the last waiter to leave frees the slot
+            // (waiters hold a pointer to it, so it cannot be reused yet).
+            if (finalized) { e->dead = 1; e->owner = 0; }
+            pthread_cond_broadcast(&font_eng_cv);
+        } else if (finalized || e->dead) e->self = NULL, e->owner = 0, e->dead = 0;   // Finalize: the slot is free for another engine (an engine made again at the same address takes it anew)
     }
     pthread_mutex_unlock(&font_eng_mu);
 }

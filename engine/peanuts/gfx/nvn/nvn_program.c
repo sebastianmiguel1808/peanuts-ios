@@ -3,11 +3,11 @@
 
 // ---------- Programs ----------
 NVN(nvnProgramInitialize, NVNboolean, NVNprogram *p, NVNdevice *d) {
-    (void)d; memset(p, 0, sizeof(prog_t)); ((prog_t *)p)->magic = MAGIC('P', 'R', 'O', 'G'); return 1;
+    (void)d; if (!p) return 0; memset(p, 0, sizeof(prog_t));   /* r92: objetos nulos */ ((prog_t *)p)->magic = MAGIC('P', 'R', 'O', 'G'); return 1;
 }
 static void pk_drop(const prog_t *p);   // program keys by serial (below)
 static int pk_owned_by(const prog_t *p);
-NVN(nvnProgramFinalize, void, NVNprogram *p) {
+NVN(nvnProgramFinalize, void, NVNprogram *p) { if (!p) return;   /* r92 */
     // the serial goes from the queues' bindings (record copies, nvn_progsnap.h) only when this object owns its keys: a copy's finalize leaves them to the owner
     pthread_mutex_lock(&g_sub_mu); gpb_prog_forget((const prog_t *)p, pk_owned_by((const prog_t *)p) ? ((const prog_t *)p)->serial : 0); pthread_mutex_unlock(&g_sub_mu);
     gpb_prog_release((prog_t *)p); ((prog_t *)p)->magic = 0; pk_drop((const prog_t *)p);
@@ -20,15 +20,18 @@ typedef struct { uint8_t key[6][8]; uint8_t ok; const prog_t *owner; uint32_t nc
 static pthread_mutex_t g_pk_mu = PTHREAD_MUTEX_INITIALIZER; static plat_ptrmap_t *g_pk;   // a dedicated table (keys not shared with other side tables)
 static const void *pk_id(const prog_t *p) { return nvn_pk_id(p->serial); }
 static prog_keys_t *pk_get(const prog_t *p, int make) {
+    if (!p) return NULL;   /* r92 */
     pthread_mutex_lock(&g_pk_mu);
     if (!g_pk) g_pk = plat_ptrmap_create();
+    if (!g_pk) { pthread_mutex_unlock(&g_pk_mu); return NULL; }   /* r92: create fallido, get/set sobre NULL */
     prog_keys_t *k = (prog_keys_t *)plat_ptrmap_get(g_pk, pk_id(p));
-    if (!k && make) { k = calloc(1, sizeof *k); plat_ptrmap_set(g_pk, pk_id(p), k); }
+    if (!k && make) { k = calloc(1, sizeof *k); if (k) plat_ptrmap_set(g_pk, pk_id(p), k); }   /* r92: calloc nulo se guardaba y luego se desreferenciaba */
     pthread_mutex_unlock(&g_pk_mu);
     return k;
 }
 // Whether p may drop the keys its serial finds (as pk_drop decides); also when there are none left
 static int pk_owned_by(const prog_t *p) {
+    if (!p) return 1;   /* r92 */
     pthread_mutex_lock(&g_pk_mu);
     prog_keys_t *k = g_pk ? (prog_keys_t *)plat_ptrmap_get(g_pk, pk_id(p)) : NULL; int r = !k || nvn_pk_may_drop(k->owner, p);
     pthread_mutex_unlock(&g_pk_mu);
@@ -36,6 +39,7 @@ static int pk_owned_by(const prog_t *p) {
 }
 // The keys SetShaders made for p's serial, copied for a BindProgram record (nvn_progsnap.h); 0 = none
 uint8_t pk_copy(const prog_t *p, uint8_t key[6][8]) {
+    if (!p || !key) return 0;   /* r92 */
     pthread_mutex_lock(&g_pk_mu);
     prog_keys_t *k = g_pk ? (prog_keys_t *)plat_ptrmap_get(g_pk, pk_id(p)) : NULL; uint8_t ok = k ? k->ok : 0;
     if (k) memcpy(key, k->key, sizeof k->key);
@@ -43,6 +47,7 @@ uint8_t pk_copy(const prog_t *p, uint8_t key[6][8]) {
     return ok;
 }
 static void pk_drop(const prog_t *p) {
+    if (!p) return;   /* r92 */
     pthread_mutex_lock(&g_pk_mu);
     prog_keys_t *k = g_pk ? (prog_keys_t *)plat_ptrmap_get(g_pk, pk_id(p)) : NULL;
     if (k && nvn_pk_may_drop(k->owner, p)) { plat_ptrmap_remove(g_pk, pk_id(p)); free(k); }
@@ -57,6 +62,7 @@ static void pk_drop(const prog_t *p) {
 #define NVN2_KEY_CTL 0x48
 static int nvn2_ctl(const uint8_t *c) { uint32_t magic, ver; memcpy(&magic, c, 4); memcpy(&ver, c + 4, 4); return magic == 0x98761234u && ver == 0xc9; }
 void nvn_ctl_lens(const void *control, uint32_t *nctl, uint32_t *ncode) {
+    if (!control || !nctl || !ncode) { if (nctl) *nctl = 0; if (ncode) *ncode = 0; return; }   /* r92 */
     const uint8_t *c = control; uint32_t own;
     if (nvn2_ctl(c)) { memcpy(ncode, c + 0x44, 4); *nctl = NVN2_KEY_CTL; return; }
     memcpy(ncode, c + 0x704, 4);
@@ -65,7 +71,7 @@ void nvn_ctl_lens(const void *control, uint32_t *nctl, uint32_t *ncode) {
 }
 static int keys_hash(const NVNshaderData *sd, int mapped, uint8_t out[8]) {
     uint32_t ncode = 0, nctl; void *mb; uint64_t mo;
-    if (!sd->control) return 0;
+    if (!sd || !out || !sd->control) return 0;   /* r92 */
     nvn_ctl_lens(sd->control, &nctl, &ncode);
     int code = sd->data && ncode && ncode < (1u << 24);
     if (mapped && !(code && (gpb_addr(sd->data, ncode, &mb, &mo) || nvn_shader_code_readable(sd->data, ncode)))) return 0;   // (a shader-code pool not placed: guest memory, read here as placed memory is)
@@ -75,7 +81,7 @@ static int keys_hash(const NVNshaderData *sd, int mapped, uint8_t out[8]) {
     if (nvn2_ctl(sd->control)) {
         uint8_t ctl[NVN2_KEY_CTL]; memcpy(ctl, sd->control, NVN2_KEY_CTL); memset(ctl + 0x30, 0, 4);
         plat_sha256_update(&hc, ctl, NVN2_KEY_CTL);
-    } else if (DM_GAME_SHADER_KEY_SKIP_LEN && DM_GAME_SHADER_KEY_SKIP_OFF + DM_GAME_SHADER_KEY_SKIP_LEN <= nctl) {
+    } else if (DM_GAME_SHADER_KEY_SKIP_LEN && DM_GAME_SHADER_KEY_SKIP_OFF <= nctl && DM_GAME_SHADER_KEY_SKIP_LEN <= nctl - DM_GAME_SHADER_KEY_SKIP_OFF) {
         uint8_t ctl[0x880]; memcpy(ctl, sd->control, nctl); memset(ctl + DM_GAME_SHADER_KEY_SKIP_OFF, 0, DM_GAME_SHADER_KEY_SKIP_LEN);
         plat_sha256_update(&hc, ctl, nctl);
     } else plat_sha256_update(&hc, sd->control, nctl);
@@ -88,20 +94,21 @@ static int keys_hash(const NVNshaderData *sd, int mapped, uint8_t out[8]) {
 void nvn_tf_ctl_note(const uint8_t key[8], const void *control);
 // whether nvnProgramSetShaders made the stage's key (prog_key would otherwise hash the stage's code now, which is not known to be readable or
 // written yet at that time: the reason the key is left to the first draw). For the Android replay's program list (vka_shader.c gpb_prog_prefetch)
-int prog_key_ready(const prog_t *p, unsigned st) { if (st >= p->nstage) return 0; prog_keys_t *k = pk_get(p, 0); return k && (k->ok >> st & 1); }
+int prog_key_ready(const prog_t *p, unsigned st) { if (!p || st >= p->nstage || st >= 6) return 0;   /* r92 */ prog_keys_t *k = pk_get(p, 0); return k && (k->ok >> st & 1); }
 int prog_key(const prog_t *p, unsigned st, uint8_t key[8]) {
-    if (st >= p->nstage) return 0;
+    if (!p || !key || st >= p->nstage || st >= 6) return 0;   /* r92 */
     if (nvn_prog_snap_key(p, st, key)) return 1;   // a BindProgram record's copy carries the keys SetShaders made
-    prog_keys_t *k = pk_get(p, 1);
+    prog_keys_t *k = pk_get(p, 1); if (!k) return 0;   /* r92: k nulo (calloc) desreferenciado */
     // a stage without a control section has no key (0: the replay skips the program's draws); it used to get key 0, logged as a missing shader 0000000000000000
     if (!(k->ok >> st & 1)) { if (!keys_hash(&p->sd[st], 0, k->key[st])) return 0; nvn_tf_ctl_note(k->key[st], p->sd[st].control); /* transform feedback layout (above) */ k->ok |= (uint8_t)(1u << st); }
     memcpy(key, k->key[st], 8);
     return 1;
 }
 // The Android frame replayer (vka_replay.c): a captured program's stage keys (its shader data is not in the capture)
-void nvn_prog_keys_set(const prog_t *p, const uint8_t key[6][8], uint8_t ok) { prog_keys_t *k = pk_get(p, 1); memcpy(k->key, key, sizeof k->key); k->ok = ok; }
+void nvn_prog_keys_set(const prog_t *p, const uint8_t key[6][8], uint8_t ok) { prog_keys_t *k = key ? pk_get(p, 1) : NULL; if (k) { memcpy(k->key, key, sizeof k->key); k->ok = ok; } }   /* r92 */
 NVN(nvnProgramSetShaders, NVNboolean, NVNprogram *p, int n, const NVNshaderData *sd) {
     prog_t *o = (prog_t *)p;
+    if (!o || (n > 0 && !sd)) return 0;   /* r92 */
     if (n < 0 || n > 6) { LOG("[RED] ProgramSetShaders stage count %d", n); return 0; }
     gpb_prog_release(o); pk_drop(o); o->nstage = n; memcpy(o->sd, sd, n * sizeof *sd); o->serial = nvn_new_serial();   // (the old serial's keys go as the replay's entry does)
     // The keys are computed here (see prog_key in nvn_obj.h): the control section is only guaranteed valid during this call; the code area lives in a memory pool and stays valid while the program is in use
@@ -109,6 +116,7 @@ NVN(nvnProgramSetShaders, NVNboolean, NVNprogram *p, int n, const NVNshaderData 
     static const char *trace; static int trace_init;
     if (!trace_init) { trace = getenv("DM_NVN_PROGTRACE"); trace_init = 1; }
     prog_keys_t *k = pk_get(o, 1);
+    if (!k) { LOG("[RED] ProgramSetShaders: no memory for the program keys"); return 0; }   /* r92 */
     k->ok = 0; k->owner = o;   // the record's owner (nvn_pk_may_drop)
     k->ncode_ok = 0;
     for (int i = 0; i < n; i++) if (sd[i].control) { uint32_t nctl; nvn_ctl_lens(sd[i].control, &nctl, &k->ncode[i]); k->ncode_ok |= (uint8_t)(1u << i); }
@@ -135,6 +143,7 @@ NVN(nvnProgramSetShaders, NVNboolean, NVNprogram *p, int n, const NVNshaderData 
 // The host identifies stages by the control section and does not use the extension field: convert to plain NVNshaderData and hand it to SetShaders.
 typedef struct { NVNbufferAddress data; const void *control; uint64_t ext; } shader_data_ext;
 NVN_NOPROTO(nvnProgramSetShadersExt, NVNboolean, NVNprogram *p, int n, const shader_data_ext *sd) {
+    if (!p || (n > 0 && !sd)) return 0;   /* r92 */
     if (n < 0 || n > 6) { LOG("[RED] ProgramSetShadersExt stage count %d", n); return 0; }
     NVNshaderData plain[6];
     for (int i = 0; i < n; i++) { plain[i].data = sd[i].data; plain[i].control = sd[i].control; if (sd[i].ext) ONCE_LOG("ProgramSetShadersExt extension field nonzero (%#llx): unused by the host", (unsigned long long)sd[i].ext); }
@@ -145,11 +154,11 @@ NVN_NOPROTO(nvnProgramSetShadersExt, NVNboolean, NVNprogram *p, int n, const sha
 // 16-byte {data, control} pairs as in NVN, so initializing from the builder is nvnProgramInitialize + nvnProgramSetShaders. The builder only keeps the caller's array, which the game keeps
 // until it initializes the program (its stack frame), as other NVN builders keep their pointers
 typedef struct { NVNdevice *dev; const NVNshaderData *sd; int n; } prog_builder_t;
-NVN_NOPROTO(nvnProgramBuilderSetDefaults, void, void *b) { memset(b, 0, sizeof(prog_builder_t)); }
-NVN_NOPROTO(nvnProgramBuilderSetDevice, void, void *b, NVNdevice *d) { ((prog_builder_t *)b)->dev = d; }
-NVN_NOPROTO(nvnProgramBuilderSetShaders, void, void *b, int n, const NVNshaderData *sd) { ((prog_builder_t *)b)->n = n; ((prog_builder_t *)b)->sd = sd; }
+NVN_NOPROTO(nvnProgramBuilderSetDefaults, void, void *b) { if (b) memset(b, 0, sizeof(prog_builder_t)); }   /* r92 */
+NVN_NOPROTO(nvnProgramBuilderSetDevice, void, void *b, NVNdevice *d) { if (b) ((prog_builder_t *)b)->dev = d; }
+NVN_NOPROTO(nvnProgramBuilderSetShaders, void, void *b, int n, const NVNshaderData *sd) { if (b) { ((prog_builder_t *)b)->n = n; ((prog_builder_t *)b)->sd = sd; } }
 NVN_NOPROTO(nvnProgramInitializeFromBuilder, NVNboolean, NVNprogram *p, const void *b) {
-    const prog_builder_t *o = (const prog_builder_t *)b;
+    const prog_builder_t *o = (const prog_builder_t *)b; if (!p || !o) return 0;   /* r92 */
     return h_nvnProgramInitialize(p, o->dev) && (!o->n || h_nvnProgramSetShaders(p, o->n, o->sd));
 }
 
@@ -161,7 +170,7 @@ NVN_NOPROTO(nvnProgramSetSampleShading, NVNboolean, NVNprogram *p, int mode) { (
 // A stage's code length (the Metal backend's upscaler colour detection): from the cache SetShaders filled while the control section was valid,
 // never read back from the section afterwards. 0 when it was not cached (the caller falls back).
 uint32_t prog_code_len(const prog_t *p, unsigned st) {
-    if (st >= 6) return 0;
+    if (!p || st >= 6) return 0;   /* r92 */
     prog_keys_t *k = pk_get(p, 0);
     return k && (k->ncode_ok >> st & 1) ? k->ncode[st] : 0;
 }

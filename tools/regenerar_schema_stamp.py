@@ -58,6 +58,8 @@ def evaluar(nodo):
     if isinstance(nodo, ast.JoinedStr):
         return ''.join(str(evaluar(v)) for v in nodo.values)
     if isinstance(nodo, ast.FormattedValue):
+        if nodo.conversion != -1 or nodo.format_spec is not None:
+            raise SystemExit('regenerar_schema_stamp: f-string con formato no soportado')
         return evaluar(nodo.value)
     if isinstance(nodo, (ast.List, ast.Tuple)):
         valores = [evaluar(e) for e in nodo.elts]
@@ -65,6 +67,8 @@ def evaluar(nodo):
     if isinstance(nodo, ast.Set):
         return {evaluar(e) for e in nodo.elts}
     if isinstance(nodo, ast.Dict):
+        if any(k is None for k in nodo.keys):
+            raise SystemExit('regenerar_schema_stamp: dict con ** en la fuente no soportado')
         return {evaluar(k): evaluar(v) for k, v in zip(nodo.keys, nodo.values)}
     raise SystemExit(f'regenerar_schema_stamp: literal no soportado en la fuente: {ast.dump(nodo)[:200]}')
 
@@ -73,6 +77,14 @@ def leer_tablas(fuente):
     arbol = ast.parse(fuente.read_text(encoding='utf-8'), filename=str(fuente))
     tablas = {}
     for nodo in arbol.body:
+        # Una tabla anotada o mutada (LAYOUT += [...], LAYOUT: x = ...)
+        # se ignoraba y el stamp quedaba caducado sin decir nada.
+        if isinstance(nodo, (ast.AnnAssign, ast.AugAssign)):
+            destino = nodo.target
+            if isinstance(destino, ast.Name) and destino.id in (
+                    'SCALAR', 'PRESENCE', 'ARRAY_NAMES', 'LAYOUT'):
+                raise SystemExit(f'regenerar_schema_stamp: tabla {destino.id} '
+                                 f'no es una asignación simple en {fuente}')
         if isinstance(nodo, ast.Assign) and len(nodo.targets) == 1 \
                 and isinstance(nodo.targets[0], ast.Name) \
                 and nodo.targets[0].id in tablas:
@@ -82,9 +94,414 @@ def leer_tablas(fuente):
             nombre = nodo.targets[0].id
             if nombre in ('SCALAR', 'PRESENCE', 'ARRAY_NAMES', 'LAYOUT'):
                 tablas[nombre] = evaluar(nodo.value)
+    # Una mutación dentro de un if/for/función también cambia la
+    # tabla al importar el original y el stamp salía caducado sin
+    # decir nada: cualquier AugAssign/AnnAssign sobre una tabla, y
+    # cualquier Assign que no sea el simple de arriba, es error.
+    simples = {id(n) for n in arbol.body if isinstance(n, ast.Assign)}
+    # Cualquier otro enlace del nombre de una tabla la cambia al
+    # importar el original: tupla (LAYOUT, X = ...), for/with,
+    # walrus, del, def/class/import con ese nombre, o mutación
+    # por método/subíndice (LAYOUT.append(...), LAYOUT[0] = ...).
+    destino_simple = {id(n.targets[0]) for n in arbol.body
+                      if isinstance(n, ast.Assign)
+                      and len(n.targets) == 1
+                      and isinstance(n.targets[0], ast.Name)
+                      and n.targets[0].id in tablas}
+    tablas_nombres = ('SCALAR', 'PRESENCE', 'ARRAY_NAMES', 'LAYOUT')
+    # Alias de una tabla (X = LAYOUT; X.append(...)): mutar el alias
+    # muta la tabla al importar el original y el stamp salía caducado.
+    alias = set()
+
+    def nombres_destino(destino):
+        if isinstance(destino, ast.Name):
+            return {destino.id}
+        if isinstance(destino, (ast.Tuple, ast.List)):
+            return set().union(*(nombres_destino(e)
+                                  for e in destino.elts)) \
+                if destino.elts else set()
+        if isinstance(destino, ast.Starred):
+            return nombres_destino(destino.value)
+        return set()
+
+    def enlaces():
+        # (nombres enlazados, nodo del que salen): asignación
+        # simple o por tupla (X, = (LAYOUT,)), for (for X in
+        # [LAYOUT]), with y walrus también enlazan un alias y
+        # mutarlo mutaba la tabla sin que el stamp lo viera.
+        # Solo nivel superior: dentro de una función, una variable
+        # local que sale de una expresión con la tabla no es un
+        # alias de la tabla (out = bytearray(...LAYOUT...) y luego
+        # out[...] es lo normal del generador).
+        for nodo in arbol.body:
+            if isinstance(nodo, ast.Assign):
+                for destino in nodo.targets:
+                    yield nombres_destino(destino), nodo.value
+            elif isinstance(nodo, ast.AnnAssign) and nodo.value:
+                yield nombres_destino(nodo.target), nodo.value
+            elif isinstance(nodo, (ast.For, ast.AsyncFor)):
+                yield nombres_destino(nodo.target), nodo.iter
+            elif isinstance(nodo, (ast.With, ast.AsyncWith)):
+                for item in nodo.items:
+                    if item.optional_vars:
+                        yield (nombres_destino(item.optional_vars),
+                               item.context_expr)
+            elif isinstance(nodo, ast.Expr):
+                for sub in ast.walk(nodo):
+                    if isinstance(sub, ast.NamedExpr):
+                        yield nombres_destino(sub.target), sub.value
+
+    cambio = True
+    while cambio:
+        cambio = False
+        for nombres, valor in enlaces():
+            # Alias directo o por contenedor (CAJA = [LAYOUT];
+            # CAJA[0].append(...)): mutar lo contenido muta la tabla.
+            if any(isinstance(x, ast.Name)
+                   and (x.id in tablas_nombres or x.id in alias)
+                   for x in ast.walk(valor)):
+                for nombre in nombres - alias - set(tablas_nombres):
+                    alias.add(nombre)
+                    cambio = True
+    # Función propia que recibe la tabla: def mutar(x):
+    # x.append(...); mutar(LAYOUT) mutaba sin nombrar la tabla
+    # en la mutación y el stamp salía caducado. La fuente real
+    # solo pasa tablas a set()/dict(); otra llamada propia con
+    # una tabla (o un contenedor con ella) es error en voz alta.
+    definidas = {n.name for n in ast.walk(arbol)
+                 if isinstance(n, (ast.FunctionDef,
+                                   ast.AsyncFunctionDef))}
+    for n in ast.walk(arbol):
+        if isinstance(n, ast.Assign) and isinstance(n.value, ast.Lambda):
+            definidas.update(t.id for t in n.targets
+                             if isinstance(t, ast.Name))
+    # Una función importada que recibe la tabla muta igual que
+    # una propia: from x import mutar; mutar(LAYOUT) y
+    # import x; x.mutar(LAYOUT) escapaban a la regla de R11.
+    importadas = set()
+    modulos_importados = set()
+    for n in ast.walk(arbol):
+        if isinstance(n, ast.ImportFrom):
+            importadas.update(a.asname or a.name for a in n.names)
+        elif isinstance(n, ast.Import):
+            modulos_importados.update(
+                a.asname or a.name.split('.')[0] for a in n.names)
+    # Alias por comprensión: [x.append(...) for x in [LAYOUT]]
+    # muta la tabla sin nombrar ningún alias conocido.
+    alias_comprension = set()
+    for n in ast.walk(arbol):
+        if isinstance(n, (ast.ListComp, ast.SetComp, ast.DictComp,
+                          ast.GeneratorExp)):
+            for gen in n.generators:
+                if any(isinstance(x, ast.Name)
+                       and (x.id in tablas_nombres or x.id in alias)
+                       for x in ast.walk(gen.iter)):
+                    alias_comprension |= nombres_destino(gen.target)
+    # Alias por valor por defecto: def f(x=LAYOUT): x.append(...)
+    # y lambda x=LAYOUT: ... mutan sin pasar la tabla al llamar.
+    for nodo in ast.walk(arbol):
+        if isinstance(nodo, (ast.FunctionDef, ast.AsyncFunctionDef,
+                             ast.Lambda)):
+            args = nodo.args
+            pares = list(zip(reversed(args.args),
+                             reversed(args.defaults)))
+            pares += [(a, d) for a, d in zip(args.kwonlyargs,
+                                             args.kw_defaults) if d]
+            if args.vararg and args.defaults:
+                pass
+            for arg, defecto in pares:
+                if any(isinstance(x, ast.Name)
+                       and (x.id in tablas_nombres or x.id in alias)
+                       for x in ast.walk(defecto)):
+                    alias.add(arg.arg)
+        # Alias en cuerpo de clase: class C: x = LAYOUT y luego
+        # C.x.append(...) muta sin nombrar la tabla.
+        if isinstance(nodo, ast.ClassDef):
+            for sub in nodo.body:
+                if isinstance(sub, ast.Assign) and any(
+                        isinstance(x, ast.Name)
+                        and (x.id in tablas_nombres or x.id in alias)
+                        for x in ast.walk(sub.value)):
+                    for destino in sub.targets:
+                        alias |= nombres_destino(destino)
+    # Alias local y retorno: def f(): x = LAYOUT; x.append(...)
+    # y def f(): return LAYOUT; f().append(...) mutaban la tabla
+    # sin pasarla como argumento ni enlazarla en el nivel superior.
+    # Solo alias directo (la tabla, un contenedor con ella, un
+    # subíndice/atributo suyo o la llamada que la devuelve): una
+    # copia derivada (list(LAYOUT), bytearray(...)) no es alias.
+    devuelven_tabla = set()
+
+    def es_directo(valor):
+        if isinstance(valor, ast.Name):
+            return valor.id in tablas_nombres or valor.id in alias \
+                or valor.id in alias_comprension
+        if isinstance(valor, (ast.List, ast.Tuple, ast.Set)):
+            return any(es_directo(e) for e in valor.elts)
+        if isinstance(valor, ast.Dict):
+            return any(es_directo(e) for e in
+                       list(valor.keys) + list(valor.values) if e)
+        if isinstance(valor, ast.Subscript):
+            # [LAYOUT][0] sí; LAYOUT[0] es una fila, no la tabla
+            # (for nombre, tipo in LAYOUT es leerla, no alias).
+            return isinstance(valor.value,
+                              (ast.List, ast.Tuple, ast.Dict)) \
+                and es_directo(valor.value)
+        if isinstance(valor, ast.Attribute):
+            return valor.attr in alias
+        if isinstance(valor, ast.IfExp):
+            return es_directo(valor.body) or es_directo(valor.orelse)
+        if isinstance(valor, ast.NamedExpr):
+            return es_directo(valor.value)
+        if isinstance(valor, ast.Call) \
+                and isinstance(valor.func, ast.Name):
+            return valor.func.id in devuelven_tabla
+        return False
+
+    cambio = True
+    while cambio:
+        cambio = False
+        for nodo in ast.walk(arbol):
+            if isinstance(nodo, (ast.FunctionDef,
+                                 ast.AsyncFunctionDef)) \
+                    and nodo.name not in devuelven_tabla and any(
+                        isinstance(sub, ast.Return) and sub.value
+                        and es_directo(sub.value)
+                        for sub in ast.walk(nodo)):
+                devuelven_tabla.add(nodo.name)
+                cambio = True
+            enlaces_locales = []
+            if isinstance(nodo, ast.Assign):
+                enlaces_locales = [(d, nodo.value)
+                                   for d in nodo.targets]
+            elif isinstance(nodo, ast.AnnAssign) and nodo.value:
+                enlaces_locales = [(nodo.target, nodo.value)]
+            elif isinstance(nodo, (ast.For, ast.AsyncFor)):
+                # for x in [LAYOUT] enlaza la tabla; for fila in
+                # LAYOUT enlaza una fila, no la tabla.
+                if isinstance(nodo.iter, (ast.List, ast.Tuple,
+                                          ast.Set, ast.Dict)):
+                    enlaces_locales = [(nodo.target, nodo.iter)]
+            elif isinstance(nodo, (ast.With, ast.AsyncWith)):
+                enlaces_locales = [
+                    (item.optional_vars, item.context_expr)
+                    for item in nodo.items if item.optional_vars]
+            elif isinstance(nodo, ast.NamedExpr):
+                enlaces_locales = [(nodo.target, nodo.value)]
+            elif isinstance(nodo, (ast.ListComp, ast.SetComp,
+                                   ast.DictComp, ast.GeneratorExp)):
+                enlaces_locales = [(gen.target, gen.iter)
+                                   for gen in nodo.generators
+                                   if isinstance(gen.iter,
+                                                 (ast.List, ast.Tuple,
+                                                  ast.Set, ast.Dict))]
+            for destino, valor in enlaces_locales:
+                if es_directo(valor):
+                    for nombre in nombres_destino(destino) \
+                            - alias - set(tablas_nombres):
+                        alias.add(nombre)
+                        cambio = True
+    # Mutación sobre lo que devuelve una función que devuelve la
+    # tabla: f().append(...) no nombra ningún alias.
+    for nodo in ast.walk(arbol):
+        if isinstance(nodo, ast.Call) \
+                and isinstance(nodo.func, ast.Attribute) \
+                and nodo.func.attr in (
+                    'append', 'extend', 'insert', 'remove', 'pop',
+                    'clear', 'sort', 'reverse', 'update', 'add',
+                    'discard', 'setdefault', '__iadd__', '__isub__',
+                    '__imul__', '__setitem__', '__delitem__') \
+                and es_directo(nodo.func.value):
+            raise SystemExit(
+                'regenerar_schema_stamp: tabla mutada a través de '
+                f'un alias local o una función que la devuelve '
+                f'en {fuente}')
+    for nodo in ast.walk(arbol):
+        if isinstance(nodo, ast.Call) \
+                and ((isinstance(nodo.func, ast.Name)
+                      and nodo.func.id in definidas | importadas)
+                     or (isinstance(nodo.func, ast.Attribute)
+                         and isinstance(nodo.func.value, ast.Name)
+                         and nodo.func.value.id
+                         in modulos_importados)) \
+                and any(isinstance(x, ast.Name)
+                        and (x.id in tablas_nombres or x.id in alias)
+                        for arg in list(nodo.args)
+                        + [k.value for k in nodo.keywords]
+                        for x in ast.walk(arg)):
+            nombre_fn = getattr(nodo.func, 'id', None) \
+                or getattr(nodo.func, 'attr', '')
+            raise SystemExit(f'regenerar_schema_stamp: {nombre_fn}() '
+                             f'recibe una tabla y puede mutarla en {fuente}')
+        if isinstance(nodo, ast.AugAssign) \
+                and isinstance(nodo.target, ast.Name) \
+                and nodo.target.id in alias:
+            raise SystemExit(f'regenerar_schema_stamp: tabla '
+                             f'{nodo.target.id} mutada con += en {fuente}')
+        if isinstance(nodo, ast.Name) and nodo.id in tablas_nombres \
+                and isinstance(nodo.ctx, (ast.Store, ast.Del)) \
+                and id(nodo) not in destino_simple:
+            raise SystemExit(f'regenerar_schema_stamp: tabla {nodo.id} '
+                             f'reasignada fuera de su asignación en {fuente}')
+        if isinstance(nodo, (ast.FunctionDef, ast.AsyncFunctionDef,
+                             ast.ClassDef)) \
+                and nodo.name in tablas_nombres:
+            raise SystemExit(f'regenerar_schema_stamp: {nodo.name} '
+                             f'redefinida como función/clase en {fuente}')
+        if isinstance(nodo, ast.alias) and (nodo.asname or nodo.name.split('.')[0]) in tablas_nombres:
+            raise SystemExit(f'regenerar_schema_stamp: tabla importada '
+                             f'con ese nombre en {fuente}')
+        # Mutación disfrazada: getattr(LAYOUT, 'append')(...) y
+        # operator.iadd(LAYOUT, ...) mutan igual que el método.
+        if isinstance(nodo, ast.Call) and isinstance(nodo.func, ast.Name) \
+                and nodo.func.id == 'getattr' and len(nodo.args) >= 2 \
+                and isinstance(nodo.args[0], ast.Name) \
+                and (nodo.args[0].id in tablas_nombres
+                     or nodo.args[0].id in alias) \
+                and isinstance(nodo.args[1], ast.Constant) \
+                and nodo.args[1].value in (
+                    'append', 'extend', 'insert', 'remove', 'pop',
+                    'clear', 'sort', 'reverse', 'update', 'add',
+                    'discard', 'setdefault', '__iadd__', '__isub__',
+                    '__imul__', '__setitem__', '__delitem__'):
+            raise SystemExit(f'regenerar_schema_stamp: tabla '
+                             f'{nodo.args[0].id} mutada con getattr '
+                             f'en {fuente}')
+        # Mutación sin enlazar: list.append(LAYOUT, ...),
+        # dict.update(SCALAR, ...), set.add(ARRAY_NAMES, ...).
+        if isinstance(nodo, ast.Call) and isinstance(nodo.func, ast.Attribute) \
+                and nodo.func.attr in (
+                    'append', 'extend', 'insert', 'remove', 'pop',
+                    'clear', 'sort', 'reverse', 'update', 'add',
+                    'discard', 'setdefault', '__iadd__', '__isub__',
+                    '__imul__', '__setitem__', '__delitem__') \
+                and nodo.args and isinstance(nodo.args[0], ast.Name) \
+                and (nodo.args[0].id in tablas_nombres
+                     or nodo.args[0].id in alias):
+            raise SystemExit(f'regenerar_schema_stamp: tabla '
+                             f'{nodo.args[0].id} mutada con '
+                             f'{nodo.func.attr} sin enlazar en {fuente}')
+        # exec/eval/compile/globals/locals pueden mutar cualquier
+        # tabla sin que el AST lo nombre, también como atributo
+        # (builtins.eval(...)).
+        if isinstance(nodo, ast.Call) and (
+                (isinstance(nodo.func, ast.Name)
+                 and nodo.func.id in ('exec', 'eval', 'compile',
+                                      'globals', 'locals', 'vars'))
+                or (isinstance(nodo.func, ast.Attribute)
+                    and isinstance(nodo.func.value, ast.Name)
+                    and nodo.func.value.id in ('builtins',
+                                               '__builtins__')
+                    and nodo.func.attr in ('exec', 'eval', 'compile',
+                                           'globals', 'locals', 'vars'))):
+            nombre = getattr(nodo.func, 'id', None) \
+                or getattr(nodo.func, 'attr', '')
+            raise SystemExit(f'regenerar_schema_stamp: {nombre}() '
+                             f'en la fuente puede mutar las tablas '
+                             f'sin que se vea: {fuente}')
+        # getattr(list, 'append')(LAYOUT, ...) o
+        # getattr(LAYOUT, nombre)(...) mutan igual que el
+        # método sin ligar y no los veía ninguna regla.
+        if isinstance(nodo, ast.Call) and isinstance(nodo.func, ast.Name) \
+                and nodo.func.id == 'getattr' and len(nodo.args) >= 2 \
+                and ((isinstance(nodo.args[0], ast.Name)
+                      and (nodo.args[0].id in tablas_nombres
+                           or nodo.args[0].id in alias))
+                     or (isinstance(nodo.args[1], ast.Constant)
+                         and nodo.args[1].value in (
+                             'append', 'extend', 'insert', 'remove',
+                             'pop', 'clear', 'sort', 'reverse',
+                             'update', 'add', 'discard', 'setdefault',
+                             '__iadd__', '__isub__', '__imul__',
+                             '__setitem__', '__delitem__'))):
+            raise SystemExit(f'regenerar_schema_stamp: getattr() '
+                             f'que puede mutar una tabla en {fuente}')
+        if isinstance(nodo, ast.Call) and isinstance(nodo.func, ast.Attribute) \
+                and nodo.func.attr in ('iadd', 'isub', 'imul') \
+                and nodo.args and isinstance(nodo.args[0], ast.Name) \
+                and (nodo.args[0].id in tablas_nombres
+                     or nodo.args[0].id in alias):
+            raise SystemExit(f'regenerar_schema_stamp: tabla '
+                             f'{nodo.args[0].id} mutada con '
+                             f'operator.{nodo.func.attr} en {fuente}')
+        if isinstance(nodo, ast.Call) and isinstance(nodo.func, ast.Attribute) \
+                and nodo.func.attr in ('append', 'extend', 'insert',
+                                       'remove', 'pop', 'clear', 'sort',
+                                       'reverse', 'update', 'add',
+                                       'discard', 'setdefault',
+                                       '__iadd__', '__isub__', '__imul__',
+                                       '__setitem__', '__delitem__'):
+            raiz = nodo.func.value
+            while isinstance(raiz, (ast.Subscript, ast.Attribute,
+                                    ast.NamedExpr)):
+                raiz = raiz.value
+            # [LAYOUT][0].append(...), C.x.append(...) con x alias
+            # de clase, next(iter([LAYOUT])).append(...): la raíz
+            # no es un nombre pero la expresión contiene la tabla.
+            contiene = any(
+                (isinstance(x, ast.Name)
+                 and (x.id in tablas_nombres or x.id in alias
+                      or x.id in alias_comprension))
+                or (isinstance(x, ast.Attribute)
+                    and x.attr in alias)
+                for x in ast.walk(nodo.func.value))
+            if contiene or (isinstance(raiz, ast.Name)
+                    and (raiz.id in tablas_nombres or raiz.id in alias
+                         or raiz.id in alias_comprension)):
+                raise SystemExit(f'regenerar_schema_stamp: tabla '
+                                 f'{getattr(raiz, "id", "tabla")} mutada con '
+                                 f'.{nodo.func.attr}() en {fuente}')
+        if isinstance(nodo, (ast.Assign, ast.AnnAssign, ast.AugAssign,
+                             ast.Delete)):
+            destinos = nodo.targets if isinstance(
+                nodo, (ast.Assign, ast.Delete)) else [nodo.target]
+            for destino in destinos:
+                raiz = destino
+                while isinstance(raiz, (ast.Subscript, ast.Attribute)):
+                    raiz = raiz.value
+                if isinstance(raiz, ast.Name) \
+                        and (raiz.id in tablas_nombres
+                             or raiz.id in alias) \
+                        and not isinstance(destino, ast.Name):
+                    raise SystemExit(f'regenerar_schema_stamp: tabla '
+                                     f'{raiz.id} mutada por subíndice/'
+                                     f'atributo en {fuente}')
+    for nodo in ast.walk(arbol):
+        destino = getattr(nodo, 'target', None)
+        if isinstance(nodo, (ast.AnnAssign, ast.AugAssign)) \
+                and isinstance(destino, ast.Name) \
+                and destino.id in ('SCALAR', 'PRESENCE', 'ARRAY_NAMES', 'LAYOUT') \
+                and nodo not in arbol.body:
+            raise SystemExit(f'regenerar_schema_stamp: tabla {destino.id} '
+                             f'mutada fuera de su asignación en {fuente}')
+        if isinstance(nodo, ast.Assign) and id(nodo) not in simples:
+            for destino in nodo.targets:
+                if isinstance(destino, ast.Name) and destino.id in (
+                        'SCALAR', 'PRESENCE', 'ARRAY_NAMES', 'LAYOUT'):
+                    raise SystemExit(
+                        f'regenerar_schema_stamp: tabla {destino.id} '
+                        f'reasignada fuera del nivel superior en {fuente}')
     faltan = {'SCALAR', 'PRESENCE', 'ARRAY_NAMES', 'LAYOUT'} - set(tablas)
     if faltan:
         raise SystemExit(f'regenerar_schema_stamp: faltan tablas en {fuente}: {sorted(faltan)}')
+    # Tipos de verdad: una tabla que cambia de forma (LAYOUT dict,
+    # SCALAR str) daba un stamp calculado sobre otra cosa en silencio.
+    for nombre in ('SCALAR', 'PRESENCE', 'ARRAY_NAMES'):
+        valor = tablas[nombre]
+        if not isinstance(valor, (list, tuple, set, dict)) \
+                or not all(isinstance(x, str) and x for x in valor):
+            raise SystemExit(f'regenerar_schema_stamp: {nombre} no es '
+                             f'una colección de nombres en {fuente}')
+    layout = tablas['LAYOUT']
+    if not isinstance(layout, (list, tuple)) or not layout or any(
+            not isinstance(fila, (list, tuple)) or len(fila) != 2
+            or not all(isinstance(x, str) and x for x in fila)
+            for fila in layout):
+        raise SystemExit(f'regenerar_schema_stamp: LAYOUT no es una '
+                         f'lista de pares nombre/tipo en {fuente}')
+    if len({n for n, _ in layout}) != len(layout):
+        raise SystemExit(f'regenerar_schema_stamp: LAYOUT repite un '
+                         f'campo en {fuente}')
     return tablas
 
 
@@ -106,6 +523,9 @@ def tamano_alineacion(tipo):
     tipo = tipo.strip()
     m = re.fullmatch(r'row\[(\d+)\]:(.+)', tipo)
     if m:
+        if int(m[1]) == 0:
+            raise SystemExit(f'regenerar_schema_stamp: row[0] en '
+                             f'LAYOUT: {tipo!r}')
         fila_tam, fila_ali = tamano_alineacion_struct(m[2].split('+'))
         return alinear(fila_tam, fila_ali) * int(m[1]), fila_ali
     m = re.fullmatch(r'(u32|u64|char)((?:\[\d+\])*)', tipo)
@@ -115,10 +535,13 @@ def tamano_alineacion(tipo):
             raise SystemExit(f'regenerar_schema_stamp: char sin longitud en LAYOUT: {tipo!r}')
         cantidad = 1
         for dim in re.findall(r'\[(\d+)\]', m[2]):
+            if int(dim) == 0:
+                raise SystemExit(f'regenerar_schema_stamp: dimensión '
+                                 f'cero en LAYOUT: {tipo!r}')
             cantidad *= int(dim)
         return base_tam * cantidad, base_ali
     m = re.fullmatch(r'u64x(\d+)', tipo)
-    if m:
+    if m and int(m[1]) > 0:
         return 8 * int(m[1]), 8
     raise SystemExit(f'regenerar_schema_stamp: tipo de LAYOUT no soportado: {tipo!r} '
                      '(amplía tamano_alineacion() siguiendo el Packer del original)')
@@ -145,15 +568,28 @@ def texto_header(tablas):
 
 
 def main():
-    ap = argparse.ArgumentParser(description='Regenera schema_stamp.h (ver engine/peanuts/SCHEMA_STAMP.md)')
+    ap = argparse.ArgumentParser(description='Regenera schema_stamp.h (ver engine/peanuts/SCHEMA_STAMP.md)',
+                                 allow_abbrev=False)
     ap.add_argument('--fuente', type=Path, default=FUENTE_DEFECTO,
                     help='gen_runtime_profile.py del que leer SCALAR/PRESENCE/ARRAY_NAMES/LAYOUT')
     ap.add_argument('--salida', type=Path, default=SALIDA_DEFECTO, help='schema_stamp.h a escribir')
     ap.add_argument('--check', action='store_true', help='no escribe; sale 1 si la salida falta o difiere')
+    # Como los demas tools (r86): --che no abrevia --check
+    # ni un flag repetido pisa al anterior en silencio.
+    for _flag in ('--check', '--fuente', '--salida'):
+        if sum(1 for a in sys.argv[1:]
+               if a == _flag or a.startswith(_flag + '=')) > 1:
+            ap.error(f'{_flag} repetido')
+    if any(a in ('-h', '--help') for a in sys.argv[1:]) \
+            and len(sys.argv) > 2:
+        ap.error('--help con argumentos extra')
     args = ap.parse_args()
 
     if not args.fuente.is_file():
         raise SystemExit(f'regenerar_schema_stamp: no existe la fuente {args.fuente}')
+    if args.salida.resolve() == args.fuente.resolve():
+        raise SystemExit('regenerar_schema_stamp: la salida es la '
+                         'fuente; no se sobrescribe el generador')
     tablas = leer_tablas(args.fuente)
     texto = texto_header(tablas)
 
@@ -169,14 +605,37 @@ def main():
               f'DM_PROFILE_LAYOUT_SIZE {layout_size(tablas)} ({args.salida})')
         return 0
 
+    # Cerrojo como los demas tools (r88): era el unico que
+    # escribia en engine/ sin el, y su .parcial fijo quedaba
+    # huerfano ante cualquier fallo (extra en engine/ que
+    # tumbaba preparar/ci_reunir hasta borrarlo a mano).
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from ci_reunir_motor import _bloquear
+    _bloquear()
+    import os
+    if os.path.lexists(args.salida) and not args.salida.is_file() \
+            and not args.salida.is_symlink():
+        raise SystemExit(f'regenerar_schema_stamp: la salida no es '
+                         f'un archivo regular: {args.salida}')
     args.salida.parent.mkdir(parents=True, exist_ok=True)
     if args.salida.is_file() and args.salida.read_text(encoding='utf-8') == texto:
         print(f'schema_stamp.h sin cambios: DM_PROFILE_SCHEMA_VERSION {schema_version(tablas)}u, '
               f'DM_PROFILE_LAYOUT_SIZE {layout_size(tablas)} ({args.salida})')
     else:
-        parcial = args.salida.with_name(args.salida.name + '.parcial')
-        parcial.write_text(texto, encoding='utf-8', newline='\n')
-        parcial.replace(args.salida)
+        import tempfile
+        fd, parcial = tempfile.mkstemp(
+            dir=args.salida.parent,
+            prefix=args.salida.name + '.', suffix='.parcial')
+        try:
+            os.chmod(parcial, 0o644)
+            with os.fdopen(fd, 'w', encoding='utf-8', newline='\n') as f:
+                f.write(texto)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(parcial, args.salida)
+        finally:
+            if os.path.lexists(parcial):
+                os.unlink(parcial)
         print(f'schema_stamp.h generado: DM_PROFILE_SCHEMA_VERSION {schema_version(tablas)}u, '
               f'DM_PROFILE_LAYOUT_SIZE {layout_size(tablas)} ({args.salida})')
     return 0

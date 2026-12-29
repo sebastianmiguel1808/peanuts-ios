@@ -33,9 +33,12 @@ static inline void move_bl_row(uint8_t *bl, uint8_t *lin, uint32_t bytes, uint64
 }
 
 uint64_t nvn_bl_offset(uint32_t x, uint32_t y, uint32_t z, uint32_t row_bytes, uint32_t rows, unsigned th, unsigned td, int switch2) {
+    if (th > 7 || td > 7) return 0;   /* 1u<<th con th del descriptor guest: UB */
     uint32_t bh = 1u << th, bd = 1u << td;
-    uint64_t gobs_x = (row_bytes + 63) / 64, blocks_y = (rows + 8 * bh - 1) / (8 * bh);
+    uint64_t gobs_x = ((uint64_t)row_bytes + 63) / 64, blocks_y = ((uint64_t)rows + 8 * bh - 1) / (8 * bh);
     uint64_t block = 512ull * bh * bd;                                  // bytes in one block
+    uint64_t total;
+    if (__builtin_mul_overflow(gobs_x, blocks_y, &total) || __builtin_mul_overflow(total, block, &total)) return UINT64_MAX;   // r33: wrapped to a small offset inside the texture; callers are geom-bounded, saturation at least never aliases
     return (z / bd) * gobs_x * blocks_y * block                        // which block layer (along depth)
          + (y / (8 * bh)) * gobs_x * block                             // which block row
          + (x / 64) * block                                            // which block column
@@ -48,24 +51,36 @@ static uint32_t mip(uint32_t s, unsigned l) { if (l >= 32) return 1; s >>= l; re
 // Geometry of this level: width-in-blocks byte count, block row count, slice count, and where this level and layer starts in storage; returns -1 for unsupported textures
 int nvn_deswizzle_geom(const nvn_texdesc *d, unsigned level, unsigned layer,
                        uint32_t *row_bytes, uint32_t *rows, uint32_t *slices, uint64_t *base, unsigned *th, unsigned *td, uint32_t *bpb) {
-    if (d->target == 5 || d->target == 6 || d->target == 10 || (d->flags & 0x50) || d->samples > 1) return -1;   // MS / BUFFER / LINEAR / LINEAR_RENDER_TARGET
+    if (!d || !row_bytes || !rows || !slices || !base || !th || !td || !bpb) return -1;
+    if ((unsigned)d->target > 10 || d->target == 5 || d->target == 6 || d->target == 10 || (d->flags & 0x50) || d->samples < 0 || d->samples > 1) return -1;   // r74: target inventado / samples negativo pasaban como 2D 1x; MS / BUFFER / LINEAR
+    /* Misma cota que nvn_tex_layout: sin ella rows/slices guest enormes hacían iterar
+     * move/region/visit fuera de los buffers aunque el layout diera tamaño imposible. */
+    if (d->width > (1u << 22) || d->height > (1u << 22) || d->depth > (1u << 22)) return -1;
     int bw, bh; *bpb = (uint32_t)nvn_fmt_bpb(d->format, &bw, &bh);
-    if (!*bpb || level >= (d->levels ? d->levels : 1)) return -1;
+    if (!*bpb || level >= (d->levels ? (d->levels > 32 ? 32 : d->levels) : 1)) return -1;
     nvn_texlayout L; nvn_tex_layout(d, &L);
-    if (layer >= L.layers) return -1;
+    if (layer >= L.layers || L.size >= (1ull << 62)) return -1;   /* tamaño imposible: base/total envolverían */
     int one_d = d->target == 0 || d->target == 3;
     uint32_t w = mip(d->width, level), h = one_d ? 1 : mip(d->height, level);
     *slices = d->target == 2 ? mip(d->depth ? d->depth : 1, level) : 1;
-    *row_bytes = (w + bw - 1) / bw * *bpb; *rows = (h + bh - 1) / bh;
+    { uint64_t rb = ((uint64_t)w + bw - 1) / bw * *bpb;
+      if (rb > 0xffffffffull) return -1;   /* row_bytes envolvía en 32 bits */
+      *row_bytes = (uint32_t)rb; }
+    *rows = (h + bh - 1) / bh;
     *base = (uint64_t)layer * L.layer_size + nvn_tex_level_offset(d, level);
     nvn_tex_level_tiles(d, level, th, td);
+    /* th/td vienen de nibbles del descriptor guest (pkg_layout):
+     * sin cota, 1u<<th con th>=32 es UB en todos los move/region. */
+    if (*th > 7 || *td > 7) return -1;
     return 0;
 }
 
 static int move(const nvn_texdesc *d, unsigned level, unsigned layer, uint8_t *bl, uint64_t bl_at, uint8_t *lin, size_t pitch, int to_linear) {   // bl: the storage from byte bl_at on
+    if (!bl || !lin) return -1;
     uint32_t row_bytes, rows, slices, bpb; uint64_t base; unsigned th, td;
     if (nvn_deswizzle_geom(d, level, layer, &row_bytes, &rows, &slices, &base, &th, &td, &bpb)) return -1;
     if (pitch < row_bytes || base < bl_at) return -1;
+    if (rows && slices && pitch > SIZE_MAX / ((size_t)slices * rows)) return -1;   // r33: (z*rows+y)*pitch wrapped onto an earlier row
     bl += base - bl_at; uint32_t lb = nvn_tex_level_gobs(d, level) * 64;   // the row as laid out (padded in the tiled levels of a sparse texture or a packaged layout with width alignment)
     if (lb < row_bytes) lb = row_bytes;
     // Slice and row offsets are shared by every segment in the row.
@@ -89,9 +104,15 @@ int nvn_deswizzle(const nvn_texdesc *d, unsigned level, unsigned layer, const vo
 
 int nvn_deswizzle_region(const nvn_texdesc *d, unsigned level, unsigned layer, const void *src, uint32_t x0, uint32_t y0, uint32_t z0,
                          uint32_t wb, uint32_t hb, uint32_t nz, void *dst, size_t pitch, size_t image) {
+    if (!src || !dst) return -1;
     uint32_t row_bytes, rows, slices, bpb; uint64_t base; unsigned th, td;
     if (nvn_deswizzle_geom(d, level, layer, &row_bytes, &rows, &slices, &base, &th, &td, &bpb)) return -1;
     if (x0 > row_bytes || wb > row_bytes - x0 || y0 > rows || hb > rows - y0 || z0 > slices || nz > slices - z0 || (hb > 1 && pitch < wb)) return -1;
+    /* r95: pitch e image pasaban por separado y su suma envolvía el destino
+     * (hb=nz=2, pitch=image=SIZE_MAX/2). Se acota el extent entero. */
+    { size_t rs = 0, ss = 0;
+      if ((hb > 1 && __builtin_mul_overflow((size_t)(hb - 1), pitch, &rs)) || (nz > 1 && __builtin_mul_overflow((size_t)(nz - 1), image, &ss)) ||
+          rs > SIZE_MAX - wb || ss > SIZE_MAX - wb - rs) return -1; }
     const uint8_t *bl = (const uint8_t *)src + base;
     uint32_t lb = nvn_tex_level_gobs(d, level) * 64;   // the row as laid out (move)
     if (lb < row_bytes) lb = row_bytes;
@@ -132,8 +153,9 @@ int nvn_swizzle(const nvn_texdesc *d, unsigned level, unsigned layer, const void
 // nx blocks in dst. A block lies in one 16-byte piece of the storage, so only block sizes of 1, 2, 4, 8 and 16 bytes (-1 for others, and what nvn_deswizzle refuses)
 int nvn_deswizzle_pick(const nvn_texdesc *d, unsigned level, unsigned layer, const void *src, uint32_t step, void *dst, uint32_t nx, uint32_t ny) {
     uint32_t row_bytes, rows, slices, bpb; uint64_t base; unsigned th, td;
-    if (!step || nvn_deswizzle_geom(d, level, layer, &row_bytes, &rows, &slices, &base, &th, &td, &bpb) || slices != 1 || bpb > 16 || (bpb & (bpb - 1))) return -1;
+    if (!step || !src || !dst || nvn_deswizzle_geom(d, level, layer, &row_bytes, &rows, &slices, &base, &th, &td, &bpb) || slices != 1 || bpb > 16 || (bpb & (bpb - 1))) return -1;
     if (!nx || !ny) return 0;
+    if ((size_t)nx > SIZE_MAX / ny / bpb) return -1;   // r33: j*nx*bpb wrapped in dst
     uint32_t lb = nvn_tex_level_gobs(d, level) * 64, bx = row_bytes / bpb;   // lb: the row as laid out (move)
     if (lb < row_bytes) lb = row_bytes;
     const uint8_t *bl = (const uint8_t *)src + base;
@@ -144,12 +166,14 @@ int nvn_deswizzle_pick(const nvn_texdesc *d, unsigned level, unsigned layer, con
     for (uint32_t i0 = 0; i0 < nx; i0 += 256) {
         uint32_t n = nx - i0 < 256 ? nx - i0 : 256;
         for (uint32_t k = 0; k < n; k++) {
-            uint32_t x = (i0 + k) * step + half; if (x >= bx) x = bx - 1;
+            uint64_t x64 = (uint64_t)(i0 + k) * step + half;   /* en 32 bits envolvía a un bloque válido */
+            uint32_t x = x64 >= bx ? bx - 1 : (uint32_t)x64;
             uint32_t xb = x * bpb;
             xoff[k] = (uint64_t)(xb >> 6) * block + gob->x[(xb >> 4) & 3] + (xb & 15);
         }
         for (uint32_t j = 0; j < ny; j++) {
-            uint32_t y = j * step + half; if (y >= rows) y = rows - 1;
+            uint64_t y64 = (uint64_t)j * step + half;
+            uint32_t y = y64 >= rows ? rows - 1 : (uint32_t)y64;
             const uint8_t *row = bl + (uint64_t)(y >> y_shift) * row_stride + (uint64_t)((y & y_mask) >> 3) * 512ull + gob->y[y & 7];
             uint8_t *o = (uint8_t *)dst + ((size_t)j * nx + i0) * bpb;
             switch (bpb) {
@@ -169,12 +193,15 @@ int nvn_deswizzle_pick(const nvn_texdesc *d, unsigned level, unsigned layer, con
 // goes to dst (block rows of pitch bytes). *wb and *rows: the bytes and block rows written (0 for a tile past the level)
 int nvn_deswizzle_tile(const nvn_texdesc *d, unsigned level, uint32_t tx, uint32_t ty, const void *tile, void *dst, size_t pitch, uint32_t *wb, uint32_t *nrows) {
     uint32_t row_bytes, rows, slices, bpb; uint64_t base; unsigned th, td;
+    if (!wb || !nrows || !tile || !dst) return -1;
     *wb = *nrows = 0;
     if (nvn_deswizzle_geom(d, level, 0, &row_bytes, &rows, &slices, &base, &th, &td, &bpb) || td || slices != 1 || th > 7) return -1;
-    uint32_t trb = (128u >> th) * 64, trows = 8u << th, x0 = tx * trb, y0 = ty * trows;
-    if (x0 >= row_bytes || y0 >= rows) return 0;
+    uint32_t trb = (128u >> th) * 64, trows = 8u << th;
+    uint64_t x064 = (uint64_t)tx * trb, y064 = (uint64_t)ty * trows;
+    if (x064 >= row_bytes || y064 >= rows) return 0;   /* tx*trb en 32 bits envolvía a un tile válido */
+    uint32_t x0 = (uint32_t)x064, y0 = (uint32_t)y064;
     uint32_t w = row_bytes - x0 < trb ? row_bytes - x0 : trb, h = rows - y0 < trows ? rows - y0 : trows;
-    if (pitch < w) return -1;
+    if (pitch < w || (h > 1 && pitch > SIZE_MAX / h)) return -1;   /* r83: y*pitch envolvía (gemelo de region/move, que sí acotan) */
     const gob_segments *gob = &g_segments[nvn_gob_order(d) != 0];
     uint64_t block = 512ull << th;
     // The tile is one block row. Only the position within its GOB column varies with y.
@@ -189,13 +216,16 @@ int nvn_deswizzle_tile(const nvn_texdesc *d, unsigned level, uint32_t tx, uint32
 // 128 / (block height × block depth) GOB columns: 64 KB of its own, at the level's start + ((tz × tiles_y + ty) × tiles_x + tx) × 64 KB. Decodes the part inside the level into dst.
 int nvn_deswizzle_tile_3d(const nvn_texdesc *d, unsigned level, uint32_t tx, uint32_t ty, uint32_t tz, const void *tile, void *dst, size_t pitch, size_t image, uint32_t *wb, uint32_t *nrows, uint32_t *nslices) {
     uint32_t row_bytes, rows, slices, bpb; uint64_t base; unsigned th, td;
+    if (!wb || !nrows || !nslices || !tile || !dst) return -1;
     *wb = *nrows = *nslices = 0;
     if (nvn_deswizzle_geom(d, level, 0, &row_bytes, &rows, &slices, &base, &th, &td, &bpb) || d->target != 2 || th + td > 7) return -1;
     uint32_t bh = 1u << th, bd = 1u << td;
-    uint32_t trb = (128u >> (th + td)) * 64, trows = 8u << th, x0 = tx * trb, y0 = ty * trows, z0 = tz * bd;
-    if (x0 >= row_bytes || y0 >= rows || z0 >= slices) return 0;
+    uint32_t trb = (128u >> (th + td)) * 64, trows = 8u << th;
+    uint64_t x064 = (uint64_t)tx * trb, y064 = (uint64_t)ty * trows, z064 = (uint64_t)tz * bd;
+    if (x064 >= row_bytes || y064 >= rows || z064 >= slices) return 0;
+    uint32_t x0 = (uint32_t)x064, y0 = (uint32_t)y064, z0 = (uint32_t)z064;
     uint32_t w = row_bytes - x0 < trb ? row_bytes - x0 : trb, h = rows - y0 < trows ? rows - y0 : trows, nz = slices - z0 < bd ? slices - z0 : bd;
-    if (pitch < w || image < (size_t)h * pitch) return -1;
+    if (pitch < w || (h && pitch > SIZE_MAX / h) || image < (size_t)h * pitch || (nz > 1 && image > SIZE_MAX / nz)) return -1;   // r33; r83: z*image envolvía
     const gob_segments *gob = &g_segments[nvn_gob_order(d) != 0];
     uint64_t block = 512ull << (th + td);
     for (uint32_t z = 0; z < nz; z++) {
@@ -226,7 +256,10 @@ int nvn_deswizzle_visit(const nvn_texdesc *d, unsigned level, unsigned layer, co
     uint64_t block = 512ull * bh * bd, gobs_x = (uint64_t)(lb + 63) >> 6, blocks_y = ((uint64_t)rows + 8 * bh - 1) >> (3 + th);
     // When every GOB column, block row, and block depth slice is completely full, the level has no padding bytes.
     if ((row_bytes & 63u) == 0 && lb == row_bytes && (rows & (8u * bh - 1u)) == 0 && (slices & (bd - 1u)) == 0) {
-        uint64_t total = (uint64_t)(slices >> td) * blocks_y * gobs_x * block;
+        uint64_t total;
+        if (__builtin_mul_overflow((uint64_t)(slices >> td) * blocks_y, gobs_x, &total) ||
+            __builtin_mul_overflow(total, block, &total)) return -1;   /* total envolvía y fn recibía un tamaño falso */
+        if (total > SIZE_MAX) return -1;   // r33: the cast truncated the span fn was handed
         return total && fn(bl, (size_t)total, ctx) ? 1 : 0;
     }
     const gob_segments *gob = &g_segments[nvn_gob_order(d) != 0];

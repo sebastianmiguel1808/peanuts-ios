@@ -244,6 +244,7 @@ static int guest_page_mapped(uintptr_t p) {   // p: a guest address (page aligne
 }
 uint64_t dm_guest_unmapped(uintptr_t a, size_t n) {
     uint64_t c = 0; if (!n) return 0;
+    if (n > UINTPTR_MAX - a) n = UINTPTR_MAX - a;   // r40: a+n wrapped and the range read as empty
     for (uintptr_t p = a & ~(uintptr_t)0xFFF; p < a + n; p += 0x1000) c += !guest_page_mapped(p);
     return c;
 }
@@ -264,6 +265,7 @@ static size_t guest_copy(void *d, const void *s, size_t n) {
 }
 uint64_t dm_guest_read_mapped(void *dst, uintptr_t a, size_t n) {
     uint64_t c = 0; uint8_t *d = dst;
+    if (n > UINTPTR_MAX - a) { memset(d, 0, n); return 1; }   // r40: a+n wrapped, dst left uninitialised
     for (uintptr_t p = a; p < a + n; ) {
         uintptr_t e = (p & ~(uintptr_t)0xFFF) + 0x1000; if (e > a + n) e = a + n;
         if (!guest_page_mapped(p & ~(uintptr_t)0xFFF)) { memset(d + (p - a), 0, e - p); c++; p = e; continue; }
@@ -315,9 +317,16 @@ static void maps_red(const char *what, uintptr_t a, size_t n, int err) {
                     c >= mx - 64 ? ": at the limit, a change that splits a mapping fails" : "");
 }
 static int guest_release(uintptr_t lo, uintptr_t hi) {
-    if (dm_gfx_guest_release(lo, hi)) return 1;
+    /* r81: rangos guest alineados a 4 KiB; en host de 16 KiB mmap/mprotect con lo no
+       alineado a página host da EINVAL y el mprotect de reserva mataba el proceso.
+       Se libera solo el interior en páginas host completas; bordes parciales quedan
+       (return 0: no son páginas cero, el llamante limpia como en el fallo de mmap) */
+    uintptr_t pg = (uintptr_t)getpagesize(), olo = lo, ohi = hi;
+    lo = (lo + pg - 1) & ~(pg - 1); hi &= ~(pg - 1);
+    if (hi <= lo) return 0;
+    if (dm_gfx_guest_release(lo, hi)) return lo == olo && hi == ohi;
     // The block's flags and name (plat_guestmap.h): it merges with its neighbours again (without MAP_NORESERVE it stayed a mapping of its own for the process's life)
-    if (mmap((void *)lo, hi - lo, PROT_NONE, PLAT_GUEST_MAP | MAP_FIXED, -1, 0) != MAP_FAILED) { plat_mem_name_guest((void *)lo, hi - lo); return 1; }
+    if (mmap((void *)lo, hi - lo, PROT_NONE, PLAT_GUEST_MAP | MAP_FIXED, -1, 0) != MAP_FAILED) { plat_mem_name_guest((void *)lo, hi - lo); return lo == olo && hi == ohi; }
     int err = errno;
     static _Atomic int nred; if (atomic_fetch_add(&nred, 1) < 8) LOG("[RED] guest memory %#lx+%#lx not given back (errno %d): it stays resident", (unsigned long)lo, (unsigned long)(hi - lo), err);
     maps_red("guest_release mmap", lo, hi - lo, err);
@@ -577,7 +586,7 @@ static void *regions_thread(void *arg) {
     const char *path = arg; char tmp[1024]; snprintf(tmp, sizeof tmp, "%s.partial", path);
     uint64_t hpg = (uint64_t)getpagesize();
     for (;;) {
-        FILE *f = fopen(tmp, "w");
+        unlink(tmp); FILE *f = fopen(tmp, "wx"); /* r83: un symlink plantado en el .partial truncaba su destino cada 2 s */
         if (f) {
             fprintf(f, "# alias region %#llx; offset\tsize\treturns to\tmapped\tfirst opened\tend of the last opened (region-relative; - = none)\tvia (sdk offset)\n", (unsigned long long)g_alias_cap);
             pthread_mutex_lock(&g_rgn_lock); int n = g_nrgn; region_t *t = malloc(sizeof *t * (size_t)(n ? n : 1)); if (t && n) memcpy(t, g_rgn, sizeof *t * (size_t)n); pthread_mutex_unlock(&g_rgn_lock);
@@ -744,7 +753,9 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
             pthread_mutex_unlock(&g_map_lock); regs[0] = 0x10801; return 0;
         }
         int rc = 0;
-        if (size > g_heap_cur) { dm_gfx_guest_open(g_heap + g_heap_cur, size - g_heap_cur); rc = mprotect(g_heap + g_heap_cur, size - g_heap_cur, PROT_READ | PROT_WRITE); }
+        if (size > g_heap_cur) {   /* r81: crecer alineado a 4 KiB daba EINVAL en host 16 KiB; abrir páginas host completas (como MapMemory) */
+            uintptr_t pg = (uintptr_t)getpagesize(), lo = ((uintptr_t)g_heap + g_heap_cur) & ~(pg - 1), hi = ((uintptr_t)g_heap + size + pg - 1) & ~(pg - 1);
+            dm_gfx_guest_open((void *)lo, hi - lo); rc = mprotect((void *)lo, hi - lo, PROT_READ | PROT_WRITE); }
         else if (size < g_heap_cur) {   // the open size goes first: a host reader that finds a page inside it (dm_guest_unmapped) must not find it inaccessible
             size_t was = g_heap_cur; g_heap_cur = size;
             (void)guest_release((uintptr_t)g_heap + size, (uintptr_t)g_heap + was);
@@ -953,7 +964,12 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
         regs[0] = 0; return 0;
     }
     case 0x26: {  // Break(reason, ptr, size): SDK fatal abort
-        uint32_t res = (regs[1] && regs[2] >= 4) ? *(uint32_t *)regs[1] : 0;
+        /* r98: ptr es del guest y se desreferenciaba tal cual: un Break
+         * de notificación (bit 31, continúa) con ptr inválido tumbaba el
+         * host en vez de loguear y seguir. Lectura protegida, como
+         * OutputDebugString. */
+        uint32_t res = 0;
+        if (regs[1] && regs[2] >= 4) dm_guest_read_mapped(&res, (uintptr_t)regs[1], sizeof res);
         module_t *mm = module_of((void *)regs[30]);
         static int nb;
         LOG("Break#%d reason=%#llx Result=%#x svc at %s+%#llx", ++nb, regs[0], res, mm ? mm->name : "?", orig_addr);
@@ -966,7 +982,15 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
     // gated by g_hook_pack: every other run keeps x0 = 0 (Result) and the tick in x1, as before
     case 0x1E: guest_clock_read_wait(); regs[1] = guest_ticks(); regs[0] = g_hook_pack ? regs[1] : 0; return 0;
     case 0x27: {  // OutputDebugString(str, len)
-        if (g_flag.dbg) fprintf(stderr, "[guest] %.*s\n", (int)regs[1], (char *)regs[0]);
+        /* r40: len is the guest's word: (int)len of a huge len is a negative
+         * %.*s precision (print to the next NUL, past the guest's buffer).
+         * Bounded copy through the mapped-page reader, as diag Put. */
+        if (g_flag.dbg && regs[0] && regs[1]) {
+            char buf[4096] = {0};
+            size_t n = regs[1] > sizeof buf - 1 ? sizeof buf - 1 : (size_t)regs[1];
+            dm_guest_read_mapped(buf, (uintptr_t)regs[0], n);
+            fprintf(stderr, "[guest] %.*s\n", (int)n, buf);
+        }
         regs[0] = 0; return 0;
     }
     case 0x29: {  // GetInfo(out*, id, handle, subid) → x1 = value

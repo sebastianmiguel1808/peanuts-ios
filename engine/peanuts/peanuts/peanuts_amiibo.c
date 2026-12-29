@@ -50,10 +50,10 @@ void *peanuts_amiibo_force(const char *name) {
         int on = e && !strcmp(e, "1");
         if (atomic_exchange(&g_enabled, on) < 0) LOG("amiibo: %s for this game (PN_AMIIBO)", on ? "on, Peanuts' stand takes nfc and nfp" : "off, hle_sdk16.c's nfc and nfp");
     }
-    if (name[0] != '_' || strncmp(name, "_ZN2nn3nf", 9) || !enabled()) return NULL;   // nn::nfc and nn::nfp only: every other name goes by at once
+    if (!name || name[0] != '_' || strncmp(name, "_ZN2nn3nf", 9) || !enabled()) return NULL;   // r35   // nn::nfc and nn::nfp only: every other name goes by at once
     unsigned long sz; const hle_force_ent *tab = (const hle_force_ent *)plat_table("pnamiibo", &sz);
     for (unsigned long i = 0; tab && i < sz / sizeof *tab; i++)
-        if (!strcmp(tab[i].name, name)) return tab[i].fn;
+        if (tab[i].name && !strcmp(tab[i].name, name)) return tab[i].fn;   // r35
     return NULL;
 }
 
@@ -103,23 +103,31 @@ static uint64_t mono_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC
 // ---------- the app's description of an amiibo ----------
 static int hexval(int c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1; }
 static int unhex(const char *s, size_t len, uint8_t *out, size_t n) {   // exactly 2n hex digits
-    if (len != 2 * n) return 0;
-    for (size_t i = 0; i < n; i++) { int a = hexval(s[2 * i]), b = hexval(s[2 * i + 1]); if (a < 0 || b < 0) return 0; out[i] = (uint8_t)(a << 4 | b); }
+    // r86: decoded in place, a value that turned invalid halfway left its first bytes
+    // written over the field -- with an earlier valid line's need bit still set, the
+    // tag was accepted with a spliced id/uid/mii. Decode aside, commit only whole.
+    uint8_t tmp[256];   // the largest field decoded is an area (AREA = 0xd8)
+    if (!s || !out || len != 2 * n || n > sizeof tmp) return 0;   // r35
+    for (size_t i = 0; i < n; i++) { int a = hexval(s[2 * i]), b = hexval(s[2 * i + 1]); if (a < 0 || b < 0) return 0; tmp[i] = (uint8_t)(a << 4 | b); }
+    memcpy(out, tmp, n);
     return 1;
 }
 static int date(const char *s, size_t len, NfpDate *d) {
-    unsigned y, m, dd; char buf[16];
-    if (len >= sizeof buf) return 0;
+    unsigned y, m, dd; char buf[16]; int used = 0;
+    if (!s || !d || len >= sizeof buf) return 0;   // r35
     memcpy(buf, s, len); buf[len] = 0;
-    if (sscanf(buf, "%4u-%2u-%2u", &y, &m, &dd) != 3 || y < 2000 || y > 2099 || !m || m > 12 || !dd || dd > 31) return 0;
+    if (sscanf(buf, "%4u-%2u-%2u%n", &y, &m, &dd, &used) != 3 || used != (int)len || y < 2000 || y > 2099 || !m || m > 12 || !dd || dd > 31) return 0;   // r35: trailing junk accepted
+    { static const uint8_t dim[12] = {31,28,31,30,31,30,31,31,30,31,30,31};   // r86: Feb 31 was a written/created date
+      if (dd > dim[m - 1] + (m == 2 && y % 4 == 0)) return 0; }
     d->year = (uint16_t)y; d->month = (uint8_t)m; d->day = (uint8_t)dd; return 1;
 }
-static void copy(char *dst, size_t cap, const char *s, size_t len) { if (len >= cap) len = cap - 1; memcpy(dst, s, len); dst[len] = 0; }
+static void copy(char *dst, size_t cap, const char *s, size_t len) { if (!dst || !cap) return; if (!s) len = 0; if (len >= cap) len = cap - 1; if (len) memcpy(dst, s, len); dst[len] = 0; }   // r35: cap=0 underflowed
 // Lines "key=value": key, id (16 hex), uid (14 hex), name (UTF-8, at most 40 bytes), mii (0x58 bytes in hex), created, written, today (YYYY-MM-DD), writes,
 // dir (where the areas are written), title (the running game), area=<access ID, 8 hex>:<the area's bytes in hex>. 0 when id, uid, mii or dir is missing or bad
 static int parse(const char *desc, tag_t *t) {
+    if (!t) return 0;   // r35
     memset(t, 0, sizeof *t);
-    int need = 0;
+    int need = 0, dup = 0;   // r86: a repeated id/uid/mii/dir silently replaced (or spliced) the first
     for (const char *p = desc; p && *p; ) {
         const char *end = strchr(p, '\n'); size_t n = end ? (size_t)(end - p) : strlen(p);
         const char *eq = memchr(p, '=', n);
@@ -127,21 +135,22 @@ static int parse(const char *desc, tag_t *t) {
             size_t k = (size_t)(eq - p), vl = n - k - 1; const char *v = eq + 1;
 #define IS(name) (k == sizeof name - 1 && !memcmp(p, name, k))
             if (IS("key")) copy(t->key, sizeof t->key, v, vl);
-            else if (IS("id")) need |= unhex(v, vl, t->id, 8) ? 1 : 0;
-            else if (IS("uid")) need |= unhex(v, vl, t->uid, 7) ? 2 : 0;
-            else if (IS("mii")) need |= unhex(v, vl, t->mii, sizeof t->mii) ? 4 : 0;
-            else if (IS("dir")) { copy(t->dir, sizeof t->dir, v, vl); if (vl && vl < sizeof t->dir) need |= 8; }
+            else if (IS("id")) { if (need & 1) dup = 1; need |= unhex(v, vl, t->id, 8) ? 1 : 0; }
+            else if (IS("uid")) { if (need & 2) dup = 1; need |= unhex(v, vl, t->uid, 7) ? 2 : 0; }
+            else if (IS("mii")) { if (need & 4) dup = 1; need |= unhex(v, vl, t->mii, sizeof t->mii) ? 4 : 0; }
+            else if (IS("dir")) { if (need & 8) dup = 1; copy(t->dir, sizeof t->dir, v, vl); if (vl && vl < sizeof t->dir) need |= 8; }
             else if (IS("name")) copy(t->name, sizeof t->name, v, vl);
             else if (IS("title")) copy(t->title, sizeof t->title, v, vl);
             else if (IS("created")) date(v, vl, &t->created);
             else if (IS("written")) date(v, vl, &t->written);
             else if (IS("today")) date(v, vl, &t->today);
-            else if (IS("writes")) { char b[8]; copy(b, sizeof b, v, vl); t->writes = (uint16_t)strtoul(b, NULL, 10); }
+            else if (IS("writes")) { char b[8]; copy(b, sizeof b, v, vl); char *end = NULL; unsigned long w = strtoul(b, &end, 10); if (end && *end == 0 && w <= 65535) t->writes = (uint16_t)w; }   // r35: junk/negative/huge cast silently
             else if (IS("area") && vl > 9 && v[8] == ':' && t->nareas < AREAS) {
                 uint8_t a[4]; area_t *ar = &t->area[t->nareas];
                 size_t dl = vl - 9;
                 if (unhex(v, 8, a, 4) && dl % 2 == 0 && dl / 2 <= AREA && unhex(v + 9, dl, ar->data, dl / 2)) {
                     ar->access = (uint32_t)a[0] << 24 | (uint32_t)a[1] << 16 | (uint32_t)a[2] << 8 | a[3];
+                    for (int i = 0; i < t->nareas; i++) if (t->area[i].access == ar->access) dup = 1;   // r86: two areas, one access ID: the second was unreachable, its writes went to the first
                     memset(ar->data + dl / 2, 0, AREA - dl / 2);
                     t->nareas++;
                 }
@@ -153,12 +162,14 @@ static int parse(const char *desc, tag_t *t) {
     if (!t->today.year) t->today = t->written.year ? t->written : (NfpDate){2026, 1, 1};
     if (!t->created.year) t->created = t->today;
     if (!t->written.year) t->written = t->created;
-    return need == 15;
+    return need == 15 && !dup;
 }
 
 // ---------- the helper thread: finds, lifts and writes ----------
-static int area_of(const tag_t *t, uint32_t access) { for (int i = 0; i < t->nareas; i++) if (t->area[i].access == access) return i; return -1; }
+static int area_of(const tag_t *t, uint32_t access) { if (!t) return -1; int n = t->nareas < 0 ? 0 : t->nareas > AREAS ? AREAS : t->nareas; for (int i = 0; i < n; i++) if (t->area[i].access == access) return i; return -1; }   // r35: corrupt nareas read past area[]
 static void queue_write(int idx) {   // under g_mu: the area idx of the tag on the stand, as it is now
+    if (idx < 0 || idx >= AREAS || idx >= g_on.nareas) return;   // r35
+    if (g_nw < 0 || g_nw > WRITES) g_nw = 0;
     if (g_nw == WRITES) { memmove(g_w, g_w + 1, sizeof g_w[0] * (WRITES - 1)); g_nw--; LOG("[RED] amiibo: writes pile up; the oldest is dropped"); }
     write_t *w = &g_w[g_nw++];
     snprintf(w->dir, sizeof w->dir, "%s", g_on.dir); snprintf(w->title, sizeof w->title, "%s", g_on.title);
@@ -167,7 +178,8 @@ static void queue_write(int idx) {   // under g_mu: the area idx of the tag on t
 }
 static int put(const char *dir, const char *name, const void *data, size_t n) {
     char path[600], tmp[620];
-    snprintf(path, sizeof path, "%s/%s", dir, name); snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    if (!dir || !name || (!data && n)) return 0;   // r35
+    if (snprintf(path, sizeof path, "%s/%s", dir, name) >= (int)sizeof path || snprintf(tmp, sizeof tmp, "%s.tmp", path) >= (int)sizeof tmp) { LOG("[RED] amiibo: path too long, not written"); return 0; }   // r35: truncated path wrote another file
     FILE *f = fopen(tmp, "wb");
     if (!f) { LOG("[RED] amiibo: cannot write %s: %s", tmp, strerror(errno)); return 0; }
     int ok = fwrite(data, 1, n, f) == n; ok &= fclose(f) == 0;
@@ -175,11 +187,12 @@ static int put(const char *dir, const char *name, const void *data, size_t n) {
     LOG("[RED] amiibo: %s not written: %s", path, strerror(errno)); remove(tmp); return 0;
 }
 static void do_write(const write_t *w) {
+    if (!w) return;   // r35
     char name[64], text[96];
     snprintf(name, sizeof name, "area-%08x.bin", w->access);
     if (!put(w->dir, name, w->data, AREA)) return;
     snprintf(name, sizeof name, "area-%08x.title", w->access);
-    put(w->dir, name, w->title, strlen(w->title));
+    put(w->dir, name, w->title, strnlen(w->title, sizeof w->title));   // r35
     int n = snprintf(text, sizeof text, "writes=%u\nwritten=%04u-%02u-%02u\n", w->writes, w->written.year, w->written.month, w->written.day);
     put(w->dir, "common.txt", text, (size_t)n);
     LOG("amiibo: area %08x written (%u writes)", w->access, w->writes);
@@ -200,6 +213,7 @@ static void *ticker(void *arg) {
             if (g_state == ST_SEARCH && g_has_ready) { g_on = g_ready; g_has_ready = 0; g_has_on = 1; g_state = ST_FOUND; act = 1; }
         }
         if (g_lift_at && now >= g_lift_at) { g_lift_at = 0; if (g_state == ST_FOUND) lift_locked(&deact); }
+        if (g_nw < 0 || g_nw > WRITES) g_nw = 0;   // r35: negative g_nw made memmove huge
         if (g_nw) {
             write_t w = g_w[0]; memmove(g_w, g_w + 1, sizeof g_w[0] * (size_t)(g_nw - 1)); g_nw--;
             pthread_mutex_unlock(&g_mu); do_write(&w); pthread_mutex_lock(&g_mu);
@@ -233,8 +247,13 @@ static void start_once(void) {   // the condition variables on the monotonic clo
 static void ensure(void) { pthread_once(&g_once, start_once); }   // before g_mu is taken by an entry that may signal g_cv
 
 // ---------- the app's side (dev.peanuts.Bridge) ----------
+// Peanuts iOS: estas 4 se buscan por dlsym desde Swift (AmiiboBase)
+// y el motor compila -fvisibility=hidden: sin visibility("default")
+// quedaban private-extern, fuera de la trie de exportación, y
+// dlsym devolvía NULL siempre pese a la raíz -Wl,-u (bucle r1 CI).
+#define PN_AMIIBO_API __attribute__((visibility("default")))
 // Puts an amiibo on the stand: found at once when the game searches (1), else kept for its next search (2); 0 when the description is not usable
-int nxhost_peanuts_amiibo_place(const char *desc) {
+PN_AMIIBO_API int nxhost_peanuts_amiibo_place(const char *desc) {
     if (!enabled()) { LOG("amiibo: off for this game, or its modules not loaded yet; nothing placed"); return 0; }
     tag_t *t = malloc(sizeof *t);
     if (!t) return 0;
@@ -257,7 +276,7 @@ int nxhost_peanuts_amiibo_place(const char *desc) {
     return r;
 }
 // Takes the amiibo off the stand, and the one placed in advance
-void nxhost_peanuts_amiibo_remove(void) {
+PN_AMIIBO_API void nxhost_peanuts_amiibo_remove(void) {
     int deact = 0; uint64_t db;
     pthread_mutex_lock(&g_mu);
     g_has_ready = 0; g_find_at = 0;
@@ -269,7 +288,7 @@ void nxhost_peanuts_amiibo_remove(void) {
 // Sleeps until the game's amiibo library is not in state was any more (nfp's Initialize sets 1, Finalize 0), at most ms; the state then. -1 when amiibo is
 // off for this game, -2 while the game's modules are not loaded yet (whether it is on is not known before: the caller asks again a moment later). The
 // app's waiting thread (dev.peanuts.amiibo.AmiiboWatch) reads the stand only while the library is open: a game that never opens it costs a sleeping thread
-int nxhost_peanuts_amiibo_wait_lib(int was, int ms) {
+PN_AMIIBO_API int nxhost_peanuts_amiibo_wait_lib(int was, int ms) {
     if (atomic_load(&g_enabled) < 0) return -2;
     if (!enabled()) return -1;
     ensure();
@@ -286,7 +305,7 @@ int nxhost_peanuts_amiibo_wait_lib(int was, int ms) {
 // loaded yet; with 0 nothing else here counts), lib (1 initialized),
 // state (the device state above), search (how many searches so far), searching_ms (0 when not searching), on (the key on the stand), ready (the key placed
 // in advance), reads (mounts of the tag on the stand), access (the last area the game opened, hex)
-size_t nxhost_peanuts_amiibo_status(char *out, size_t cap) {
+PN_AMIIBO_API size_t nxhost_peanuts_amiibo_status(char *out, size_t cap) {
     pthread_mutex_lock(&g_mu);
     uint64_t ms = g_state == ST_SEARCH && g_search_at ? (mono_ns() - g_search_at) / 1000000ull : 0;
     int n = snprintf(out, cap, "enabled=%d\nlib=%d\nstate=%d\nsearch=%u\nsearching_ms=%llu\non=%s\nready=%s\nreads=%u\naccess=%08x\n", enabled(), g_lib, g_state, g_search,

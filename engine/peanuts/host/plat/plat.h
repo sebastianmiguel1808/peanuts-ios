@@ -61,10 +61,14 @@ int getpagesize(void);
 #define TIMER_ABSTIME 1
 #endif
 static inline int plat_clock_nanosleep(clockid_t c, int flags, const struct timespec *req, struct timespec *rem) {
+    if (!req) return EFAULT;
+    if (req->tv_nsec < 0 || req->tv_nsec >= 1000000000L) return EINVAL;
     if (!(flags & TIMER_ABSTIME)) return nanosleep(req, rem) ? errno : 0;
     struct timespec now, rel;
     if (clock_gettime(c, &now)) return errno;
-    rel.tv_sec = req->tv_sec - now.tv_sec;
+    /* Capar antes de restar: req->tv_sec extremo desbordaba con signo. */
+    if (req->tv_sec < now.tv_sec - 1) return 0;   /* extremo negativo: restar desbordaba con signo */
+    rel.tv_sec = (req->tv_sec - now.tv_sec > 31536000) ? 31536000 : req->tv_sec - now.tv_sec;
     rel.tv_nsec = req->tv_nsec - now.tv_nsec;
     if (rel.tv_nsec < 0) { rel.tv_nsec += 1000000000L; rel.tv_sec--; }
     if (rel.tv_sec < 0) return 0;
@@ -84,29 +88,79 @@ static inline int plat_gettid(void) {
 }
 #define gettid() plat_gettid()
 static inline int plat_pipe2(int fds[2], int flags) {
+    if (!fds || (flags & ~(O_CLOEXEC | O_NONBLOCK))) { errno = EINVAL; return -1; }   /* como Linux */
     if (pipe(fds) != 0) return -1;
-    if (flags & O_CLOEXEC) {
-        fcntl(fds[0], F_SETFD, FD_CLOEXEC);
-        fcntl(fds[1], F_SETFD, FD_CLOEXEC);
-    }
-    if (flags & O_NONBLOCK) {
-        fcntl(fds[0], F_SETFL, O_NONBLOCK);
-        fcntl(fds[1], F_SETFL, O_NONBLOCK);
+    /* fcntl sin comprobar (como plat_accept4 en la ronda 1): un
+     * O_NONBLOCK no aplicado dejaba el pipe bloqueante contra lo
+     * que el llamante espera de pipe2. */
+    for (int i = 0; i < 2; i++) {
+        if ((flags & O_CLOEXEC) && fcntl(fds[i], F_SETFD, FD_CLOEXEC) != 0) goto fail;
+        if (flags & O_NONBLOCK) {
+            int fl = fcntl(fds[i], F_GETFL, 0);
+            if (fl < 0 || fcntl(fds[i], F_SETFL, fl | O_NONBLOCK) != 0) goto fail;
+        }
     }
     return 0;
+fail: { int e = errno; close(fds[0]); close(fds[1]); errno = e; return -1; }
 }
 #define pipe2(fds, flags) plat_pipe2((fds), (flags))
 #ifndef SOCK_CLOEXEC
-#define SOCK_CLOEXEC 0x80000   // valor Linux; solo lo lee plat_accept4
+#define SOCK_CLOEXEC 0x80000   // valor Linux; lo leen plat_socket/plat_accept4, nunca el kernel Darwin
 #endif
 #ifndef SOCK_NONBLOCK
-#define SOCK_NONBLOCK 0x800    // valor Linux; solo lo lee plat_accept4
+#define SOCK_NONBLOCK 0x800    // valor Linux; lo leen plat_socket/plat_accept4, nunca el kernel Darwin
 #endif
+/* SO_NOSIGPIPE comprobado: MSG_NOSIGNAL es 0 en Darwin (arriba), así
+ * que sin esta opción un send a un peer cerrado mata el proceso con
+ * SIGPIPE en vez de devolver EPIPE al guest. Si no se puede poner, el
+ * socket no se entrega: fallar al crear es veraz, morir al enviar no. */
+static inline int plat_sock_nosigpipe(int s) {
+    int one = 1;
+    return setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+}
+/* socket() con los bits Linux en el tipo (pn_net: SOCK_CLOEXEC|
+ * SOCK_NONBLOCK): Darwin no los conoce como flags de tipo, así que
+ * pasarlos tal cual o rechaza la creación o los ignora y el socket
+ * queda bloqueante contra lo que pn_net espera (connect sin
+ * EINPROGRESS, esperas por pn_wait_fd que nunca llegan a correr).
+ * Se quitan del tipo y se aplican con fcntl, comprobado, como
+ * plat_accept4; y todo socket creado por aquí lleva SO_NOSIGPIPE,
+ * que cubre también los send de pn_ssl sobre el mismo descriptor. */
+static inline int plat_socket(int domain, int type, int protocol) {
+    if (type & ~(0xff | SOCK_CLOEXEC | SOCK_NONBLOCK)) { errno = EINVAL; return -1; }
+    int s = socket(domain, type & 0xff, protocol);
+    if (s < 0) return -1;
+    if (plat_sock_nosigpipe(s) != 0) goto fail;
+    if ((type & SOCK_CLOEXEC) && fcntl(s, F_SETFD, FD_CLOEXEC) != 0) goto fail;
+    if (type & SOCK_NONBLOCK) {
+        int fl = fcntl(s, F_GETFL, 0);
+        if (fl < 0 || fcntl(s, F_SETFL, fl | O_NONBLOCK) != 0) goto fail;
+    }
+    return s;
+fail: { int e = errno; close(s); errno = e; return -1; }
+}
+#define socket(domain, type, protocol) plat_socket((domain), (type), (protocol))
 static inline int plat_accept4(int s, struct sockaddr *addr, socklen_t *len, int flags) {
     int c = accept(s, addr, len);
     if (c < 0) return -1;
-    if (flags & SOCK_CLOEXEC) fcntl(c, F_SETFD, FD_CLOEXEC);
-    if (flags & SOCK_NONBLOCK) fcntl(c, F_SETFL, O_NONBLOCK);
+    /* El aceptado no hereda de forma garantizada el SO_NOSIGPIPE del
+     * que escucha: se pone aquí, comprobado, como en plat_socket. */
+    if (plat_sock_nosigpipe(c) != 0) {
+        int e = errno; close(c); errno = e; return -1;
+    }
+    /* fcntl sin comprobar: si O_NONBLOCK no se aplicaba, el socket
+     * aceptado quedaba bloqueante contra lo que pn_net espera de
+     * él (EAGAIN + pn_wait_fd con su SO_RCVTIMEO) y el hilo guest
+     * se colgaba en el primer recv sin datos. */
+    if ((flags & SOCK_CLOEXEC) && fcntl(c, F_SETFD, FD_CLOEXEC) != 0) {
+        int e = errno; close(c); errno = e; return -1;
+    }
+    if (flags & SOCK_NONBLOCK) {
+        int fl = fcntl(c, F_GETFL, 0);
+        if (fl < 0 || fcntl(c, F_SETFL, fl | O_NONBLOCK) != 0) {
+            int e = errno; close(c); errno = e; return -1;
+        }
+    }
     return c;
 }
 #define accept4(s, addr, len, flags) plat_accept4((s), (addr), (len), (flags))
@@ -119,6 +173,7 @@ static inline int plat_accept4(int s, struct sockaddr *addr, socklen_t *len, int
 // y son las que usa el código iOS de nxnative. CI #25.
 #include <mach/mach.h>
 static inline void *plat_mmap_fixed_noreplace(void *at, size_t size) {
+    if (!size) return MAP_FAILED;
     vm_address_t a = (vm_address_t)at;
     if (vm_allocate(mach_task_self(), &a, (vm_size_t)size, VM_FLAGS_FIXED) != KERN_SUCCESS)
         return MAP_FAILED;
@@ -174,6 +229,7 @@ PLAT_FN int64_t plat_process_age_ns(void);    // how long ago the process was cr
 // pthread_cond_timedwait (0, ETIMEDOUT, ...); a deadline already past
 // is ETIMEDOUT without waiting, as there.
 static inline int plat_cond_init_mono(pthread_cond_t *cv) {
+    if (!cv) return EINVAL;
 #if PLAT_APPLE
     return pthread_cond_init(cv, NULL);
 #else
@@ -184,10 +240,14 @@ static inline int plat_cond_init_mono(pthread_cond_t *cv) {
 #endif
 }
 static inline int plat_cond_timedwait_mono(pthread_cond_t *cv, pthread_mutex_t *mu, const struct timespec *abstime) {
+    if (!cv || !mu) return EINVAL;
 #if PLAT_APPLE
+    if (!abstime || abstime->tv_nsec < 0 || abstime->tv_nsec >= 1000000000L)
+        return EINVAL;   /* abstime inválido: rel salía con tv_nsec fuera de rango */
     struct timespec now, rel;
     clock_gettime(CLOCK_MONOTONIC, &now);
-    rel.tv_sec = abstime->tv_sec - now.tv_sec;
+    if (abstime->tv_sec < now.tv_sec - 1) return ETIMEDOUT;   /* idem, extremo negativo */
+    rel.tv_sec = (abstime->tv_sec - now.tv_sec > 31536000) ? 31536000 : abstime->tv_sec - now.tv_sec;
     rel.tv_nsec = abstime->tv_nsec - now.tv_nsec;
     if (rel.tv_nsec < 0) { rel.tv_nsec += 1000000000L; rel.tv_sec--; }
     if (rel.tv_sec < 0) return ETIMEDOUT;

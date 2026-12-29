@@ -253,7 +253,11 @@ static void on_crash(int sig, siginfo_t *si, void *uc_) {
         if (write(2, b, (size_t)n) < 0) {}
         _exit(128 + sig);
     }
-    funlockfile(stderr);
+    // r23: keep the stderr lock for the whole dump. Releasing it here (the old
+    // code) let another thread take stderr between the check and the first
+    // fprintf and block this handler on it, with SIGALRM parked in crash_gate
+    // on the other thread: no dump, no exit. The lock is recursive for this
+    // thread, so the dump hook may still fprintf.
     diag_flush_repeats(1);   // #976, the game log's pending repeat count; trylock, never blocks here
     fprintf(stderr, "[dm] CRASH sig=%d", sig);
     off("addr", (uint64_t)si->si_addr); off("pc", PLAT_UC_PC(uc)); off("lr", PLAT_UC_LR(uc));
@@ -295,8 +299,10 @@ static void on_crash(int sig, siginfo_t *si, void *uc_) {
     if (g_dump_hook) g_dump_hook();
     // Hand the signal on to the handler that was there before ours (debuggerd's, behind ART's libsigchain), so the phone also writes a tombstone and logs a native backtrace with
     // libnxhost's symbols. A fault returns and runs the instruction again into that handler; abort and the others are raised again. SIGALRM (the watchdogs) ends here
+    fflush(stderr);
+    funlockfile(stderr);
     if (sig != SIGALRM && crash_prev[sig].sa_handler != SIG_IGN) {
-        fflush(stderr); sigaction(sig, &crash_prev[sig], 0);
+        sigaction(sig, &crash_prev[sig], 0);
         if (sig == SIGSEGV || sig == SIGBUS || sig == SIGILL || sig == SIGTRAP) return;
         sigset_t un; sigemptyset(&un); sigaddset(&un, sig); pthread_sigmask(SIG_UNBLOCK, &un, 0);   // the handler runs with sig blocked
         raise(sig);
@@ -312,7 +318,7 @@ static void altstack_key_init(void) { if (pthread_key_create(&g_altstack_key, al
 void crash_thread_init(void) {
     pthread_once(&g_altstack_once, altstack_key_init);
     if (pthread_getspecific(g_altstack_key)) return;                 // Repeated calls on the same thread do not allocate again
-    stack_t ss = {.ss_sp = malloc(65536), .ss_size = 65536}; sigaltstack(&ss, 0);
+    stack_t ss = {.ss_sp = malloc(65536), .ss_size = 65536}; if (!ss.ss_sp) die("crash alternate stack allocation"); sigaltstack(&ss, 0);
     pthread_setspecific(g_altstack_key, ss.ss_sp);
 }
 void crash_install(void) {
@@ -322,12 +328,16 @@ void crash_install(void) {
     // Both watchdogs are turned on only when a test explicitly sets DM_WATCH / DM_WATCH_STALL: the product (the player launches from the desktop, no environment variables) turns on neither.
     // Found by reading the code: iOS main.m did setenv DM_WATCH=30 by default → the player's launch was killed by SIGALRM at 30 s; the no-progress watchdog defaulted to 15 s → the pause menu (ticks stopped) was killed at 15 s
     const char *watch = getenv("DM_WATCH"), *stall = getenv("DM_WATCH_STALL");
-    if (watch) alarm(atoi(watch));
+    /* r95: "=0" encendía el watchdog de stall (15 s) en vez de apagarlo,
+     * y atoi de un valor enorme era UB. Solo segundos positivos, acotados. */
+    long ws = watch ? strtol(watch, NULL, 10) : 0, ss = stall ? strtol(stall, NULL, 10) : 0;
+    if (ws > 0) alarm((unsigned)(ws > 86400 ? 86400 : ws));
     // DM_STALL_DUMP
     const char *sdump = getenv("DM_STALL_DUMP");
-    if (sdump && atoi(sdump) > 0) g_watch_dump_s = (unsigned)atoi(sdump);
-    if (watch || stall || g_watch_dump_s) {
-        g_watch_stall = watch || stall ? (stall && atoi(stall) > 0 ? (unsigned)atoi(stall) : 15) : 0;
+    long ds = sdump ? strtol(sdump, NULL, 10) : 0;
+    if (ds > 0) g_watch_dump_s = (unsigned)(ds > 86400 ? 86400 : ds);
+    if (ws > 0 || ss > 0 || g_watch_dump_s) {
+        g_watch_stall = stall ? (ss > 0 ? (unsigned)(ss > 86400 ? 86400 : ss) : 0) : ws > 0 ? 15 : 0;
         atomic_store(&g_watch_last_ns, watch_now_ns());
         pthread_t th; if (pthread_create(&th, NULL, watchdog_main, NULL)) die("watchdog thread");
         pthread_detach(th);

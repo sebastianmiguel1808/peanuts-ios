@@ -60,6 +60,20 @@ typedef struct { uint32_t magic, pad; samp_par p; } samp_t;                     
 typedef struct { uint32_t magic, nstage; NVNshaderData sd[6]; uint64_t serial; } prog_t;     FITS(prog_t, NVNprogram);   // serial: table key for the replay layer's resolved result
 
 typedef struct { uint32_t magic, fenced; uint64_t fence; } sync_t;   /* fenced 2: by WindowAcquireTexture; 3 from a GL fence, fence = the GL layer's handle (nvn_sync.c GL interop) */                           FITS(sync_t, NVNsync);
+/* A sync is fenced on the queue thread and waited on another: publish the
+ * fence before the kind (release) and read the kind before the fence
+ * (acquire), or a waiter saw the new kind with the previous frame's fence
+ * (already complete) and ran while the new work was still in flight.
+ * QueueFenceSync and WindowAcquireTexture even wrote kind first. */
+static inline void sync_publish(sync_t *s, uint32_t kind, uint64_t fence) {
+    __atomic_store_n(&s->fence, fence, __ATOMIC_RELAXED);
+    __atomic_store_n(&s->fenced, kind, __ATOMIC_RELEASE);
+}
+static inline uint32_t sync_snapshot(const sync_t *s, uint64_t *fence) {
+    uint32_t kind = __atomic_load_n(&s->fenced, __ATOMIC_ACQUIRE);
+    *fence = __atomic_load_n(&s->fence, __ATOMIC_RELAXED);
+    return kind;
+}
 typedef struct { const pool_t *pool; int64_t off; } ev_builder_t;                             FITS(ev_builder_t, NVNeventBuilder);
 typedef struct { uint32_t magic; volatile uint32_t *val; const pool_t *pool; int64_t off; } ev_t; FITS(ev_t, NVNevent);
 

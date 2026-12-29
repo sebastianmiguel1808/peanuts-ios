@@ -15,10 +15,15 @@ dmsh_build.py job_for). Lo que cambia frente a Android:
   mentir sobre qué se construyó);
 - shaders: NVN -> SPIR-V con el traductor C# NativeAOT enlazado en la
   app (dmsh_xlate_main por ctypes sobre el binario principal), sin la
-  mitad Vulkan/Turnip: la librería queda como SPIR-V + reflexión en
-  shaders/spv-<DMSH_CHAIN>/ y la conversión SPIR-V -> MSL -> Metal la
-  hace el host al jugar/prewarm (SPIRV-Cross + newLibraryWithSource),
-  porque en el iPhone no hay xcrun;
+  mitad Vulkan/Turnip: la librería SPIR-V + reflexión queda en
+  shaders/spv-<cadena packer>/ y de ahí se convierte a MSL en
+  msl/b-<DMSH_CHAIN del host>/ (<clave>_b.runtime.metal +
+  <clave>_b.json y laterales, con las reescrituras dmsh_* de
+  apple-tools/ en proceso y la entrada nativa pn_spv_msl_main por
+  ctypes; sin subprocesos ni xcrun). Si esa entrada aún no está
+  enlazada en la app, la etapa lo dice, deja la marca
+  trabajo/shaders/msl-pendiente.tsv y no finge la librería Metal:
+  queda el SPIR-V y el sello exacto (ver audit r23);
 - actualización y DLC como el original: el constructor deja en
   trabajo/entradas.tsv el base y cada actualización/DLC que el
   escaneo encontró junto a él, y aquí se reimporta con TODAS las
@@ -51,15 +56,21 @@ Salida: 0 ok; 2 falta permiso de kit; 1 error con línea [RED] final.
 Progreso: líneas «progress <hechos> <total> <texto>» en stdout.
 """
 import argparse
+import errno
+import gzip
 import base64
 import hashlib
 import json
 import os
 import re
 import shutil
+import stat
 import struct
 import sys
+import time
+import unicodedata
 import zipfile
+import zlib
 from pathlib import Path
 
 VERSION_APP = "0.2.3"          # VERSION del original fijado
@@ -71,40 +82,609 @@ CLAVE_KITS_B64 = ("MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEqiFdh7Ic5uuyMd0tgHXulOuZ6
                   "m+5QKSmoWn/CqFn4naBB2gByWWcYMVR2Ot5JiLeIFB4pKC32Puf2FTp31g==")
 MAX_KIT = 64 << 20             # Kits.java MAX_KIT / MAX_UNPACKED
 MAX_DESCOMPRIMIDO = 256 << 20
+MAX_HELD = 16 << 20            # Kits.java MAX_HELD: kit.tsv, game.tsv,
+                               # patches.tsv y play files de un kit
+MAX_TABLA_KIT = 64 << 20       # tabla .tsv de un kit sin firmar:
+                               # la mayor real del catálogo
+                               # (shader_map de 0100AD80208A8000)
+                               # pesa 24,5 MB y MAX_HELD la rechazaba
+# Lo que esta app declara a un kit .pnk (FEATURES de ios-pack-ffi):
+# un kit que pida otra cosa no se coloca fingiendo que funciona.
+FEATURES_IOS = {"kit.options", "kit.recommend", "gfx.metal",
+                "companion.panel"}
+EPOCH_CURRENT = 3              # EPOCH_CURRENT de ios-pack-ffi
 
 
 class Error(Exception):
     pass
 
 
+_SECUENCIA_PARCIAL = 0
+_CERROJOS_BUILD = []
+# SHA por stat dentro de la etapa: sellar por contenido sin
+# rehashear la misma tabla en cada sello de la misma etapa.
+_CACHE_SHA = {}
+# Coherencia de tablas de módulo por stat dentro de la etapa:
+# changed.tsv se lee entero una vez, no en cada reuse/terminar.
+_CACHE_MODULO = {}
+# Veredicto del shader_map por stat: validarlo entero (todas
+# las filas, como la etapa de shaders) una vez por etapa.
+_CACHE_MAPA = {}
+
+
 def progreso(hechos, total, texto):
+    # El texto va en una línea que lee el vigilante C: un salto
+    # o control de un nombre/motivo forjaba líneas progress/[RED]
+    # ajenas. Los textos propios ya son fijos; esto es la red.
+    texto = re.sub(r"[\x00-\x1f\x7f-\x9f\u00ad\u180e"
+                   r"\u200b-\u200f\u2028\u2029\u202a-\u202e"
+                   r"\u2060\u2066-\u2069\ufeff\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180d\u2061-\u2064\u206a-\u206f\u3164\uffa0\ufff9-\ufffb\U000e0001\U000e0020-\U000e007f]+", " ",
+                   str(texto))
+    # El detalle llega a la tarjeta tal cual (vigilante C ->
+    # JSON -> Swift solo sanea controles): un aviso con build
+    # id de 64 hex o una ruta salía entero, mientras el error
+    # final sí se redacta. Solo si trae ruta/hex largo se paga
+    # el saneado completo; los textos fijos de cada llamada
+    # en bucle no lo necesitan.
+    # También hex agrupado (aa:bb:…) y base64 largo sin
+    # barra: no traían «/» ni racha de 32 y salían enteros
+    # aunque _sanear_motivo los redacta (r85).
+    if "/" in texto or "\\" in texto or re.search(
+            r"[0-9a-fA-F]{32,}|[A-Za-z0-9+/=_-]{40,}"
+            r"|[0-9a-fA-F]{2,32}[^0-9A-Za-z]{1,32}"
+            r"[0-9a-fA-F]{2,32}", texto):
+        texto = _sanear_motivo(texto, 300)
+    else:
+        texto = texto[:300].strip()
     print(f"progress {hechos} {total} {texto}", flush=True)
+
+
+def _es_sin_espacio(e):
+    return isinstance(e, OSError) and e.errno in (
+        errno.ENOSPC, errno.EDQUOT)
+
+
+def _error_espacio(que="construir"):
+    return Error(f"no hay espacio libre en el iPhone para {que}: "
+                 "libera espacio y vuelve a construir")
+
+
+def _sanear_motivo(texto, limite=300):
+    """Motivo para la tarjeta/[RED]: sin controles ni bidi que
+    forjen líneas, sin rutas absolutas (UUID del contenedor,
+    carpeta del jugador, dónde están sus claves) y sin hex
+    largo que pueda ser material de clave ecoado por una
+    herramienta o el importador. Queda el nombre del archivo."""
+    # Invisibles de formato tambien (U+200B-200F, U+2060,
+    # U+FEFF, U+00AD): partían visualmente el motivo y
+    # escondían caracteres sin ser controles Cc/bidi.
+    # Espacios Unicode tambien (NBSP y familia): no son
+    # controles y una huella separada por NBSP salía entera
+    # y al final split() la enseñaba con espacios normales.
+    texto = re.sub(r"[\x00-\x1f\x7f-\x9f\u00a0\u00ad\u1680\u180e"
+                   r"\u2000-\u200f\u2028\u2029\u202a-\u202e"
+                   r"\u202f\u205f\u2060\u2066-\u2069\u3000\ufeff\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180d\u2061-\u2064\u206a-\u206f\u3164\uffa0\ufff9-\ufffb\U000e0001\U000e0020-\U000e007f]+",
+                   " ", str(texto))
+    # Hex con separadores (huella aa:bb:… o aa-bb-…): cada
+    # grupo corto escapaba a la racha y la clave salía entera.
+    # Grupos de 2 a 32 (también mezclados: 10:10:12…) con el
+    # mismo separador y 32+ hex en total. Cerrar solo una
+    # lista de separadores la dejaba con # @ % ~ = ^ (r45),
+    # cerrar solo un signo la dejaba con «aa: bb:…», «aa::bb»,
+    # «aa - bb» o separadores Unicode (·, –, ：) y cerrar la
+    # racha a 4 la dejaba con «aa:::::bb», cinco espacios o
+    # «aa : : bb» (r47): el separador es una racha de 1 a 32
+    # caracteres no alfanuméricos ASCII, la misma en toda la
+    # huella, como Rust/C; la lista cerrada de signos dejaba
+    # entera la separada por •, ／ o é (r61), el «+» de grupos
+    # intermedios exigía tres grupos (r62) y Rust/C contaban
+    # el tope en bytes: 17 «é» (34 bytes) salía entera allí
+    # y aquí se redactaba (r64, corregido en Rust/C). La
+    # racha de invisibles de arriba ya viene colapsada a un
+    # espacio: 33 NBSP/ZWSP redactan aquí y Rust/C, que
+    # contaban cada invisible, la dejaban entera (r65,
+    # corregido en Rust/C colapsando igual). Antes que las
+    # rutas, como Rust: con la ruta primero, «<16>/<16>/<16>»
+    # se quedaba con el basename y enseñaba la última mitad
+    # aquí y en C, y en C el basename agrupado («a/b/<16>:
+    # <16>») salía entero (r66, corregido en C). Y una
+    # coincidencia que no llega a 32 no se consume (r67):
+    # re.sub la devolvía tal cual y seguía tras ella, así
+    # que «mac aa:bb:…» o «cafe <16>:<16>» casaban primero
+    # «ac aa»/«cafe <16>» y la huella real, que empieza
+    # dentro de esa coincidencia, salía entera aquí
+    # mientras Rust/C, que avanzan carácter a carácter, la
+    # redactaban. Al fallar se rebusca desde el segundo
+    # grupo: dentro del primero el lookbehind bloquea y el
+    # separador no trae hex, así que es el primer inicio
+    # posible y no hay reescaneo cuadrático (una coincidencia
+    # que falla mide <500 caracteres: <32 hex y separadores
+    # de 32 como mucho entre grupos de 2+).
+    patron = re.compile(
+        r"(?<![0-9a-fA-F])[0-9a-fA-F]{2,32}"
+        r"([^0-9A-Za-z]{1,32})"
+        r"(?:[0-9a-fA-F]{2,32}\1)*[0-9a-fA-F]{2,32}"
+        r"(?![0-9a-fA-F])")
+    partes, desde, buscar = [], 0, 0
+    while (m := patron.search(texto, buscar)) is not None:
+        if sum(c in "0123456789abcdefABCDEF"
+               for c in m.group()) >= 32:
+            partes += [texto[desde:m.start()], "[redactado]"]
+            desde = buscar = m.end()
+        else:
+            primero = next(i for i, c in enumerate(m.group())
+                           if c not in "0123456789abcdefABCDEF")
+            buscar = m.start() + primero + len(m.group(1))
+    texto = "".join(partes) + texto[desde:]
+    texto = re.sub(r"(?<![\w.~/-])/(?:[^\s'\"()\[\]{}:]+/)+"
+                   r"([^\s'\"()\[\]{}:/]+|\[redactado\])", r"\1", texto)
+    # Relativa con carpetas y ruta Windows: solo la absoluta
+    # se recortaba y «var/mobile/…/prod.keys» o
+    # «C:\\Users\\…\\prod.keys» salían enteras, como ya
+    # redactan Rust (relativa) y C.
+    # El «+» en el lookbehind importa: es del segmento pero
+    # no estaba, y un token «Ab1+Ab1+…» hacía intentar el
+    # patrón tras cada «+» reescaneando hasta el final
+    # (O(n²), 200 000 caracteres = 29 s, r52); con él la
+    # coincidencia empieza en el token, como Rust/C.
+    texto = re.sub(r"(?<![\w.~+/-])(?:[\w.~+-]+/){2,}"
+                   r"([\w.+-]+|\[redactado\])",
+                   r"\1", texto)
+    # El lookbehind no cambia la redacción (la coincidencia
+    # más a la izquierda siempre empieza al principio o tras
+    # espacio/barra: extender el primer segmento a la
+    # izquierda no cambia los segmentos) y evita el O(n²):
+    # sin él, un token largo sin espacios ni barras (el
+    # title_id de 1 MiB de un kit.toml ecoado en el Error, o
+    # una línea larga del log) hacía intentar el patrón en
+    # cada posición reescaneando hasta el final — 40 000
+    # caracteres tardaban 5 s y 200 000 más de 120 s (r52).
+    texto = re.sub(r"(?<![^\s\\])(?:[^\s\\]+\\){2,}([^\s\\]+)",
+                   r"\1", texto)
+    # Sin \b: «clave_<64 hex>» no tiene frontera entre _ y el
+    # hex y salía entero, mientras Rust/C redactan toda racha.
+    texto = re.sub(r"[0-9a-fA-F]{32,}", "[redactado]", texto)
+    # Base64/base64url largo ecoado (firma/clave): no es hex
+    # y salía entero; Rust ya lo redactaba y aquí no.
+    def _b64(m):
+        token = m.group()
+        nucleo = token.rstrip("=")
+        if len(nucleo) >= 40 and (
+                any(c in token for c in "+/_-") or token.endswith("=")
+                or (any(c.isupper() for c in nucleo)
+                    and any(c.islower() for c in nucleo)
+                    and any(c.isdigit() for c in nucleo))):
+            return "[redactado]"
+        return token
+    texto = re.sub(r"[A-Za-z0-9+/=_-]{40,}", _b64, texto)
+    return " ".join(texto.split())[:limite].strip()
+
+
+def _motivo_herramienta(log):
+    """El motivo de una herramienta del original desde su log, como
+    rewrite_stopped de pack_android: la tarjeta solo guarda el
+    [RED] final, y «ver rewrite_main.log» no dice por qué paró."""
+    try:
+        # Sin seguir enlaces ni colgarse en un FIFO plantado
+        # donde va el log (rewrite_<m>.log/profile.log/split.log):
+        # open() a secas escribía/leía fuera o colgaba la etapa.
+        fd = os.open(log, os.O_RDONLY
+                     | getattr(os, "O_NONBLOCK", 0)
+                     | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(fd, "rb") as f:
+            datos = os.fstat(f.fileno())
+            if not stat.S_ISREG(datos.st_mode):
+                return ""
+            f.seek(max(0, datos.st_size - 262144))
+            lineas = f.read(262144).decode(
+                "utf-8", "replace").splitlines()
+    except OSError:
+        return ""
+    for linea in reversed(lineas):
+        if linea.startswith("[RED] ") and linea[6:].strip():
+            motivo = linea[6:].strip()
+            break
+    else:
+        motivo = next((l.strip() for l in reversed(lineas)
+                       if l.strip() and not l.startswith("progress ")),
+                      "")
+    return _sanear_motivo(motivo)
+
+
+def _clave_apple(pa, src, g):
+    """La clave de reescritura de ESTE target: rewrite_key del
+    original firma «target=android» y esa clave viajaba dentro de
+    <módulo>.apple.key y de la fila rewrite_key de pack.tsv, justo
+    lo que el nombre .apple.key existe para no mentir."""
+    clave = pa.rewrite_key(src, g)
+    # La clave viaja en pack.tsv (fila con tabuladores) y en
+    # .apple.key: un salto o tabulador del perfil la partía en
+    # filas/columnas ajenas y el host leía otra clave; un valor
+    # no texto moría con TypeError crudo en re.search.
+    if not isinstance(clave, str) or not clave or len(clave) > 4096 \
+            or not _sin_controles(clave) or "\t" in clave:
+        raise Error("la clave de reescritura del perfil no es "
+                    "válida: no se construye con ella")
+    # El token, esté donde esté: con «target=android» en medio
+    # o con espacio final, el endswith no lo veía y la clave
+    # android viajaba en la .apple.key y en pack.tsv. Y no
+    # solo android: target=windows, target= vacío o
+    # target=appleX contaban como «ya trae target» y viajaban
+    # tal cual; con dos tokens quedaba el otro mandando.
+    # Todo token target=… de esta clave es target=apple.
+    if re.search(r"(?<!\S)target=", clave):
+        clave = re.sub(r"(?<!\S)target=\S*", "target=apple", clave)
+    else:
+        clave += " target=apple"
+    return clave
+
+
+def _build_id_fuente(ruta):
+    try:
+        # O_NONBLOCK + regular: un módulo FIFO en el dump
+        # colgaba terminar/guest abriéndolo como archivo.
+        fd = os.open(ruta, os.O_RDONLY
+                     | getattr(os, "O_NONBLOCK", 0))
+        with os.fdopen(fd, "rb") as f:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                return None
+            cabecera = f.read(0x60)
+    except OSError:
+        return None
+    if len(cabecera) >= 0x50 and (cabecera[:4] == b"NSO0"
+                                  or cabecera[0x10:0x14] == b"NRO0"):
+        return cabecera[0x40:0x50].hex()
+    return None
+
+
+def _ruta_parcial(ruta):
+    """Parcial único por proceso y llamada junto al destino. Con
+    un nombre destino ya cerca de 255 bytes, añadirle el sufijo
+    pasaba del límite del sistema de archivos y la escritura
+    moría con ENAMETOOLONG: entonces el parcial lleva nombre
+    corto propio (la secuencia lo sigue haciendo único)."""
+    global _SECUENCIA_PARCIAL
+    _SECUENCIA_PARCIAL += 1
+    nombre = (f"{ruta.name}.parcial-{os.getpid()}-"
+              f"{_SECUENCIA_PARCIAL}")
+    if len(nombre.encode("utf-8", "surrogateescape")) > 255:
+        nombre = f".pn-parcial-{os.getpid()}-{_SECUENCIA_PARCIAL}"
+    return ruta.with_name(nombre)
 
 
 def escribir_lf(ruta, texto):
     # Atómico: un corte a mitad no deja un registro a medias que la
     # siguiente etapa lea como bueno (fijado, aplicadas, marca, clave).
     ruta.parent.mkdir(parents=True, exist_ok=True)
-    parcial = ruta.with_name(ruta.name + ".parcial")
-    with open(parcial, "w", encoding="utf-8", newline="\n") as f:
-        f.write(texto)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(parcial, ruta)
+    # Parcial único por proceso y llamada: dos builds (o un
+    # cancelar+reintentar solapado) sobre el mismo registro
+    # compartían el .parcial fijo y uno renombraba el texto del
+    # otro, o le borraba el parcial a mitad de escritura.
+    parcial = _ruta_parcial(ruta)
+    # Un .parcial enlace plantado se seguía al abrir: se escribía
+    # fuera y el registro quedaba como enlace a ese archivo.
+    # Un .parcial FIFO colgaba la apertura para siempre y uno
+    # con hardlink escribía sobre el otro nombre del archivo:
+    # apertura sin bloquear y solo regular de un solo enlace,
+    # retirando lo plantado y reintentando una vez.
+    # Retirar antes de abrir: O_TRUNC sobre un hardlink ya
+    # truncaba el otro nombre antes de poder mirar nlink.
+    fd = None
+    for intento in range(2):
+        try:
+            parcial.unlink(missing_ok=True)
+            fd = os.open(parcial, os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                         | getattr(os, "O_NONBLOCK", 0)
+                         | getattr(os, "O_NOFOLLOW", 0),
+                         0o644)
+            datos = os.fstat(fd)
+            if stat.S_ISREG(datos.st_mode) and datos.st_nlink == 1:
+                break
+            os.close(fd)
+            fd = None
+            raise OSError("parcial no regular")
+        except OSError:
+            if intento:
+                raise
+    if fd is None:
+        raise Error(f"no se pudo escribir {ruta.name}: vuelve a construir")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+            f.write(texto)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(parcial, ruta)
+    except BaseException:
+        # Disco lleno o cancelar a mitad: el .parcial no queda
+        # ocupando sitio ni como resto que la siguiente etapa lea.
+        try:
+            parcial.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    # Sin fsync del directorio, un corte de energía tras el
+    # rename podía resucitar el registro anterior (o ninguno)
+    # aunque el parcial estuviera fsyncado.
+    try:
+        fd_dir = os.open(ruta.parent, os.O_RDONLY)
+        try:
+            os.fsync(fd_dir)
+        finally:
+            os.close(fd_dir)
+    except OSError:
+        pass
 
 
-def _sha256_archivo(ruta):
+def _escribir_bytes_seguro(ruta, datos):
+    """Bytes a un .parcial sin seguir enlaces ni colgarse en un
+    FIFO plantado entre la limpieza y la escritura (la caché de
+    kits escribía con write_bytes() tras limpiar el parcial)."""
+    _limpiar_dir(ruta, "el archivo parcial anterior")
+    fd = os.open(ruta, os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                 | getattr(os, "O_NONBLOCK", 0)
+                 | getattr(os, "O_NOFOLLOW", 0), 0o644)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise Error("el archivo parcial no es regular: vuelve a construir")
+        vista = memoryview(datos)
+        while vista:
+            vista = vista[os.write(fd, vista):]
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _sha256_archivo(ruta, maximo=None):
     """Huella en trozos: read_bytes() de un kit/caché de gigabytes
     mataba el proceso por memoria antes de poder rechazarlo."""
     huella = hashlib.sha256()
-    with open(ruta, "rb") as f:
+    # Sin bloquear y solo regular tras abrir: un FIFO plantado
+    # donde iba el kit/caché colgaba la huella para siempre
+    # (el stat previo no manda si la ruta cambió entre medias).
+    fd = os.open(ruta, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    with os.fdopen(fd, "rb") as f:
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            raise Error(f"{Path(ruta).name} no es un archivo regular: "
+                        "no se usa")
+        total = 0
         while trozo := f.read(1 << 20):
+            total += len(trozo)
+            if maximo is not None and total > maximo:
+                raise Error(f"{Path(ruta).name} pasa del tamaño "
+                            "admitido: no se usa")
             huella.update(trozo)
     return huella.hexdigest()
 
 
+def _sha256_regular(ruta, maximo=None):
+    """SHA-256 solo de un archivo regular sin enlace, acotado al
+    leer: _sha256_archivo seguía enlaces y un FIFO plantado en
+    version.txt/shader_split.py/aplicadas colgaba la etapa o
+    casaba la huella con contenido de fuera. None si no vale."""
+    try:
+        datos = os.lstat(ruta)
+        if not stat.S_ISREG(datos.st_mode) \
+                or (maximo is not None and datos.st_size > maximo):
+            return None
+        fd = os.open(ruta, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+                     | getattr(os, "O_NOFOLLOW", 0))
+        huella = hashlib.sha256()
+        total = 0
+        with os.fdopen(fd, "rb") as f:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                return None
+            while trozo := f.read(1 << 20):
+                total += len(trozo)
+                if maximo is not None and total > maximo:
+                    return None
+                huella.update(trozo)
+        return huella.hexdigest()
+    except OSError:
+        return None
+
+
+def _sha256_cacheado(ruta):
+    """SHA de contenido con caché por stat en la etapa: el valor
+    es el del contenido (estable entre copias/restauraciones),
+    el stat solo evita rehashear lo mismo dentro de la etapa."""
+    try:
+        datos = os.lstat(ruta)
+    except OSError:
+        return None
+    if not stat.S_ISREG(datos.st_mode):
+        return None
+    clave = (str(ruta), datos.st_dev, datos.st_size,
+             datos.st_mtime_ns, datos.st_ctime_ns, datos.st_ino)
+    if clave in _CACHE_SHA:
+        return _CACHE_SHA[clave]
+    sha = _sha256_regular(ruta)
+    # Un None transitorio (lectura que falla una vez) no se
+    # cachea: quedaba pegado toda la etapa y el sello/huella de
+    # un archivo ya legible salía «ausente» hasta la siguiente.
+    if sha is not None:
+        if len(_CACHE_SHA) >= 4096:
+            _CACHE_SHA.clear()
+        _CACHE_SHA[clave] = sha
+    return sha
+
+
+def _leer_fuente(ruta):
+    """Una fuente .py de tools que se parsea por AST, acotada:
+    read_text() sin tope de un shader_split/dmsh_build plantado
+    de gigabytes se lo comía en RAM antes de poder rechazarlo."""
+    try:
+        datos = os.lstat(ruta)
+    except OSError:
+        raise Error(f"falta {ruta.name} en las herramientas: "
+                    "packer incompleto") from None
+    if not stat.S_ISREG(datos.st_mode) or datos.st_size > (4 << 20):
+        raise Error(f"{ruta.name} de las herramientas no es un "
+                    "archivo de código válido: packer incompleto")
+    # Por descriptor acotado: read_text() tras el lstat seguía
+    # un enlace puesto entre medias, leía sin tope si crecía y
+    # un UTF-8 roto moría con UnicodeDecodeError crudo.
+    crudo = _leer_bytes_acotado(ruta, 4 << 20)
+    if crudo is None:
+        raise Error(f"{ruta.name} de las herramientas no es un "
+                    "archivo de código válido: packer incompleto")
+    try:
+        return crudo.decode("utf-8")
+    except UnicodeDecodeError:
+        raise Error(f"{ruta.name} de las herramientas no es "
+                    "texto UTF-8: packer incompleto") from None
+
+
+def _leer_bytes_acotado(ruta, maximo):
+    """Bytes de un regular sin enlace, con tope al leer; None
+    si no vale. El stat previo no manda: descriptor, fstat y
+    lectura acotada, como _json_estricto/_leer_marca."""
+    try:
+        fd = os.open(ruta, os.O_RDONLY
+                     | getattr(os, "O_NONBLOCK", 0)
+                     | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(fd, "rb") as f:
+            datos = os.fstat(f.fileno())
+            if not stat.S_ISREG(datos.st_mode) \
+                    or datos.st_size > maximo:
+                return None
+            crudo = f.read(maximo + 1)
+        return crudo if len(crudo) <= maximo else None
+    except OSError:
+        return None
+
+
+def _abrir_salida_segura(salida):
+    """Salida nueva sin seguir enlace/FIFO/hardlink plantado:
+    open(salida, "wb") truncaba el destino de un enlace, colgaba
+    en un FIFO y truncaba el otro nombre de un hardlink. Se
+    retira lo que hubiera (la capa anterior del kit o un resto)
+    y se crea exclusivo, regular y de un solo enlace."""
+    _limpiar_dir(salida, "la salida anterior")
+    fd = os.open(salida, os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                 | getattr(os, "O_NONBLOCK", 0)
+                 | getattr(os, "O_NOFOLLOW", 0), 0o644)
+    datos = os.fstat(fd)
+    if not stat.S_ISREG(datos.st_mode) or datos.st_nlink != 1:
+        os.close(fd)
+        raise Error("la salida no es un archivo regular: "
+                    "vuelve a construir")
+    return os.fdopen(fd, "wb")
+
+
+def _copiar_seguro(origen, destino, maximo):
+    """Copia acotada por descriptor a un parcial y rename:
+    copyfile seguía enlaces en los dos lados, colgaba en un
+    FIFO plantado en el destino y copiaba sin tope si el
+    origen crecía tras el stat que lo autorizó. El destino
+    anterior solo se sustituye con la copia entera y con
+    fsync; si algo falla, queda el de antes."""
+    global _SECUENCIA_PARCIAL
+    try:
+        fd = os.open(origen, os.O_RDONLY
+                     | getattr(os, "O_NONBLOCK", 0)
+                     | getattr(os, "O_NOFOLLOW", 0))
+    except OSError as e:
+        raise Error(f"no se pudo copiar {Path(origen).name} "
+                    f"({type(e).__name__}): vuelve a construir") from None
+    destino = Path(destino)
+    destino.parent.mkdir(parents=True, exist_ok=True)
+    parcial = _ruta_parcial(destino)
+    try:
+        with os.fdopen(fd, "rb") as entrada:
+            datos = os.fstat(entrada.fileno())
+            if not stat.S_ISREG(datos.st_mode) \
+                    or datos.st_size > maximo:
+                raise Error(f"{Path(origen).name} no es un archivo "
+                            "válido para copiar: vuelve a construir")
+            _limpiar_dir(parcial, "la copia parcial anterior")
+            fd_salida = os.open(
+                parcial, os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                | getattr(os, "O_NONBLOCK", 0)
+                | getattr(os, "O_NOFOLLOW", 0), 0o644)
+            total = 0
+            with os.fdopen(fd_salida, "wb") as salida:
+                if not stat.S_ISREG(os.fstat(
+                        salida.fileno()).st_mode):
+                    raise Error("la copia parcial no es regular: "
+                                "vuelve a construir")
+                while trozo := entrada.read(1 << 20):
+                    total += len(trozo)
+                    if total > maximo:
+                        raise Error(
+                            f"{Path(origen).name} pasa del tamaño "
+                            "admitido al copiarlo: vuelve a construir")
+                    salida.write(trozo)
+                salida.flush()
+                os.fsync(salida.fileno())
+        os.replace(parcial, destino)
+    except BaseException:
+        try:
+            parcial.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
 def _sin_controles(texto):
-    return all(ord(c) >= 0x20 and ord(c) != 0x7F for c in texto)
+    # C1 y bidi incluidos: un nombre de entrada con U+202E se
+    # mostraba al revés en cualquier lista y el kit parecía
+    # traer otro archivo del que trae.
+    # r50: ALM (U+061C, bidi), operadores invisibles
+    # U+2061-2064, formato obsoleto U+206A-206F, tags
+    # U+E0001/E0020-E007F (texto ASCII invisible), CGJ,
+    # rellenos hangul/khmer, FVS mongoles y anotación
+    # interlineal también falsifican la ficha y escapaban
+    # a la lista común de Python/Rust/C/Swift.
+    return all(ord(c) >= 0x20 and not 0x7F <= ord(c) <= 0x9F
+               and ord(c) not in (0x00AD, 0x034F, 0x061C, 0x115F,
+                                  0x1160, 0x17B4, 0x17B5, 0x180E,
+                                  0x2028, 0x2029, 0x2060, 0x3164,
+                                  0xFEFF, 0xFFA0, 0xE0001)
+               and not 0x180B <= ord(c) <= 0x180D
+               and not 0x200B <= ord(c) <= 0x200F
+               and not 0x202A <= ord(c) <= 0x202E
+               and not 0x2061 <= ord(c) <= 0x2064
+               and not 0x2066 <= ord(c) <= 0x2069
+               and not 0x206A <= ord(c) <= 0x206F
+               and not 0xFFF9 <= ord(c) <= 0xFFFB
+               and not 0xE0020 <= ord(c) <= 0xE007F for c in texto)
+
+
+def _clave_ruta(nombre):
+    """Clave de duplicado en APFS: caso y normalización Unicode.
+    «café» NFC y NFD son el mismo archivo en APFS aunque casefold
+    los distinga; el segundo pisaba al primero ya comprobado."""
+    # NFC también tras casefold: este puede producir
+    # secuencias descomponibles que APFS iguala y la clave
+    # sin renormalizar distinguía.
+    return unicodedata.normalize(
+        "NFC", unicodedata.normalize("NFC", nombre).casefold())
+
+
+def _titulo_ascii(valor):
+    """Title ID declarado, en mayúsculas solo si es ASCII.
+
+    upper() Unicode expande ligaduras: «01000000000000ﬀ» (15
+    caracteres) subía a «01000000000000FF» y un kit que nombra
+    otro texto se colocaba como el de este juego (r53, gemelo
+    de la clase de r52 en datos). La identidad de juego se
+    compara en ASCII exacto; las minúsculas ASCII legítimas
+    siguen valiendo y todo lo demás no casa con ningún título."""
+    if isinstance(valor, str) and valor.isascii():
+        return valor.upper()
+    return None
+
+
+def _es_titulo(valor, title):
+    return _titulo_ascii(valor) == title
+
+
+def _es_pnk(ruta):
+    # ASCII como Swift (mayusculasASCII): lower() Unicode baja
+    # «.pnK» (Kelvin) a «.pnk» y el kit local/reuse firmado
+    # lo trataba como .pnk que Swift no registra (r61).
+    return ruta.suffix.isascii() \
+        and ruta.suffix.lower() == ".pnk"
 
 
 # ---------------------------------------------------------------- kit
@@ -113,9 +693,18 @@ def _ec_verificar(clave_spki_b64, datos, firma_der):
     """ECDSA P-256 sobre SHA-256, en Python puro (la stdlib no trae
     ECDSA y en el iPhone no hay openssl que llamar). Espejo de
     Kits.java: Signature SHA256withECDSA con la clave X.509."""
-    spki = base64.b64decode(clave_spki_b64)
-    # SPKI P-256: cabecera fija de 26 bytes + punto sin comprimir 65 B.
-    punto = spki[-65:]
+    try:
+        spki = base64.b64decode(clave_spki_b64, validate=True)
+    except ValueError:
+        return False
+    # SPKI P-256 exacto: cabecera fija de 26 bytes + punto sin
+    # comprimir 65 B. Con [-65:] una clave corta/truncada o con
+    # otra cabecera se leía como punto y podía morir o verificar
+    # contra una curva que no es la declarada.
+    if len(spki) != 91 or spki[:26] != bytes.fromhex(
+            "3059301306072a8648ce3d020106082a8648ce3d030107034200"):
+        return False
+    punto = spki[26:]
     if punto[0] != 4:
         return False
     qx = int.from_bytes(punto[1:33], "big")
@@ -151,6 +740,14 @@ def _ec_verificar(clave_spki_b64, datos, firma_der):
     gx = int("6B17D1F2E12C4247F8BCE6E563A440F277037D812DEB33A0F4A13945D898C296", 16)
     gy = int("4FE342E2FE1A7F9B8EE7EB4A7C0F9E162BCE33576B315ECECBB6406837BF51F5", 16)
     if not (1 <= r < n_orden and 1 <= s < n_orden):
+        return False
+    # La clave pública tiene que estar en la curva: un punto
+    # fuera de ella (clave corrupta/sustituida) no verifica
+    # como P-256 aunque la aritmética dé un r que case.
+    if not (0 <= qx < p and 0 <= qy < p
+            and (qy * qy - (qx * qx * qx + a * qx + int(
+                "5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63b"
+                "ce3c3e27d2604b", 16))) % p == 0):
         return False
 
     def suma(P, Q):
@@ -189,7 +786,85 @@ HOSTS_KITS = {"github.com", "objects.githubusercontent.com",
               "release-assets.githubusercontent.com"}  # Kits.java HOSTS
 
 
-def _descargar(url, maximo):
+def _opener_kits(permitido, plazo=None):
+    """Opener de descargas con solo lo que la frontera permite:
+    build_opener() heredaba ProxyHandler del entorno (un proxy
+    puesto en el iPhone/CI desviaba manifiesto y kit fuera de
+    las releases, con la firma como única red) y handlers
+    file/ftp/data/http que esta descarga nunca debe usar."""
+    import urllib.request
+
+    class Redirecciones(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            # El plazo total también entre redirecciones:
+            # cada salto tenía su timeout de 30 s y una
+            # cadena de saltos lentos retenía la descarga
+            # minutos más allá del plazo (r86).
+            if plazo is not None and time.monotonic() > plazo:
+                raise Error("la descarga de kits tardó "
+                            "demasiado: comprueba la conexión "
+                            "y vuelve a construir")
+            if not permitido(newurl):
+                import urllib.parse
+                raise Error("la descarga salió de las releases "
+                            f"({urllib.parse.urlparse(newurl).hostname}): rechazada")
+            nueva = super().redirect_request(req, fp, code, msg,
+                                             headers, newurl)
+            if nueva is not None and plazo is not None:
+                # El timeout heredado era el de la apertura:
+                # un salto que empieza a 1 s del plazo podía
+                # bloquear 30 s más allá (r87). Manda
+                # req.timeout: http_error_302 abre el salto
+                # con parent.open(nueva, timeout=req.timeout)
+                # y eso pisa nueva.timeout.
+                restante = plazo - time.monotonic()
+                if restante <= 0:
+                    raise Error("la descarga de kits tardó "
+                                "demasiado: comprueba la conexión "
+                                "y vuelve a construir")
+                req.timeout = min(30, restante)
+            return nueva
+
+    opener = urllib.request.OpenerDirector()
+    for handler in (urllib.request.UnknownHandler(),
+                    urllib.request.HTTPErrorProcessor(),
+                    Redirecciones(),
+                    urllib.request.HTTPSHandler()):
+        opener.add_handler(handler)
+    return opener
+
+
+def _ajustar_timeout_respuesta(respuesta, segundos):
+    """Acota el timeout del socket de una respuesta abierta.
+
+    El timeout de opener.open queda fijado al abrir: sin
+    reajustarlo, una lectura del cuerpo que empieza a 1 s
+    del plazo total bloqueaba hasta 30 s más allá, y el
+    cancelar (excepción asíncrona) no llegaba hasta que la
+    lectura volvía (r87). La cadena real es
+    addinfourl.fp=HTTPResponse, .fp=BufferedReader,
+    .raw=SocketIO/SSLSocketIO, ._sock=socket/SSLSocket.
+    Si no se encuentra socket, se sigue como antes: el
+    plazo se sigue mirando entre lecturas."""
+    vistos = set()
+    cola = [getattr(respuesta, "fp", None)]
+    while cola:
+        objeto = cola.pop(0)
+        if objeto is None or id(objeto) in vistos:
+            continue
+        vistos.add(id(objeto))
+        ajustar = getattr(objeto, "settimeout", None)
+        if callable(ajustar):
+            try:
+                ajustar(segundos)
+            except OSError:
+                pass
+            return
+        for atributo in ("fp", "raw", "_sock", "sock"):
+            cola.append(getattr(objeto, atributo, None))
+
+
+def _descargar(url, maximo, al_progresar=None):
     """Descarga con los hosts del original, comprobados ANTES de
     seguir cada redirección: antes urllib la seguía a cualquier
     https (o http) y solo se miraba el destino final, con la
@@ -200,34 +875,100 @@ def _descargar(url, maximo):
 
     def permitido(u):
         partes = urllib.parse.urlparse(u)
+        try:
+            puerto = partes.port
+        except ValueError:
+            return False
         return partes.scheme == "https" and partes.hostname in HOSTS_KITS \
-            and not partes.username and not partes.password
+            and not partes.username and not partes.password \
+            and puerto in (None, 443)
 
     if not permitido(url):
         raise Error("la descarga no sale de las releases de kits: rechazada")
 
-    class Redirecciones(urllib.request.HTTPRedirectHandler):
-        def redirect_request(self, req, fp, code, msg, headers, newurl):
-            if not permitido(newurl):
-                raise Error("la descarga salió de las releases "
-                            f"({urllib.parse.urlparse(newurl).hostname}): rechazada")
-            return super().redirect_request(req, fp, code, msg, headers, newurl)
-
-    peticion = urllib.request.Request(url, headers={"User-Agent": "PeanutsNative-iOS"})
+    # Sin caché: un manifiesto firmado viejo servido por una caché
+    # del camino rebajaba el kit sin que la firma lo impidiera (el
+    # original pide cada archivo firmado con no-cache y ?t=).
     try:
-        with urllib.request.build_opener(Redirecciones).open(
-                peticion, timeout=30) as respuesta:
+        peticion = urllib.request.Request(
+            url, headers={"User-Agent": "PeanutsNative-iOS",
+                          "Cache-Control": "no-cache"})
+    except ValueError:
+        raise Error("la descarga no sale de las releases de "
+                    "kits: rechazada") from None
+    # timeout=30 es por lectura: un servidor que gotea 1 byte cada
+    # 29 s retenía el build para siempre. Plazo total según tamaño.
+    plazo = time.monotonic() + (600 if maximo > (1 << 20) else 120)
+    try:
+        # La apertura (conexión, TLS, redirecciones) también
+        # cuenta para el plazo, no solo el cuerpo: con
+        # timeout=30 fijo, abrir el manifiesto (plazo 120)
+        # podía tardar 30 s por salto sin mirarlo (r86).
+        restante = plazo - time.monotonic()
+        if restante <= 0:
+            raise Error("la descarga de kits tardó demasiado: "
+                        "comprueba la conexión y vuelve a "
+                        "construir")
+        with _opener_kits(permitido, plazo).open(
+                peticion, timeout=min(30, restante)) as respuesta:
             if not permitido(respuesta.geturl()):
                 raise Error("la descarga salió de las releases: rechazada")
+            # Duplicado: get() se queda con el primero y un
+            # segundo Content-Length distinto es una respuesta
+            # que no se puede interpretar a medias.
+            largos = respuesta.headers.get_all(
+                "Content-Length", []) \
+                if hasattr(respuesta.headers, "get_all") else []
+            if len({v.strip() for v in largos}) > 1:
+                raise Error("la descarga de kits trae dos tamaños "
+                            "declarados: no se acepta")
+            declarado = respuesta.headers.get("Content-Length", "").strip()
+            # Miles de dígitos: int() moría con ValueError y
+            # traceback crudo; un tamaño así ya pasa el tope.
+            if declarado and (not declarado.isdigit()
+                              or len(declarado) > 12
+                              or int(declarado) > maximo):
+                raise Error(f"la descarga de kits pasa de {maximo} bytes: no se acepta")
             trozos, total = [], 0
-            while trozo := respuesta.read(1 << 16):
+            # read1, no read: read(64K) espera a llenar el buffer y
+            # un servidor que gotea 1 byte cada 29 s retenía esa
+            # única lectura para siempre sin pasar por el plazo.
+            leer = getattr(respuesta, "read1", respuesta.read)
+            while True:
+                restante = plazo - time.monotonic()
+                if restante <= 0:
+                    raise Error("la descarga de kits tardó demasiado: "
+                                "comprueba la conexión y vuelve a construir")
+                _ajustar_timeout_respuesta(
+                    respuesta, min(30, restante))
+                trozo = leer(1 << 16)
+                if not trozo:
+                    break
                 total += len(trozo)
                 if total > maximo:
-                    raise Error(f"{url}: más de {maximo} bytes, no se acepta")
+                    raise Error(f"la descarga de kits pasa de {maximo} bytes: no se acepta")
                 trozos.append(trozo)
+                if al_progresar is not None:
+                    al_progresar(total)
+            # Declarado menor que lo servido: el cuerpo no es
+            # el que la cabecera promete (la firma/huella de
+            # quien llama manda, pero no se interpreta a medias).
+            if declarado and total != int(declarado):
+                raise Error("la descarga de kits no trae el "
+                            "tamaño declarado: no se acepta")
     except Error:
         raise
-    except (urllib.error.URLError, OSError) as e:
+    except urllib.error.HTTPError as e:
+        # 403/429 es el límite de GitHub, no «sin conexión»:
+        # decirlo evita reintentar en bucle contra el límite.
+        if e.code in (403, 429):
+            raise Error(f"GitHub limitó la descarga de kits "
+                        f"(HTTP {e.code}): espera un poco y vuelve "
+                        "a construir") from None
+        raise Error(f"la descarga de kits falló (HTTP {e.code}): "
+                    "vuelve a construir") from None
+    except (urllib.error.URLError, OSError, ValueError,
+            __import__("http.client", fromlist=["HTTPException"]).HTTPException) as e:
         # Sin el inglés de urllib en la tarjeta: motivo en español.
         raise Error(f"no se pudo descargar de las releases de kits "
                     f"({type(e).__name__}): comprueba la conexión y "
@@ -238,16 +979,24 @@ def _descargar(url, maximo):
 def _manifiesto_kits():
     """Manifiesto firmado de la release, verificado. {title: fila}."""
     nombre = f"kits-{VERSION_APP}.tsv"
-    datos = _descargar(BASE_KITS + nombre, 1 << 20)
-    firma = _descargar(BASE_KITS + nombre + ".sig", 1 << 16)
+    # ?t= como el get() del original: la firma valida el manifiesto,
+    # no su frescura; sin esto una caché servía el anterior firmado.
+    # Con nonce además de la hora: con el reloj del iPhone atrasado
+    # el ?t= repetía un valor ya usado y una caché servía el
+    # manifiesto firmado viejo (rollback sin fijado que lo viera).
+    fresco = (f"?t={int(time.time() * 1000)}-"
+              f"{os.urandom(8).hex()}")
+    datos = _descargar(BASE_KITS + nombre + fresco, 1 << 20)
+    firma = _descargar(BASE_KITS + nombre + ".sig" + fresco, 1 << 16)
     # .sig: una línea «# mncf-signature: ecdsa-p256 <key_id> <base64>»
     # o DER crudo; se aceptan ambas, la verificación manda. Dos
     # líneas de firma o un base64 roto no se interpretan a medias.
     firma_der = firma
     marcadas = [linea.split() for linea in
                 firma.decode("utf-8", "replace").splitlines()
-                if len(linea.split()) >= 4
-                and linea.split()[1].startswith("mncf-signature")]
+                if len(linea.split()) == 5
+                and linea.split()[:3] == ["#", "mncf-signature:",
+                                          "ecdsa-p256"]]
     if len(marcadas) > 1:
         raise Error("la firma del manifiesto de kits trae dos firmas: no se usa")
     if marcadas:
@@ -275,7 +1024,12 @@ def _manifiesto_kits():
         if not linea or linea.startswith("#"):
             continue
         c = linea.split("\t")
-        if len(c) < 5 or not re.fullmatch(r"[0-9A-F]{16}", c[0]) \
+        # Columnas exactas del formato (5, +2 huellas,
+        # +baseline, +min_app): con 6 la única huella extra
+        # no se validaba, y con >9 sobraban columnas que
+        # nadie miraba en un manifiesto que se usa entero.
+        if len(c) not in (5, 7, 8, 9) \
+                or not re.fullmatch(r"[0-9A-F]{16}", c[0]) \
                 or not re.fullmatch(r"(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})", c[1]) \
                 or not re.fullmatch(r"kit-[0-9A-F]{16}-[0-9a-f]{12}\.zip", c[2]) \
                 or not re.fullmatch(r"[1-9][0-9]{0,9}", c[3]) \
@@ -288,9 +1042,18 @@ def _manifiesto_kits():
         if c[0] in vistos:
             raise Error("el manifiesto de kits repite un juego: no se usa")
         vistos.add(c[0])
+        if len(c) > 7 and not re.fullmatch(r"(0|[1-9][0-9]{0,5})", c[7]):
+            raise Error("el manifiesto de kits trae una fila dañada: no se usa")
+        if len(c) > 8 and not re.fullmatch(
+                r"\d{1,6}\.\d{1,6}\.\d{1,6}(\.\d{1,6})?", c[8]):
+            raise Error("el manifiesto de kits trae una fila dañada: no se usa")
+        # Baseline (columna 8) por encima de la época de esta app:
+        # el kit se descargaba y se fijaba como completo y
+        # game.load lo rechazaba en cada etapa siguiente, sin
+        # caer al kit ya en el iPhone. Fuera, como min_app.
+        if len(c) > 7 and int(c[7]) > EPOCH_CURRENT:
+            continue
         if len(c) > 8:
-            if not re.fullmatch(r"\d{1,6}\.\d{1,6}\.\d{1,6}(\.\d{1,6})?", c[8]):
-                raise Error("el manifiesto de kits trae una fila dañada: no se usa")
             clave = lambda v: tuple(int(x) for x in (v.split(".") + ["0"] * 4)[:4])
             if clave(c[8]) > clave(VERSION_APP):
                 continue        # pide una app más nueva: fuera
@@ -301,6 +1064,426 @@ def _manifiesto_kits():
 
 MAX_ENTRADAS_ZIP = 4096        # MAX_ENTRIES del contenedor .pnk
 
+
+# Zero game data del formato .pnk (validate_zero_game_data del
+# vendor): un kit nunca trae claves ni datos del juego. El zip
+# local/descargado no pasaba por esa guarda y un prod.keys o un
+# .nsp bajo games/<title>/ se conservaba en el perfil fijado.
+NOMBRES_PROHIBIDOS_KIT = {"prod.keys", "title.keys", "dev.keys",
+                          "main.npdm",
+                          # Particiones de firmware sin
+                          # extensión (r95): package1/2,
+                          # boot0/1, prodinfo, cal0, rawnand
+                          # y bct pasaban kit, .pnk, oldkit
+                          # y tools.zip.
+                          "package1", "package2", "boot0",
+                          "boot1", "prodinfo", "cal0",
+                          "rawnand", "bct", "firmware.bin",
+                          # Secretos y carpetas de credenciales
+                          # sin extensión (r96): .env, id_rsa,
+                          # credentials.json o .ssh/config
+                          # pasaban el kit zip, el .pnk y
+                          # oldkit y se ponían sobre
+                          # games/<title> o quedaban en el
+                          # árbol instalado, aunque el
+                          # empaquetador ya los vetaba en
+                          # tools.zip. Por prefijo de punto:
+                          # credentials/wallet/cookies también
+                          # tapan su .json/.dat/.txt y su
+                          # carpeta. Y el archivo de build sin
+                          # extensión (Makefile/Dockerfile)
+                          # es código, no dato de kit.
+                          ".env", "id_rsa", "id_ed25519",
+                          "id_ecdsa", "id_dsa", "credentials",
+                          "authorized_keys", "known_hosts",
+                          ".netrc", ".npmrc", ".pypirc",
+                          ".git-credentials", ".htpasswd",
+                          "wallet", "cookies", "token.json",
+                          "auth.json", ".ssh", ".git", ".aws",
+                          ".gnupg", ".kube", "makefile",
+                          "dockerfile", "gemfile", "rakefile",
+                          "justfile", "cmakelists",
+                          "package.json",
+                          # Secretos del sistema y de
+                          # herramientas sin extension
+                          # (r98): shadow/passwd/gshadow,
+                          # .pgpass, .gitmodules (URL con
+                          # credencial), .gitconfig,
+                          # .dockercfg, .terraformrc,
+                          # .my.cnf, kubeconfig o .envrc
+                          # pasaban el kit zip, el .pnk y
+                          # oldkit aunque el empaquetador
+                          # ya vetaba casi todos en
+                          # tools.zip.
+                          "shadow", "passwd", "gshadow",
+                          ".pgpass", ".gitmodules",
+                          ".gitconfig", ".dockercfg",
+                          ".terraformrc", ".my.cnf",
+                          "kubeconfig", ".envrc",
+                          # Historial/navegador/clave sin
+                          # extension (r99): history,
+                          # bookmarks, logins.json,
+                          # deploy_key, privkey, password,
+                          # id_ed25519_sk o .codex/config
+                          # pasaban el kit aunque el
+                          # empaquetador ya los vetaba.
+                          "history", "bookmarks", "logins.json",
+                          "login data", "deploy_key", "privkey",
+                          "signing-key", "password", "secret",
+                          "id_ed25519_sk", "id_ecdsa_sk", "id_xmss",
+                          ".codex", ".claude", ".vault-token",
+                          ".bash_history", ".python_history",
+                          ".zsh_history",}
+# Claves sin extensión o con sufijo (r95): master_key_00,
+# titlekey, keyblob, tsec_key o biskey no casaban con
+# .keys/.key y viajaban como dato de kit.
+PREFIJOS_PROHIBIDOS_KIT = (
+    "master_key", "masterkey", "master-key", "titlekey",
+    "title_key", "keyblob", "tsec_key", "biskey", "bis_key",
+    "console_key", "device_key")
+EXTENSIONES_PROHIBIDAS_KIT = (
+    ".nsp", ".nsz", ".xci", ".xcz", ".nca", ".ncz", ".nso",
+    ".nro", ".nup", ".keys", ".key", ".pem", ".p12", ".minisign",
+    # La lista del vendor se queda corta (r91): el ticket
+    # (.tik, con la titlekey), su .cert, control.nacp,
+    # el .cnmt y cualquier .npdm (solo main.npdm estaba)
+    # son datos/clave del juego y pasaban el kit zip, el
+    # .pnk y oldkit y se ponían sobre games/<title>; y
+    # .elf/.ips/.dll/.exe/.kip y el código Python que no
+    # es .py (.pyw/.pyd/.pth) tampoco es dato de kit.
+    # El empaquetador y ModKits ya los rechazaban.
+    ".tik", ".cert", ".nacp", ".cnmt", ".npdm", ".kip",
+    ".elf", ".ips", ".ips32", ".dll", ".exe",
+    ".pyw", ".pyd", ".pth",
+    # Contenedores/imágenes del juego, scripts y
+    # archivos anidados (r94): una RomFS .img, un
+    # .sarc/.pack del juego, un .sh/.wasm/.jar o un
+    # .zip/.pnk anidado (claves/código/datos dentro,
+    # sin que la guarda vea el interior) pasaban el
+    # kit zip, el .pnk y oldkit y se ponían sobre
+    # games/<title> o quedaban en el árbol instalado,
+    # aunque el empaquetador ya vetaba casi todos en
+    # tools.zip. El perfil legítimo es tsv/md/txt/
+    # bin/toml/spv y el .tsv.gz del manifiesto: el
+    # .gz a secas no se veta por eso.
+    ".img", ".iso", ".rom", ".wad", ".pak", ".nrr",
+    ".sarc", ".pack", ".sh", ".command", ".bat",
+    ".cmd", ".ps1", ".wasm", ".jar", ".zip", ".tar",
+    ".tgz", ".7z", ".rar", ".pnk", ".apk", ".ipa",
+    # Divergencia con el empaquetador (r95): la guarda
+    # del kit quedó más corta que _revisar_sensibles y
+    # un juego de otra consola (.3ds/.cia/.wbfs/.rvz),
+    # un contenedor de clave (.pfx/.gpg/.kdbx), un
+    # anidado comprimido (.xz/.bz2/.zst/.dmg/.whl) o
+    # código de otro lenguaje (.js/.lua/.php/.scpt,
+    # .class/.dex/.a/.o) pasaba el kit zip, el .pnk y
+    # oldkit y se ponía sobre games/<title> o quedaba
+    # en el árbol instalado, aunque tools.zip ya
+    # vetaba casi todos. El perfil legítimo sigue
+    # siendo tsv/md/txt/bin/toml/spv y .tsv.gz.
+    ".3ds", ".3dsx", ".cia", ".cci", ".cxi", ".nds",
+    ".dsi", ".gb", ".gba", ".gbc", ".nes", ".sfc",
+    ".smc", ".n64", ".z64", ".v64", ".wbfs", ".rvz",
+    ".gcm", ".gcz", ".cso", ".chd", ".nkit", ".wud",
+    ".wux", ".rpx", ".dol", ".self", ".sprx", ".vpk",
+    ".pbp", ".ciso", ".wia", ".pfx", ".gpg", ".pgp",
+    ".asc", ".crt", ".cer", ".der", ".jks",
+    ".keystore", ".ppk", ".ovpn", ".kdbx", ".age",
+    ".bks", ".p7b", ".pkcs12", ".keytab", ".krb5cc",
+    ".jwk", ".xz", ".bz2", ".zst", ".lz4", ".cab",
+    ".dmg", ".deb", ".rpm", ".msi", ".appimage",
+    ".crx", ".whl", ".egg", ".gem", ".nupkg", ".aab",
+    ".xapk", ".apks", ".snap", ".flatpak", ".tbz2",
+    ".txz", ".br", ".sz", ".zpaq", ".lzh", ".arj",
+    ".ace", ".zoo", ".arc", ".sit", ".hqx", ".js",
+    ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".rb",
+    ".pl", ".pm", ".lua", ".php", ".vbs", ".wsf",
+    ".hta", ".scpt", ".applescript", ".psm1", ".psd1",
+    ".zsh", ".fish", ".ksh", ".csh", ".bash", ".cs",
+    ".swift", ".kt", ".kts", ".java", ".class",
+    ".dex", ".aar", ".a", ".o", ".obj", ".lib",
+    ".res", ".tlb", ".ocx", ".cpl", ".drv", ".efi",
+    ".sys", ".com", ".scr", ".lnk", ".url",
+    ".desktop", ".service", ".workflow", ".action",
+    # Fuente nativa, bundles Apple y lo que quedaba de
+    # otra consola/licencia (r96): r95 vetó el código
+    # .js/.lua/.cs/.swift pero no el .c/.cpp/.rs/.go/
+    # .m/.metal, y un evil.app/Contents/MacOS/evil (el
+    # binario sin extensión dentro del bundle), un
+    # .pkg/.rap de licencia, un .cue/.xex o un pickle/
+    # .db/.token/.mobileprovision pasaban el kit zip,
+    # el .pnk y oldkit igual. En tools.zip el .c/.h/
+    # .metal es pieza legítima de INCLUIR y no se veta
+    # allí; el bundle sí (abajo, en el empaquetador).
+    # El perfil legítimo sigue tsv/md/txt/bin/toml/spv
+    # y .tsv.gz; .seed/.programs no se tocan.
+    ".c", ".h", ".cpp", ".cc", ".cxx", ".c++", ".hpp",
+    ".hh", ".hxx", ".h++", ".inc", ".inl", ".ipp",
+    ".tpp", ".m", ".mm", ".rs", ".go", ".asm", ".s",
+    ".cu", ".cuh", ".zig", ".nim", ".d", ".scala",
+    ".sc", ".groovy", ".gradle", ".hs", ".lhs", ".ml",
+    ".mli", ".clj", ".cljs", ".cljc", ".ex", ".exs",
+    ".erl", ".hrl", ".jl", ".r", ".v", ".sv", ".vhdl",
+    ".vhd", ".f90", ".f95", ".for", ".pas", ".dpr",
+    ".metal", ".glsl", ".hlsl", ".wgsl", ".vert",
+    ".frag", ".geom", ".tesc", ".tese", ".pyx", ".pxd",
+    ".pxi", ".ipynb", ".cmake", ".mk", ".bc", ".ll",
+    ".def", ".exp", ".pdb", ".ko", ".vxd",
+    ".app", ".framework", ".kext", ".xpc", ".appex",
+    ".plugin", ".bundle", ".prefpane", ".qlgenerator",
+    ".saver", ".component", ".driver", ".dext",
+    ".systemextension", ".wdgt", ".xcodeproj",
+    ".xcworkspace", ".playground", ".xcplayground",
+    ".pkg", ".pup", ".rap", ".rif", ".cetk", ".sfo",
+    ".xex", ".xbe", ".cue", ".ccd", ".mds", ".dsk",
+    ".adf", ".atr", ".gdi", ".cdi", ".nrg", ".smdh",
+    ".mai", ".xcp", ".odex", ".vdex", ".art", ".apkm",
+    ".appx", ".msix", ".mpkg", ".edat", ".sdat",
+    ".psarc", ".pk3", ".pk4", ".bsp", ".uasset",
+    ".umap", ".unity", ".prefab", ".assets",
+    ".pickle", ".pkl", ".joblib", ".npy", ".npz",
+    ".db", ".sqlite", ".sqlite3", ".sql", ".duckdb",
+    ".mdb", ".accdb", ".onnx", ".pt", ".ckpt",
+    ".safetensors", ".gguf", ".env", ".token",
+    ".agekey", ".mobileprovision",
+    ".provisionprofile", ".keychain", ".keychain-db",
+    ".cred", ".credentials", ".secret", ".secrets",
+    ".passwd", ".auth", ".cookie", ".cookies",
+    ".session", ".otp", ".totp", ".mnemonic",
+    ".bip39", ".xprv", ".wif", ".keyfile", ".keyring",
+    ".jceks", ".cacerts", ".truststore", ".p8", ".p10",
+    ".csr", ".crl", ".srl", ".rnd", ".lha", ".lz",
+    ".lzo", ".zz", ".z01", ".par2", ".torrent",
+    ".aria2", ".crdownload", ".download", ".part",
+    ".sparseimage", ".qcow", ".qcow2", ".vdi", ".vhd",
+    ".vhdx", ".vmdk", ".ova", ".ovf", ".box", ".hdd",
+    ".pvm", ".utm",
+    # Activos del juego, media, guardado y config
+    # ejecutable (r97): un modelo/textura/audio del
+    # juego (.bfres/.bntx/.szs/.byaml/.msbt/.bfstm),
+    # su media (.png/.wav/.mp4/.ttf), su guardado
+    # (.sav/.srm/.state), un .plist/.mobileconfig/
+    # .terminal o un documento/3D (.pdf/.docx/.fbx)
+    # pasaban el kit zip, el .pnk y oldkit y se
+    # ponian sobre games/<title> o quedaban en el
+    # arbol instalado; el activo/media/guardado
+    # tambien viajaba en tools.zip/IPA dentro de un
+    # perfil. El perfil legitimo sigue tsv/md/txt/
+    # bin/toml/spv y .tsv.gz; .seed/.programs no
+    # se tocan. En tools.zip no se veta el config
+    # generico (.xml/.yaml/.ini/.plist): puede ser
+    # pieza de INCLUIR; en el kit no es dato.
+    ".bfres", ".bntx", ".szs", ".byaml", ".byml",
+    ".msbt", ".msbp", ".bflim", ".bfstm", ".bcstm",
+    ".bfsar", ".bfarc", ".bars", ".bwav", ".lopus",
+    ".rstb", ".bftex", ".g1t", ".g1m", ".bfcha",
+    ".bfcln", ".bffnt", ".bfrsd", ".yaz0", ".tex",
+    ".anim", ".png", ".jpg", ".jpeg", ".gif",
+    ".webp", ".bmp", ".tga", ".dds", ".ktx",
+    ".astc", ".wav", ".mp3", ".ogg", ".flac",
+    ".aac", ".opus", ".m4a", ".mp4", ".mov",
+    ".mkv", ".webm", ".avi", ".wmv", ".mpg",
+    ".mpeg", ".mid", ".midi", ".ttf", ".otf",
+    ".woff", ".woff2", ".sav", ".srm", ".state",
+    ".save", ".slot", ".dsv", ".duc", ".m3u",
+    ".cht", ".eep", ".mpk", ".mcr", ".gci",
+    ".plist", ".mobileconfig", ".terminal",
+    ".webloc", ".inetloc", ".wflow",
+    ".alfredworkflow", ".xml", ".yaml", ".yml",
+    ".ini", ".cfg", ".conf", ".properties",
+    ".reg", ".inf", ".pdf", ".doc", ".docx",
+    ".docm", ".xls", ".xlsx", ".xlsm", ".ppt",
+    ".pptx", ".pptm", ".odt", ".epub", ".mobi",
+    ".azw3", ".cbz", ".cbr", ".psd", ".ai",
+    ".blend", ".fbx", ".gltf", ".glb", ".usdz",
+    ".swf", ".air", ".appxbundle", ".msixbundle",
+    ".eappx", ".xap", ".unity3d", ".pck",
+    # Layout/audio que quedaba, web ejecutable,
+    # motor ajeno, retro, archivo, firmware y
+    # media/documento que quedaba (r98): el layout
+    # .bflyt/.bflan, el audio CRI/Wwise/FMOD
+    # (.acb/.awb/.hca/.wem/.bnk/.fsb), la pagina
+    # .html/.svg con script, el atajo .shortcut,
+    # el contenedor Unreal/Ren'Py/RPG Maker
+    # (.utoc/.ucas/.rpa/.rgssad), la ROM retro
+    # (.d64/.a26/.fds), el archivo .cpio/.wim, el
+    # firmware .hex/.dfu/.ota, el volcado
+    # .dmp/.core/.har/.pcap, la foto .heic/.avif,
+    # el correo .eml/.mbox/.pst o el 3D
+    # .stl/.dae/.skp pasaban el kit zip, el .pnk
+    # y oldkit y se ponian sobre games/<title> o
+    # quedaban en el arbol instalado; casi todo
+    # tambien viajaba en tools.zip/IPA dentro de
+    # un perfil. El perfil legitimo sigue tsv/md/
+    # txt/bin/toml/spv y .tsv.gz; .seed/.programs
+    # no se tocan. En tools.zip no se veta la web
+    # (.html/.svg/.css) ni el .log: puede ser
+    # fixture de INCLUIR (rewriter_equiv/*); en
+    # el kit no es dato de construccion.
+    ".bflyt", ".bflan", ".bfma", ".bgsh", ".acb",
+    ".awb", ".hca", ".adx", ".vag", ".at3", ".xma",
+    ".wem", ".bnk", ".fsb", ".scd", ".strm",
+    ".brstm", ".brsar", ".brfnt", ".tpl", ".bti",
+    ".bmd", ".bdl", ".gtx", ".gsh", ".nut", ".pvr",
+    ".pkm", ".etc2", ".html", ".htm", ".xhtml",
+    ".svg", ".css", ".scss", ".sass", ".less",
+    ".vue", ".svelte", ".astro", ".shortcut",
+    ".scptd", ".service", ".socket", ".timer",
+    ".mount", ".automount", ".swap", ".target",
+    ".path", ".slice", ".scope", ".device",
+    ".nspawn", ".container", ".volume", ".network",
+    ".kube", ".quadlet", ".directory", ".link",
+    ".node", ".wat", ".wast", ".wit", ".xaml",
+    ".axml", ".storyboard", ".xib", ".entitlements",
+    ".apns", ".tscn", ".tres", ".rpy", ".gd",
+    ".qml", ".ui", ".utoc", ".ucas", ".upk",
+    ".rpa", ".rpyc", ".rgssad", ".rgss2a",
+    ".rgss3a", ".rvdata2", ".obb", ".tipa",
+    ".cpio", ".xar", ".wim", ".esd", ".swm",
+    ".shar", ".sitx", ".sea", ".s19", ".dfu",
+    ".ota", ".nand", ".emmc", ".hex", ".srec",
+    ".fw", ".dump", ".dmp", ".core", ".mdmp",
+    ".hprof", ".har", ".pcap", ".pcapng", ".etl",
+    ".evtx", ".crash", ".trace", ".t64", ".a26",
+    ".a52", ".a78", ".j64", ".mx1", ".mx2", ".ws",
+    ".ngc", ".arduboy", ".fds", ".unf", ".unif",
+    ".swc", ".fig", ".mgd", ".agb", ".32x", ".gen",
+    ".smd", ".d64", ".prg", ".tzx", ".pce", ".lnx",
+    ".jag", ".tap", ".sna", ".z80", ".trd", ".scl",
+    ".fdi", ".hdf", ".adz", ".ipf", ".dms", ".wsc",
+    ".ngp", ".vb", ".sms", ".gg", ".heic", ".heif",
+    ".avif", ".icns", ".ico", ".cur", ".ani",
+    ".flv", ".3gp", ".m4v", ".wma", ".aiff", ".aif",
+    ".caf", ".amr", ".dts", ".eac3", ".ac3", ".ape",
+    ".wv", ".dsf", ".dff", ".mka", ".ogv", ".eml",
+    ".mbox", ".msg", ".ics", ".vcf", ".vcs", ".pst",
+    ".ost", ".olm", ".emlx", ".rtf", ".ods", ".ots",
+    ".ott", ".pages", ".numbers", ".keynote",
+    ".wpd", ".lwp", ".sxw", ".abw", ".hwp", ".hwpx",
+    ".stl", ".dae", ".dwg", ".dxf", ".step", ".stp",
+    ".iges", ".igs", ".3mf", ".amf", ".gcode",
+    ".scad", ".skp", ".max", ".lwo", ".lws", ".ply",
+    ".x3d", ".wrl", ".vrml", ".3dm", ".rvt", ".ifc",
+    ".tfstate", ".tfvars", ".tfplan", ".bak",
+    ".swp", ".tmp", ".sig", ".minisig", ".parquet",
+    ".arrow", ".avro", ".orc", ".feather", ".h5",
+    ".hdf5", ".tflite", ".mlmodel", ".mlpackage",
+    ".coreml", ".ggml", ".litertlm", ".jsonl",
+    ".geojson", ".kml", ".gpx", ".log",
+    # Nintendo/media/secreto/codigo que quedaba
+    # (r99): el activo Wii/3DS/Switch
+    # (.brres/.bcsar/.sharc/.ainb/.tmd/.wup/.rpl),
+    # la imagen/video/audio (.ktx2/.exr/.tiff/
+    # .bik/.bk2/.srt/.mod/.spc), la base/secreto
+    # (.bios/.enc/.kdb/.wal/.1pux/.vault/.snk) y
+    # el codigo/proyecto/archivo (.awk/.coffee/
+    # .php3/.phtml/.sln/.xcconfig/.patch/.diff/
+    # .ear/.war/.zipx/.chm/.usd/.eot) pasaban el
+    # kit zip, el .pnk y oldkit y se ponian sobre
+    # games/<title> o quedaban en el arbol
+    # instalado; el empaquetador ya vetaba la
+    # cara de secreto/codigo clasico y ahora
+    # tambien el resto salvo la plantilla web
+    # (.jsp/.asp/.erb/.ejs, fixture como la web
+    # de r98). El perfil legitimo sigue tsv/md/
+    # txt/bin/toml/spv y .tsv.gz; .dat/.gz a
+    # secas siguen residual declarado (r96).
+    ".bfgrp", ".sharc", ".sharcb", ".bphcl", ".ainb", ".baev", ".bxml",
+    ".brres", ".bres", ".brmdl", ".brtex", ".brlan", ".brlyt", ".brseq",
+    ".brbnk", ".brwar", ".rwav", ".rseq", ".rbnk", ".rwar", ".rlyt",
+    ".rlan", ".rfnt", ".rres", ".rmdl", ".rtex", ".szp", ".yaz", ".tmd",
+    ".icn", ".bnr", ".bcsar", ".bcfnt", ".bclim", ".bcres", ".bctex",
+    ".bclyt", ".bclan", ".cfa", ".3dz", ".wua", ".wuhb", ".wup", ".rpl",
+    ".zso", ".trp", ".xdbf", ".gpd", ".stfs", ".xiso", ".ktx2", ".basis",
+    ".exr", ".hdr", ".tiff", ".tif", ".jp2", ".jxl", ".qoi", ".pcx",
+    ".xbm", ".xpm", ".ppm", ".pgm", ".pbm", ".pnm", ".dng", ".cr2", ".nef",
+    ".arw", ".psb", ".xcf", ".kra", ".ora", ".sai", ".bik", ".bk2", ".roq",
+    ".mve", ".pss", ".sfd", ".fev", ".aax", ".m4b", ".m4p", ".ra", ".rm",
+    ".voc", ".gsm", ".mmf", ".srt", ".ass", ".vtt", ".f4v", ".m2ts",
+    ".mts", ".vob", ".asf", ".rmvb", ".mod", ".xm", ".it", ".s3m", ".spc",
+    ".bios", ".enc", ".encrypted", ".kdb", ".wal", ".shm", ".journal",
+    ".ldf", ".mdf", ".ndf", ".dd", ".mem", ".sst", ".ldb", ".sdf", ".dbf",
+    ".ccache", ".1pux", ".psafe3", ".kirbi", ".vault", ".wallet",
+    ".apikey", ".creds", ".hmac", ".rsa", ".ecdsa", ".ed25519", ".priv",
+    ".private", ".p7", ".p7c", ".p7m", ".p7r", ".p7s", ".pkcs7", ".pkcs8",
+    ".x509", ".certificate", ".snk", ".mar", "history", ".awk", ".bas",
+    ".coffee", ".php3", ".php4", ".php5", ".phps", ".phtml", ".jsp",
+    ".asp", ".aspx", ".erb", ".ejs", ".sln", ".slnx", ".xcconfig",
+    ".ninja", ".ld", ".patch", ".diff", ".map", ".dwp", ".ear", ".war",
+    ".zipx", ".uha", ".pea", ".dar", ".lzx", ".kgb", ".alz", ".gadget",
+    ".scf", ".shb", ".shs", ".vbe", ".jse", ".wsh", ".application",
+    ".xbap", ".vsix", ".snupkg", ".chm", ".lit", ".opf", ".fb2", ".djvu",
+    ".xps", ".oxps", ".prc", ".azw", ".cbt", ".usd", ".shp", ".shx",
+    ".prj", ".eot", ".ttc", ".dfont", ".fon", ".fnt", ".bdf", ".pcf",
+    ".props", ".targets", ".fsx", ".fsi", ".fsproj", ".vbproj",
+    # Evento Nintendo, firmware Apple, disco, extension
+    # de navegador, playlist/subtitulo, documento y
+    # proyecto que quedaba (r100): un .bfevfl/.blarc/
+    # .gma/.vdf, un .ipsw/.sparsebundle/.daa, un
+    # .xpi/.safariextz, un .m3u8/.idx/.sub, un
+    # .rst/.org/.bib o un .cts/.tf/.nix/.vcxproj
+    # pasaban el kit zip, el .pnk y oldkit y se
+    # ponian sobre games/<title> o quedaban en el
+    # arbol instalado; el empaquetador ya vetaba
+    # .dem/.sub y ahora tambien el resto salvo
+    # .lock (packer/*.lock es INCLUIR legitimo).
+    # El perfil legitimo sigue tsv/md/txt/bin/
+    # toml/spv y .tsv.gz; .dat/.gz/.json/.csv
+    # siguen residual declarado, no dato vetado.
+    ".bfevfl", ".bfevtm", ".blarc", ".bfseq", ".gma", ".vdf", ".grf", ".dem", ".ipsw", ".ipcc", ".sparsebundle", ".daa", ".uif", ".toast", ".cdr", ".xpi", ".safariextz", ".oex", ".nex", ".msp", ".mst", ".msm", ".m3u8", ".pls", ".idx", ".sub", ".nfo", ".diz", ".rmd", ".qmd", ".org", ".adoc", ".rst", ".sty", ".cls", ".bib", ".dtx", ".cts", ".tf", ".hcl", ".nix", ".lock", ".opvault", ".agilekeychain", ".vcxproj", ".wixproj", ".wxs", ".wxi", ".suo", ".ipch", ".tlog", ".pch", ".gch", ".ilk", ".rc",)
+
+
+def _es_modulo_exefs(pelada):
+    # main/rtld/sdk/subsdkN sin extensión son los módulos
+    # NSO del exefs (el código del juego tal cual): la
+    # guarda por extensión no los veía y un kit los ponía
+    # sobre games/<title>, oldkit los metía en profile/
+    # del .pnk y el empaquetador los dejaba viajar en
+    # tools.zip (r92). Solo el componente final: una
+    # carpeta sdk/ o main/ con tablas es dato de perfil.
+    return pelada in ("main", "rtld", "sdk") or bool(
+        re.fullmatch(r"subsdk[0-9]+", pelada))
+
+
+def _nombre_prohibido_kit(nombre, es_carpeta=False):
+    """Claves/código/datos del juego por componente, no solo
+    por el nombre final exacto (r89): «prod.keys »,
+    «prod.keys.», «prod.keys/datos», «prod.keys.txt» y
+    «evil.py » pasaban la guarda de base/endswith y el
+    archivo se conservaba en el kit fijado y se ponía
+    sobre herramientas/games/<title>. casefold, no lower:
+    en APFS ſ es s (prod.keyſ es prod.keys). Prefijos por
+    punto como _revisar_sensibles del empaquetador. La
+    tilde de backup tampoco disfraza (r90): «prod.keys~»,
+    «evil.py~» y «juego.nsp~» pasaban aquí y en oldkit
+    aunque el empaquetador ya pelaba «~»."""
+    componentes = [c for c in
+                   nombre.replace("\\", "/").split("/") if c]
+    if componentes and not es_carpeta and _es_modulo_exefs(
+            componentes[-1].casefold().rstrip(" .~")):
+        return True
+    for comp in nombre.replace("\\", "/").split("/"):
+        pelada = comp.casefold().rstrip(" .~")
+        # Carpeta romfs/exefs/firmware (r95): el árbol
+        # de datos/código del juego o del firmware con
+        # .bin/.txt dentro no casaba con ninguna
+        # extensión y se ponía entero sobre
+        # games/<title>. Solo como carpeta: el
+        # romfs.tsv del perfil sigue pasando (su
+        # componente no es «romfs» a secas).
+        if pelada in ("romfs", "exefs", "firmware"):
+            return True
+        if pelada.startswith(PREFIJOS_PROHIBIDOS_KIT):
+            return True
+        prefijos = [pelada[:i] for i, c in enumerate(pelada)
+                    if c == "."] + [pelada]
+        if any(x in NOMBRES_PROHIBIDOS_KIT
+               or x.endswith(EXTENSIONES_PROHIBIDAS_KIT
+                             + (".py", ".pyc", ".so",
+                                ".dylib"))
+               for x in prefijos):
+            return True
+    return False
 
 def _revisar_entrada_zip(info, nombre):
     """Una entrada de kit que no es un archivo de datos normal no
@@ -317,12 +1500,296 @@ def _revisar_entrada_zip(info, nombre):
     if not _sin_controles(nombre) or len(nombre.encode()) > 512:
         raise Error("el kit trae una ruta con caracteres de control "
                     "o demasiado larga: rechazado")
+    # Solo stored/deflate, como el desempaquetador C de tools.zip:
+    # bzip2/lzma de zipfile reservan el diccionario que declare
+    # la cabecera (hasta ~1,5 GB en lzma) antes de descomprimir
+    # un byte, y el tope de salida no llegaba a mandar.
+    if info.compress_type not in (zipfile.ZIP_STORED,
+                                  zipfile.ZIP_DEFLATED):
+        raise Error("el kit trae una entrada comprimida con un "
+                    "método que no es stored/deflate: rechazado")
+    if _nombre_prohibido_kit(nombre,
+                             es_carpeta=nombre.endswith("/")):
+        raise Error("el kit trae claves, código o datos del "
+                    f"juego ({nombre}): un kit es solo datos "
+                    "de construcción, rechazado")
+
+
+def _leer_entrada_zip(z, info, que):
+    """Una entrada entera en trozos contra lo declarado: z.read()
+    se comía en RAM todo lo que la entrada descomprimiera antes de
+    mirar el CRC, aunque el directorio central declarara 10 bytes."""
+    trozos, leidos = [], 0
+    try:
+        with z.open(info) as entrada:
+            # Trozos pequeños: read(1 MiB) descomprime y comprueba
+            # el CRC de todo el trozo antes de devolver nada.
+            while trozo := entrada.read(1 << 16):
+                leidos += len(trozo)
+                if leidos > info.file_size:
+                    raise Error(f"{que} descomprime a más de lo que "
+                                "declara: rechazado")
+                trozos.append(trozo)
+        if leidos != info.file_size:
+            # Declarado mayor que lo que el deflate da (CRC
+            # casando con lo corto): lo leído no es la entrada
+            # que el directorio central promete.
+            raise Error(f"{que} trae una entrada truncada: "
+                        "rechazado")
+    except Error:
+        raise
+    except Exception as e:
+        raise Error(f"{que} trae una entrada que no se puede leer "
+                    f"({type(e).__name__}): rechazado") from None
+    return b"".join(trozos)
+
+
+def _limpiar_dir(ruta, que):
+    """Borra una carpeta de staging entera o falla: con
+    ignore_errors, un borrado a medias dejaba archivos del kit
+    anterior mezclados con el nuevo en el mismo staging."""
+    try:
+        if ruta.is_symlink() or (ruta.exists() and not ruta.is_dir()):
+            ruta.unlink()
+        elif ruta.is_dir():
+            shutil.rmtree(ruta)
+    except OSError as e:
+        raise Error(f"no se pudo limpiar {que} ({type(e).__name__}): "
+                    "vuelve a construir") from None
+    if ruta.exists() or ruta.is_symlink():
+        raise Error(f"no se pudo limpiar {que}: vuelve a construir")
+
+
+def _fsync_dir(ruta):
+    fd = os.open(ruta, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _paseo(raiz, estricto=False):
+    """Archivos y carpetas bajo raiz en orden determinista sin
+    materializar el árbol entero ni recursión: sorted(rglob) de
+    un RomFS era una lista de Path de decenas de MB y os.walk/
+    rglob recursivos morían con RecursionError en un árbol
+    plantado de miles de niveles. Pila explícita, una carpeta
+    cada vez; los enlaces se nombran pero no se desciende por
+    ellos. Con estricto, una carpeta ilegible es error (el
+    fsync no puede saltársela y dar el árbol por sincronizado)."""
+    pila = [Path(raiz)]
+    while pila:
+        carpeta = pila.pop()
+        try:
+            with os.scandir(carpeta) as it:
+                entradas = sorted(it, key=lambda e: e.name)
+        except OSError as e:
+            if estricto:
+                raise Error("no se pudo recorrer una carpeta "
+                            f"({type(e).__name__}): vuelve a "
+                            "construir") from None
+            continue
+        subcarpetas = []
+        for entrada in entradas:
+            ruta = Path(entrada.path)
+            yield ruta
+            try:
+                if entrada.is_dir(follow_symlinks=False):
+                    subcarpetas.append(ruta)
+            except OSError:
+                if estricto:
+                    raise Error("no se pudo recorrer una carpeta: "
+                                "vuelve a construir") from None
+        pila.extend(reversed(subcarpetas))
+
+
+def _fsync_arbol(ruta):
+    """fsync de cada archivo y carpeta: el rename de la completa
+    sin fsync resucitaba la importación anterior tras un corte,
+    con entradas-aplicadas (con fsync) apuntando a la misma ruta."""
+    if ruta.is_symlink():
+        raise Error("la importación completa trae un enlace: "
+                    "vuelve a construir")
+    if ruta.is_file():
+        fd = os.open(ruta, os.O_RDONLY
+                     | getattr(os, "O_NONBLOCK", 0)
+                     | getattr(os, "O_NOFOLLOW", 0))
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise Error("la importación completa trae algo "
+                            "que no es un archivo: vuelve a "
+                            "construir")
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        return
+    if not ruta.is_dir():
+        raise Error("la importación completa trae algo que no "
+                    "es un archivo: vuelve a construir")
+    # Sin sorted(rglob) dos veces: el orden del fsync no manda y
+    # la lista entera de un directo con cien mil archivos era
+    # memoria y tiempo en cada importación.
+    carpetas = []
+    for f in _paseo(ruta, estricto=True):
+        if f.is_symlink():
+            raise Error("la importación completa trae un enlace: "
+                        "vuelve a construir")
+        if f.is_dir():
+            carpetas.append(f)
+        elif f.is_file():
+            fd = os.open(f, os.O_RDONLY
+                         | getattr(os, "O_NONBLOCK", 0)
+                         | getattr(os, "O_NOFOLLOW", 0))
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise Error("la importación completa trae algo "
+                                "que no es un archivo: vuelve a "
+                                "construir")
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        else:
+            # Un FIFO/dispositivo se saltaba en silencio y la
+            # completa se renombraba como buena con él dentro.
+            raise Error("la importación completa trae algo que no "
+                        "es un archivo: vuelve a construir")
+    for f in sorted(carpetas, key=lambda d: len(d.parts),
+                    reverse=True):
+        _fsync_dir(f)
+    _fsync_dir(ruta)
+
+
+class _ZipArchivo(zipfile.ZipFile):
+    """ZipFile sobre un descriptor ya validado: al cerrar el
+    zip se cierra también el archivo que lo sostiene."""
+    def __init__(self, archivo):
+        self._archivo_base = archivo
+        super().__init__(archivo)
+
+    def close(self):
+        try:
+            super().close()
+        finally:
+            self._archivo_base.close()
 
 
 def _abrir_zip(ruta, que):
+    # El tope de entradas se mira en el EOCD ANTES de que
+    # zipfile parsee el directorio central: un kit de 64 MB con
+    # un millón de entradas mínimas se comía la RAM en infolist
+    # antes de poder rechazarlo por pasar de 4096.
+    # Una sola apertura sin seguir enlaces ni bloquear: abrir
+    # por nombre dos veces (prechequeo y ZipFile) colgaba con
+    # un FIFO plantado, seguía un enlace y dejaba ventana para
+    # sustituir el archivo entre el prechequeo y el parseo.
     try:
-        z = zipfile.ZipFile(ruta)
-    except (zipfile.BadZipFile, OSError) as e:
+        fd = os.open(ruta, os.O_RDONLY
+                     | getattr(os, "O_NONBLOCK", 0)
+                     | getattr(os, "O_NOFOLLOW", 0))
+    except OSError as e:
+        raise Error(f"{que} no se puede abrir "
+                    f"({type(e).__name__}): no se usa") from None
+    archivo = os.fdopen(fd, "rb")
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise Error(f"{que} no es un archivo regular: no se usa")
+        tamano = os.fstat(fd).st_size
+        cola = min(tamano, 22 + 65536)
+        archivo.seek(tamano - cola)
+        datos = archivo.read(cola)
+        # TODOS los candidatos EOCD cuyo comentario casa: parar
+        # en el primero desde el final dejaba que un EOCD falso
+        # dentro del comentario, declarando una entrada,
+        # tapara el real con más de 4096 y zipfile parseaba el
+        # directorio central entero antes del rechazo.
+        # Y el declarado no manda: un EOCD que declara 4096
+        # entradas con 300 000 mínimas en un directorio de
+        # 13 MiB (bajo el tope de 16) hacía que zipfile, que
+        # recorre el directorio sin mirar la cuenta, las
+        # parseara todas antes del rechazo de abajo (r63).
+        # Se cuentan las reales del candidato que zipfile va
+        # a usar (el último exacto), cabecera a cabecera y
+        # sin cargar el directorio en RAM. Sin candidato
+        # exacto tampoco se abre: un byte tras el EOCD
+        # saltaba este prechequeo entero y zipfile parseaba
+        # igual, mientras el desempaquetador C exige el EOCD
+        # al final exacto.
+        candidato = None
+        for i in range(len(datos) - 22, -1, -1):
+            if datos[i:i + 4] == b"PK\x05\x06" and \
+                    i + 22 + struct.unpack_from("<H", datos, i + 20)[0] \
+                    == len(datos):
+                entradas = struct.unpack_from("<H", datos, i + 10)[0]
+                tam_cd = struct.unpack_from("<I", datos, i + 12)[0]
+                if entradas > MAX_ENTRADAS_ZIP \
+                        or tam_cd > (16 << 20):
+                    raise Error(f"{que} trae más de "
+                                f"{MAX_ENTRADAS_ZIP} entradas: "
+                                "rechazado")
+                if candidato is None:
+                    candidato = (tamano - cola + i, tam_cd)
+        if candidato is None:
+            raise Error(f"{que} no es un zip legible "
+                        "(sin fin de directorio al final): "
+                        "no se usa")
+        eocd, tam_cd = candidato
+        # zipfile no usa el último exacto: _EndRecData busca
+        # la ÚLTIMA firma PK0506 aunque su comentario no
+        # case, y _EndRecData64 sigue el localizador ZIP64
+        # aunque el EOCD normal declare 1 entrada. Un falso
+        # EOCD en el comentario (o un ZIP64 con el normal
+        # pequeño) apuntaba a un directorio de cientos de
+        # miles de entradas y zipfile lo parseaba entero en
+        # RAM antes del rechazo de abajo, saltándose el
+        # conteo de arriba (r86). Sin comentario, zipfile
+        # usa el EOCD final tal cual y la firma anterior en
+        # el directorio no manda. Un kit de esta app (≤64 MB,
+        # ≤4096 entradas) nunca necesita ZIP64.
+        if eocd != tamano - 22 and datos.rfind(b"PK\x05\x06") \
+                != eocd - (tamano - cola):
+            raise Error(f"{que} no es un zip legible "
+                        "(fin de directorio falso en el "
+                        "comentario): no se usa")
+        if eocd >= 20:
+            archivo.seek(eocd - 20)
+            localizador = archivo.read(20)
+            if len(localizador) == 20 and \
+                    localizador[:4] == b"PK\x06\x07":
+                disco, _rel, discos = struct.unpack_from(
+                    "<IQI", localizador, 4)
+                if disco == 0 and discos <= 1:
+                    raise Error(f"{que} viene en ZIP64, que "
+                                "un kit de esta app no "
+                                "necesita: rechazado")
+        if tam_cd > eocd:
+            raise Error(f"{que} no es un zip legible "
+                        "(directorio fuera del archivo): "
+                        "no se usa")
+        pos, contadas = eocd - tam_cd, 0
+        while pos < eocd:
+            if eocd - pos < 46:
+                break
+            archivo.seek(pos)
+            cabecera = archivo.read(46)
+            if len(cabecera) < 46 \
+                    or cabecera[:4] != b"PK\x01\x02":
+                break
+            largos = struct.unpack_from("<HHH", cabecera, 28)
+            pos += 46 + sum(largos)
+            if pos > eocd:
+                break
+            contadas += 1
+            if contadas > MAX_ENTRADAS_ZIP:
+                raise Error(f"{que} trae más de "
+                            f"{MAX_ENTRADAS_ZIP} entradas: "
+                            "rechazado")
+        archivo.seek(0)
+        z = _ZipArchivo(archivo)
+    except Error:
+        archivo.close()
+        raise
+    except (zipfile.BadZipFile, OSError, UnicodeDecodeError) as e:
+        archivo.close()
         raise Error(f"{que} no es un zip legible ({type(e).__name__}): "
                     "no se usa") from None
     if len(z.infolist()) > MAX_ENTRADAS_ZIP:
@@ -347,23 +1814,32 @@ def _extraer_kit(zip_ruta, destino, title, firmado):
     del kit. Lo de otro juego se sigue saltando."""
     # Destino limpio: sin esto, un patches.tsv/profile.bin del kit
     # anterior sobrevivía a un kit nuevo que ya no lo trae.
-    shutil.rmtree(destino, ignore_errors=True)
+    _limpiar_dir(destino, "la carpeta del kit")
     destino.mkdir(parents=True, exist_ok=True)
     total = 0
     # Sufijos de los archivos de juego en profiles/ (Kits.java PLAY).
     play = {".profile.bin", ".seed", ".programs"}
     vistos = set()
+    huellas = {}        # nombre en el zip -> sha256 de lo extraído
+    filas_file = None   # filas file de kit.tsv, si las trae
     with _abrir_zip(zip_ruta, "el kit") as z:
         for info in z.infolist():
-            nombre = info.filename.replace("\\", "/")
+            # Sin convertir \\ en /: el original lee el nombre
+            # tal cual (separador ZIP es /) y un
+            # games\\<title>\\patches.tsv colocado como el
+            # patches comprobado no es el archivo que el
+            # kit.tsv/filas file nombran. Igual que el .pnk.
+            nombre = info.filename
             _revisar_entrada_zip(info, nombre)
+            partes = [p for p in nombre.split("/") if p not in ("", ".")]
+            if ".." in partes or nombre.startswith("/") \
+                    or "\\" in nombre:
+                raise Error(f"kit con ruta insegura: {nombre}")
+            if nombre.rstrip("/").casefold().endswith(
+                    (".py", ".pyc", ".so", ".dylib")):
+                raise Error(f"el kit trae código ({nombre}): un kit es solo datos, rechazado")
             if nombre.endswith("/"):
                 continue
-            partes = [p for p in nombre.split("/") if p not in ("", ".")]
-            if ".." in partes or nombre.startswith("/"):
-                raise Error(f"kit con ruta insegura: {nombre}")
-            if nombre.lower().endswith(".py"):
-                raise Error(f"el kit trae código ({nombre}): un kit es solo datos, rechazado")
             # Prefijos del formato: dm/games/<title>/… o games/<title>/…
             if partes[:2] == ["dm", "games"]:
                 partes = partes[1:]
@@ -372,49 +1848,230 @@ def _extraer_kit(zip_ruta, destino, title, firmado):
             if partes == ["kit.tsv"]:
                 pass                    # el manifiesto, tal cual
             elif len(partes) == 2 and partes[0] == "profiles" \
-                    and partes[1][:len(title)].upper() == title \
-                    and partes[1][len(title):].lower() in play:
+                    and _es_titulo(partes[1][:len(title)], title) \
+                    and partes[1][len(title):].casefold() in play:
                 # Nombre canónico: title ID en mayúsculas y sufijo
                 # en minúsculas, venga como venga en el zip.
-                partes = ["profiles", title + partes[1][len(title):].lower()]
+                partes = ["profiles", title + partes[1][len(title):].casefold()]
             elif len(partes) >= 3 and partes[0] == "games" \
-                    and partes[1].upper() == title:
+                    and _es_titulo(partes[1], title):
                 partes[1] = title
+            elif not firmado:
+                # Sin firmar, el original (unsignedInfo) rechaza
+                # todo archivo que no sea de este juego: saltarlo
+                # en silencio dejaba pasar un kit de otro juego
+                # (o con archivos ajenos) como si fuera el suyo.
+                raise Error(f"el kit sin firmar trae un archivo que "
+                            f"no es de {title} ({nombre}): rechazado")
             else:
                 continue
             # Duplicado exacto o solo distinto en mayúsculas: en
             # APFS es el mismo archivo y el segundo pisaba al
             # primero ya comprobado (patches.tsv incluido).
-            clave_destino = "/".join(partes).casefold()
+            clave_destino = _clave_ruta("/".join(partes))
             if clave_destino in vistos:
                 raise Error(f"el kit repite {nombre}: rechazado")
             vistos.add(clave_destino)
             total += info.file_size
             if total > MAX_DESCOMPRIMIDO:
                 raise Error("el kit descomprime a más de 256 MB: rechazado")
+            # Lo que se lee entero o se compara byte a byte tiene el
+            # tope del original: un kit.tsv/game.tsv de 200 MB se
+            # comía la RAM antes de poder rechazarlo.
+            # Sin firmar, cada archivo del kit tiene el tope del
+            # original (unsignedInfo: each file at most MAX_HELD),
+            # salvo las tablas .tsv de datos: la mayor real del
+            # catálogo (shader_map de 0100AD80208A8000, 24,5 MB)
+            # pasaba de MAX_HELD y su kit local sin firmar se
+            # rechazaba aunque el firmado y el .pnk del mismo
+            # juego sí entraban. Aquí se extrae en streaming y
+            # luego se hashea/lee por líneas, no entero en RAM;
+            # el tope de tabla es el de oldkit (64 MB) y el total
+            # sigue en 256 MB.
+            es_tabla = partes[-1].casefold().endswith(".tsv") \
+                and partes[-1].casefold() not in ("game.tsv",
+                                               "patches.tsv")
+            if not firmado and es_tabla \
+                    and info.file_size > MAX_TABLA_KIT:
+                raise Error(f"el kit trae {nombre} de más de 64 MB: "
+                            "no es un kit de esta app, rechazado")
+            if ((not firmado and not es_tabla)
+                    or partes == ["kit.tsv"]
+                    or partes[0] == "profiles"
+                    or partes[-1].casefold() in ("game.tsv", "patches.tsv")) \
+                    and info.file_size > MAX_HELD:
+                raise Error(f"el kit trae {nombre} de más de 16 MB: "
+                            "no es un kit de esta app, rechazado")
             if partes == ["kit.tsv"]:
-                # El manifiesto dice de qué juego es: si nombra otro,
-                # no es el kit de este juego aunque traiga su carpeta.
-                datos = z.read(info)
-                for linea in datos.decode("utf-8", "replace").splitlines():
+                # El manifiesto dice de qué juego es y en qué formato:
+                # sin kit.tsv, o sin format 1/title_id de este juego,
+                # no es un build kit que esta app conozca (el
+                # original lo exige igual, firmado o sin firmar).
+                datos = _leer_entrada_zip(z, info, "el kit")
+                try:
+                    texto_kit = datos.decode("utf-8")
+                except UnicodeDecodeError:
+                    raise Error("el kit.tsv del kit no es texto UTF-8: "
+                                "rechazado") from None
+                # Controles dentro de kit.tsv (ESC, CR suelto,
+                # bidi): el archivo se copia al pack como
+                # registro y sus filas alimentan mensajes y la
+                # cabecera de terminar; un control plantado
+                # falsificaba líneas del registro. CRLF sí vale
+                # (kit zipeado en Windows): se quita el CR final
+                # de cada línea al parsear.
+                if any((ord(ch) < 0x20 and ch not in "\t\n\r")
+                       or ord(ch) == 0x7F
+                       or 0x80 <= ord(ch) <= 0x9F
+                       # Invisibles también (_sin_controles):
+                       # un U+200B/U+FEFF/U+00AD en una fila
+                       # falsificaba el registro igual que un
+                       # bidi y pasaba esta lista corta.
+                       or ord(ch) in (0x00AD, 0x034F, 0x061C,
+                                      0x115F, 0x1160, 0x17B4,
+                                      0x17B5, 0x180E, 0x2060,
+                                      0x3164, 0xFEFF, 0xFFA0,
+                                      0xE0001, 0x202A, 0x202B,
+                                      0x202C, 0x202D, 0x202E,
+                                      0x2066, 0x2067, 0x2068,
+                                      0x2069, 0x2028, 0x2029)
+                       or 0x180B <= ord(ch) <= 0x180D
+                       or 0x200B <= ord(ch) <= 0x200F
+                       or 0x2061 <= ord(ch) <= 0x2064
+                       or 0x206A <= ord(ch) <= 0x206F
+                       or 0xFFF9 <= ord(ch) <= 0xFFFB
+                       or 0xE0020 <= ord(ch) <= 0xE007F
+                       for ch in texto_kit):
+                    raise Error("el kit.tsv del kit trae "
+                                "caracteres de control: rechazado")
+                formatos, titulos, kinds = [], [], []
+                filas_file = {}
+                filas_claves = set()
+                for linea in texto_kit.split("\n"):
+                    if linea.endswith("\r"):
+                        linea = linea[:-1]
+                    if "\r" in linea:
+                        raise Error("el kit.tsv del kit trae "
+                                    "caracteres de control: "
+                                    "rechazado")
+                    c = linea.split("\t")
+                    if c[0] == "file":
+                        # Las filas file dicen el SHA de cada
+                        # archivo del kit: sin comprobarlas, un
+                        # kit.tsv con huellas falsas se copiaba
+                        # al pack como registro y los digestos
+                        # build/play que declara no eran los de
+                        # los archivos que entraron.
+                        if len(c) != 3 or not c[1] \
+                                or not re.fullmatch(r"[0-9a-f]{64}", c[2]) \
+                                or c[1] in filas_file \
+                                or _clave_ruta(c[1].replace("\\", "/")) \
+                                in filas_claves:
+                            raise Error("el kit.tsv del kit trae una "
+                                        "fila file dañada o repetida: "
+                                        "rechazado")
+                        filas_file[c[1]] = c[2]
+                        filas_claves.add(
+                            _clave_ruta(c[1].replace("\\", "/")))
+                        continue
                     clave, _, valor = linea.partition("\t")
-                    if clave == "title_id" and valor.strip().upper() != title:
-                        raise Error(f"el kit.tsv del kit es de {valor.strip()}, "
-                                    f"no de {title}")
+                    if clave == "format":
+                        formatos.append(valor.strip())
+                    elif clave == "title_id":
+                        titulos.append(valor.strip())
+                    elif clave == "kind":
+                        kinds.append(valor.strip())
+                if not filas_file:
+                    filas_file = None
+                # Un kit de mods (kind mod) también trae format 1
+                # y title_id: sin mirar kind se colocaba como kit
+                # de construcción (unsignedInfo/oldkit lo rechazan).
+                if formatos != ["1"] or kinds or not titulos \
+                        or any(not _es_titulo(t, title) for t in titulos):
+                    raise Error("el kit.tsv del kit no es el de un build "
+                                f"kit format 1 de {title}: rechazado")
                 salida = destino / "kit.tsv"
-                salida.write_bytes(datos)
+                _escribir_bytes_seguro(salida, datos)
+                huellas[nombre] = hashlib.sha256(datos).hexdigest()
                 continue
             salida = destino.joinpath(*partes)
-            salida.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                salida.parent.mkdir(parents=True, exist_ok=True)
+            except OSError as e:
+                if _es_sin_espacio(e):
+                    raise _error_espacio("desempaquetar el kit") from None
+                # Un archivo y una carpeta con el mismo nombre en
+                # el kit: motivo en español, no traceback crudo.
+                raise Error(f"el kit trae rutas que se pisan "
+                            f"({nombre}): rechazado") from None
             escritos = 0
-            with z.open(info) as entrada, open(salida, "wb") as f:
-                while trozo := entrada.read(1 << 20):
-                    escritos += len(trozo)
-                    if escritos > info.file_size or total - info.file_size + escritos > MAX_DESCOMPRIMIDO:
-                        raise Error("el kit descomprime a más de lo que declara: rechazado")
-                    f.write(trozo)
-    if not (destino / "games" / title / "game.tsv").is_file():
+            huella = hashlib.sha256()
+            try:
+                with z.open(info) as entrada, \
+                        _abrir_salida_segura(salida) as f:
+                    while trozo := entrada.read(1 << 20):
+                        escritos += len(trozo)
+                        if escritos > info.file_size or total - info.file_size + escritos > MAX_DESCOMPRIMIDO:
+                            raise Error("el kit descomprime a más de lo que declara: rechazado")
+                        huella.update(trozo)
+                        f.write(trozo)
+                if escritos != info.file_size:
+                    raise Error("el kit trae una entrada "
+                                "truncada: rechazado")
+                huellas[nombre] = huella.hexdigest()
+            except Error:
+                raise
+            except Exception as e:
+                if _es_sin_espacio(e):
+                    raise _error_espacio("desempaquetar el kit") from None
+                # CRC, método de compresión o deflate roto: motivo
+                # en español, no el traceback crudo de zipfile/zlib.
+                raise Error("el kit trae una entrada que no se puede "
+                            f"leer ({type(e).__name__}): rechazado") from None
+    if not (destino / "kit.tsv").is_file():
+        raise Error("eso no es un build kit (sin kit.tsv): no se usa")
+    if filas_file is not None:
+        # Todo lo conservado está listado y casa su huella; las
+        # filas de lo saltado (kit firmado con archivos ajenos)
+        # no se comprueban porque no entraron.
+        for nombre, huella in huellas.items():
+            # kit.tsv no se lista a sí mismo en el formato: solo
+            # se comprueba si trae fila.
+            if nombre == "kit.tsv" and nombre not in filas_file:
+                continue
+            if filas_file.get(nombre) != huella:
+                raise Error(f"el kit.tsv del kit no casa con {nombre} "
+                            "(fila file ausente o huella distinta): "
+                            "rechazado")
+        # Y al revés para lo de este juego: una fila file de un
+        # archivo que el zip no trae (patches.tsv ausente, un
+        # profile.bin que no entró) quedaba en el registro como
+        # si hubiera entrado con esa huella. Lo de otro juego de
+        # un kit firmado se sigue sin comprobar: no entró.
+        for nombre in filas_file:
+            partes = [p for p in nombre.replace("\\", "/").split("/")
+                      if p not in ("", ".")]
+            if partes[:2] in (["dm", "games"], ["dm", "profiles"]):
+                partes = partes[1:]
+            de_este = partes == ["kit.tsv"] or (
+                len(partes) == 2 and partes[0] == "profiles"
+                and _es_titulo(partes[1][:len(title)], title)
+                and partes[1][len(title):].casefold() in play) or (
+                len(partes) >= 3 and partes[0] == "games"
+                and _es_titulo(partes[1], title))
+            if de_este and nombre not in huellas:
+                raise Error(f"el kit.tsv del kit lista {nombre} "
+                            "pero el kit no lo trae: rechazado")
+    game_tsv = destino / "games" / title / "game.tsv"
+    if not game_tsv.is_file():
         raise Error(f"el kit no trae games/{title}/game.tsv: no es el kit de este juego")
+    # El game.tsv del zip también es de este juego y sin controles
+    # (antes solo se comprobaba el del .pnk: un zip con el perfil
+    # de otro juego construía con él en silencio).
+    datos_game = _leer_bytes_acotado(game_tsv, MAX_HELD)
+    if datos_game is None:
+        raise Error("el game.tsv del kit no se puede leer: rechazado")
+    _revisar_game_tsv(datos_game, title)
 
 
 # ------------------------------------------------------------ kit .pnk
@@ -430,8 +2087,11 @@ def _extraer_kit(zip_ruta, destino, title, firmado):
 # profile.bin del .pnk (PNKPROF) tampoco: el del pack lo genera
 # etapa_terminar desde game.tsv, como el host genérico espera.
 # Tier: el del .installed.json que FeedKits deja al instalar con el
-# verificador Rust, solo si su huella casa con este .pnk; sin eso,
-# tier 2 (sin firmar) y mandan las reglas del original: patches.tsv
+# verificador Rust, solo si su huella casa con este .pnk y el
+# verificador lo sigue dando bajo la confianza activa al construir
+# (el meta no lleva época: una delegación revocada/caducada tras
+# instalar no sigue firmando packs); sin eso, tier 2 (sin firmar)
+# y mandan las reglas del original: patches.tsv
 # solo el de la app y filas CODE_KEYS de game.tsv solo las de la app.
 
 TABLAS_SHADERS_PNK = {
@@ -469,31 +2129,55 @@ def _revisar_game_tsv(datos, title):
     try:
         texto = datos.decode("utf-8")
     except UnicodeDecodeError:
-        raise Error("el game.tsv del kit .pnk no es texto UTF-8: rechazado") from None
-    for i, c in enumerate(texto):
-        crlf = c == "\r" and texto[i + 1:i + 2] == "\n"
-        if (ord(c) < 0x20 and c not in "\t\n" and not crlf) \
-                or ord(c) == 0x7F or c in "\x85\u2028\u2029":
-            raise Error("el game.tsv del kit .pnk trae un carácter de "
-                        f"control (U+{ord(c):04X}) que acabaría una línea "
-                        "para el packer: rechazado")
-    for n, linea in enumerate(texto.split("\n"), 1):
+        raise Error("el game.tsv del kit no es texto UTF-8: rechazado") from None
+    # Con regex, no carácter a carácter: un game.tsv en el tope
+    # de 16 MB tardaba segundos en Python puro y se revisa en
+    # cada etapa que toca el kit (completo, colocado, reuse).
+    control = re.search(
+        r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\x85\u2028\u2029]"
+        r"|\r(?!\n)", texto)
+    if control:
+        raise Error("el game.tsv del kit trae un carácter de "
+                    f"control (U+{ord(control.group()):04X}) que "
+                    "acabaría una línea para el packer: rechazado")
+    # Filas acotadas: 600000 filas build en el tope de 16 MB
+    # tardaban segundos por revisión y ningún perfil real se
+    # acerca a 65536 filas.
+    lineas = texto.split("\n")
+    if len(lineas) > 65537 or any(len(l) > 65536 for l in lineas):
+        raise Error("el game.tsv del kit trae demasiadas filas "
+                    "o una fila imposible: rechazado")
+    titulos = 0
+    for n, linea in enumerate(lineas, 1):
         linea = linea[:-1] if linea.endswith("\r") else linea
         if not linea.strip() or linea.strip().startswith("#"):
             continue
         clave = linea.split("\t")[0].strip()
         if not re.fullmatch(r"[a-z][a-z0-9_]*", clave):
-            raise Error(f"el game.tsv del kit .pnk trae una fila que no "
+            raise Error(f"el game.tsv del kit trae una fila que no "
                         f"es clave y valores (línea {n}): rechazado")
         valor = linea.split("\t", 1)[1].strip() if "\t" in linea else ""
         desnudo = valor[2:] if valor.lower().startswith("0x") else valor
-        if clave in ("title_id", "program_id") and desnudo.upper() != title:
-            raise Error(f"el game.tsv del kit .pnk es de otro juego "
+        if clave in ("title_id", "program_id") and not _es_titulo(desnudo, title):
+            raise Error(f"el game.tsv del kit es de otro juego "
                         f"({clave} {valor}), no de {title}")
+        if clave == "title_id":
+            titulos += 1
+    # Sin fila title_id también pasaba: un game.tsv vacío o de
+    # otro perfil sin nombrar su juego se fijaba como completo
+    # y game.load moría en la etapa siguiente sin caer a
+    # descarga/reuse. Todos los perfiles del original la traen.
+    if not titulos:
+        raise Error(f"el game.tsv del kit no nombra su juego "
+                    f"(sin fila title_id de {title}): rechazado")
 
 
-def _colocar_pnk(entradas, destino, title, perfil_app, nivel):
-    """entradas: {ruta: bytes} del .pnk (o de su carpeta instalada).
+def _colocar_pnk(z, entradas, destino, title, perfil_app, nivel):
+    """entradas: {ruta: ZipInfo} del .pnk abierto en z. Solo
+    kit.toml/game.tsv/patches.tsv se leen enteros (con su tope);
+    el resto se coloca en streaming: antes las entradas enteras
+    (hasta 256 MB descomprimidos) vivían en RAM y el shader_map
+    partido se unía además en otro bytes del mismo tamaño.
     destino queda como el de un build kit: games/<title>/… +
     profiles/<title>.seed si trae semilla.
 
@@ -512,53 +2196,197 @@ def _colocar_pnk(entradas, destino, title, perfil_app, nivel):
                 or any(parte in ("", ".", "..")
                        for parte in nombre.split("/")):
             raise Error(f"kit .pnk con ruta insegura: {nombre!r}")
-        if nombre.casefold() in vistos:
+        if _clave_ruta(nombre) in vistos:
             raise Error(f"el kit .pnk repite {nombre} (mayúsculas "
                         "incluidas): rechazado")
-        vistos.add(nombre.casefold())
+        vistos.add(_clave_ruta(nombre))
         base = nombre.rsplit("/", 1)[-1]
-        if base.lower() in ("game.tsv", "patches.tsv") \
+        # casefold: patcheſ.tsv es patches.tsv en APFS y con
+        # lower() se colocaba sin pasar la comprobación de
+        # patches de un kit sin firmar si la base no traía uno.
+        if base.casefold() in ("game.tsv", "patches.tsv") \
                 and nombre not in ("profile/game.tsv", "profile/patches.tsv"):
             raise Error(f"el kit .pnk trae {base} fuera de profile/ "
                         f"({nombre}): rechazado")
-    if any(n.lower().endswith(".py") for n in entradas):
+    if any(n.casefold().endswith((".py", ".pyc")) for n in entradas):
         raise Error("el kit .pnk trae código (.py): un kit es solo datos, rechazado")
     # kit.toml declara de qué juego es (title_id en la raíz o [kit]).
-    manifiesto = entradas.get("kit.toml", b"").decode("utf-8", "replace")
+    # Con tomllib, no con regex: un title_id con comillas simples,
+    # clave punteada (kit.title_id) o [[kit]] escapaba al regex y un
+    # kit de otro juego se colocaba sobre el perfil de este.
+    import tomllib
+    if "kit.toml" not in entradas:
+        raise Error("eso no es un kit .pnk (sin kit.toml): no se usa")
+    if entradas["kit.toml"].file_size > (1 << 20) \
+            or entradas.get("profile/game.tsv", entradas["kit.toml"]).file_size > MAX_HELD \
+            or entradas.get("profile/patches.tsv", entradas["kit.toml"]).file_size > MAX_HELD:
+        raise Error("el kit .pnk trae kit.toml, game.tsv o patches.tsv "
+                    "de un tamaño que no es de un kit: rechazado")
+    leidas = {}
+    def leer(nombre):
+        if nombre not in leidas:
+            leidas[nombre] = _leer_entrada_zip(
+                z, entradas[nombre], "el kit .pnk") \
+                if nombre in entradas else None
+        return leidas[nombre]
+    try:
+        manifiesto = tomllib.loads(leer("kit.toml").decode("utf-8"))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError,
+            RecursionError):
+        # TOML anidado 100k veces: RecursionError crudo.
+        raise Error("el kit.toml del kit .pnk no se puede leer: "
+                    "rechazado") from None
+    if "kit" in manifiesto and not isinstance(manifiesto["kit"], dict):
+        # [[kit]] o kit = "…": la tabla no es la del formato y su
+        # title_id se ignoraba, colocando un kit de otro juego
+        # sobre el perfil de este.
+        raise Error("el kit.toml del kit .pnk declara [kit] de una "
+                    "forma que no es la del formato: rechazado")
     declarado = ""
     version = ""
-    for linea in manifiesto.splitlines():
-        m = re.match(r'\s*(title_id|version)\s*=\s*"([^"]*)"', linea)
-        if m and m.group(1) == "title_id" and not declarado:
-            declarado = m.group(2)
-        elif m and m.group(1) == "version" and not version:
-            version = m.group(2)
-    if declarado and declarado.upper() != title:
+    for tabla in (manifiesto, manifiesto.get("kit")):
+        if not isinstance(tabla, dict):
+            continue
+        for clave in ("title_id", "version"):
+            valor = tabla.get(clave)
+            if valor is None:
+                continue
+            if not isinstance(valor, str) or not valor:
+                # Presente vacío ≠ ausente (r79): primero se
+                # ignoraba y después era «dos juegos/versiones».
+                raise Error(f"el kit.toml del kit .pnk declara {clave} "
+                            "vacío o que no es texto: rechazado")
+            if clave == "title_id":
+                if declarado and _titulo_ascii(declarado) != _titulo_ascii(valor):
+                    raise Error("el kit.toml del kit .pnk declara dos juegos: rechazado")
+                declarado = valor
+            else:
+                if version and version != valor:
+                    raise Error("el kit.toml del kit .pnk declara dos versiones: rechazado")
+                version = valor
+    if version and not re.fullmatch(r"[0-9A-Za-z][0-9A-Za-z.+-]{0,79}", version):
+        raise Error("la versión del kit .pnk no es una versión: rechazado")
+    if not declarado:
+        raise Error("el kit.toml del kit .pnk no declara de qué "
+                    "juego es: rechazado")
+    if not _es_titulo(declarado, title):
         raise Error(f"el kit .pnk es de {declarado}, no de {title}")
+    # format es obligatorio en la raíz (pnk/1): sin él, o solo
+    # dentro de [kit], se colocaba un kit que el verificador
+    # Rust rechaza como si fuera un .pnk de esta app.
+    if manifiesto.get("format") != "pnk/1":
+        raise Error("el kit .pnk no declara format pnk/1: no se usa")
+    # Lo que el kit pide a la app ([abi] needs/engine_baseline): un
+    # kit suelto no pasa por instalar_kit, que es quien bloqueaba
+    # needs en el feed, y se colocaba fingiendo funciones que esta
+    # app no tiene (gfx.vulkan, companion.second-screen…).
+    abi = manifiesto.get("abi")
+    if abi is not None:
+        if not isinstance(abi, dict):
+            raise Error("el kit.toml del kit .pnk declara [abi] de una "
+                        "forma que no es la del formato: rechazado")
+        needs = abi.get("needs", [])
+        if not isinstance(needs, list) \
+                or not all(isinstance(n, str) for n in needs):
+            raise Error("el kit.toml del kit .pnk declara needs que "
+                        "no es una lista de funciones: rechazado")
+        if faltan := sorted(set(needs) - FEATURES_IOS):
+            # Acotado: needs de miles de filas hacía un motivo
+            # de MiB para la tarjeta/log.
+            muestra = ", ".join(faltan[:16])
+            if len(faltan) > 16:
+                muestra += f" y {len(faltan) - 16} más"
+            raise Error("este kit necesita funciones que esta app no "
+                        f"tiene: {muestra}")
+        # core_api/profile_schema/shader_chain de una app más
+        # nueva tampoco se miraban: un kit que declara otra
+        # API/esquema/cadena se colocaba fingiendo que esta
+        # app (2/8/2, lo que oldkit escribe) lo entiende.
+        for campo, maximo in (("core_api", 2),
+                              ("profile_schema", 8),
+                              ("shader_chain", 2)):
+            valor_abi = abi.get(campo)
+            if valor_abi is not None and (
+                    type(valor_abi) is not int
+                    or not 1 <= valor_abi <= maximo):
+                raise Error("este kit es para una app más nueva "
+                            f"({campo} {valor_abi!r}): no se usa")
+        baseline = abi.get("engine_baseline", 0)
+        if type(baseline) is not int or baseline < 0:
+            raise Error("el kit.toml del kit .pnk declara un "
+                        "engine_baseline que no es un número: rechazado")
+        if baseline > EPOCH_CURRENT:
+            raise Error("este kit es para una app más nueva "
+                        f"(engine_baseline {baseline}): no se usa")
+        # min_app tampoco lo miraba nadie en el .pnk suelto: un kit
+        # para una app más nueva se colocaba fingiendo que vale.
+        min_app = abi.get("min_app")
+        if min_app is not None:
+            if not isinstance(min_app, str) or not re.fullmatch(
+                    r"\d{1,6}\.\d{1,6}\.\d{1,6}(\.\d{1,6})?", min_app):
+                raise Error("el kit.toml del kit .pnk declara un "
+                            "min_app que no es una versión: rechazado")
+            clave_v = lambda v: tuple(
+                int(x) for x in (v.split(".") + ["0"] * 4)[:4])
+            if clave_v(min_app) > clave_v(VERSION_APP):
+                raise Error("este kit es para una app más nueva "
+                            f"(min_app {min_app}): no se usa")
+    # [game] program_id de otro juego tampoco se miraba: el
+    # kit.toml decía un juego y su [game] otro, y se colocaba
+    # sobre el perfil de este.
+    tabla_juego = manifiesto.get("game")
+    if tabla_juego is not None and not isinstance(tabla_juego, dict):
+        raise Error("el kit.toml del kit .pnk declara [game] de "
+                    "una forma que no es la del formato: rechazado")
+    # title_id en [game] y program_id en [kit]/raíz también
+    # nombran el juego: mirar solo [game] program_id dejaba un
+    # kit.toml que declaraba este juego en una tabla y otro en
+    # la otra, y sin [game] el program_id ajeno ni se miraba.
+    for tabla, clave in ((tabla_juego, "program_id"),
+                         (tabla_juego, "title_id"),
+                         (manifiesto.get("kit"), "program_id"),
+                         (manifiesto, "program_id")):
+        if not isinstance(tabla, dict):
+            continue
+        programa = tabla.get(clave)
+        if programa is not None and (not isinstance(programa, str)
+                                     or not _es_titulo(programa, title)):
+            raise Error("el kit.toml del kit .pnk es de otro juego "
+                        f"({clave} {programa!r}), no de {title}")
     if "profile/game.tsv" in entradas:
-        _revisar_game_tsv(entradas["profile/game.tsv"], title)
+        _revisar_game_tsv(leer("profile/game.tsv"), title)
     if nivel >= 2:
-        kit_patches = entradas.get("profile/patches.tsv")
+        kit_patches = leer("profile/patches.tsv")
         app_patches = perfil_app / "patches.tsv"
         if kit_patches is not None and (not app_patches.is_file()
-                                        or kit_patches != app_patches.read_bytes()):
+                                        or app_patches.is_symlink()
+                                        or app_patches.stat().st_size > MAX_HELD
+                                        or kit_patches != _leer_bytes_acotado(
+                                            app_patches, MAX_HELD)):
             raise Error("el kit .pnk no está firmado y cambia patches.tsv: "
                         "eso solo lo puede hacer un kit firmado")
-        base = (perfil_app / "game.tsv").read_bytes() \
-            if (perfil_app / "game.tsv").is_file() else b""
-        mias = _filas_codigo(entradas.get("profile/game.tsv"))
+        base = _leer_bytes_acotado(perfil_app / "game.tsv",
+                                   MAX_HELD) or b""
+        # Sin game.tsv queda el de la base (null en el
+        # original): {} contra la base rechazaba un kit de
+        # solo shaders si el perfil trae variant/cheats (r77).
+        mias = _filas_codigo(leer("profile/game.tsv") or base)
         suyas = _filas_codigo(base)
         for clave in sorted(CLAVES_CODIGO_PNK):
             if mias.get(clave, []) != suyas.get(clave, []):
                 raise Error(f"el kit .pnk no está firmado y cambia las filas "
                             f"{clave} de game.tsv, que tocan el código del juego: "
                             "solo un kit firmado puede cambiarlas")
-    conjuntos = sorted({n.split("/")[1] for n in entradas
-                        if n.startswith("shaders/") and len(n.split("/")) >= 3})
+    # Sin caso en prefijo y conjunto: SHADERS/base/… se saltaba
+    # en silencio (gemelo de la tabla/semilla) y shaders/BASE/…
+    # + shaders/base/… contaban como dos conjuntos en APFS.
+    conjuntos = sorted({p[1].casefold() for n in entradas
+                        if len(p := n.split("/")) >= 3
+                        and p[0].casefold() == "shaders"})
     if len(conjuntos) > 1:
         raise Error(f"el kit .pnk trae {len(conjuntos)} conjuntos de shaders "
                     "y no declara cuál usar en esta construcción: no se usa")
-    shutil.rmtree(destino, ignore_errors=True)
+    _limpiar_dir(destino, "la carpeta del kit")
     juegos = destino / "games" / title
     juegos.mkdir(parents=True, exist_ok=True)
     # Registro casefold de lo puesto: sobrescribir la misma ruta
@@ -566,152 +2394,1098 @@ def _colocar_pnk(entradas, destino, title, perfil_app, nivel):
     # APFS un archivo ya comprobado sin ser esa capa.
     puestos = {}
 
-    def poner(rel, datos):
-        clave = rel.casefold()
+    def poner_zip(rel, nombres):
+        # En streaming desde el zip y contra lo declarado: la
+        # entrada entera en RAM (shader_map de decenas de MB)
+        # duplicaba el kit ya descomprimido en el dict.
+        clave = _clave_ruta(rel)
         if clave in puestos and puestos[clave] != rel:
             raise Error(f"el kit .pnk pone {rel} sobre {puestos[clave]} "
                         "(el mismo archivo en APFS): rechazado")
         puestos[clave] = rel
         salida = juegos.joinpath(*rel.split("/"))
-        salida.parent.mkdir(parents=True, exist_ok=True)
-        salida.write_bytes(datos)
+        try:
+            salida.parent.mkdir(parents=True, exist_ok=True)
+            with _abrir_salida_segura(salida) as f:
+                for nombre in nombres:
+                    info = entradas[nombre]
+                    escritos = 0
+                    with z.open(info) as entrada:
+                        while trozo := entrada.read(1 << 20):
+                            escritos += len(trozo)
+                            if escritos > info.file_size:
+                                raise Error(
+                                    "el kit .pnk descomprime a más "
+                                    "de lo que declara: rechazado")
+                            f.write(trozo)
+                    if escritos != info.file_size:
+                        raise Error("el kit .pnk trae una entrada "
+                                    "truncada: rechazado")
+        except Error:
+            raise
+        except OSError as e:
+            if _es_sin_espacio(e):
+                raise _error_espacio("colocar el kit .pnk") from None
+            raise Error(f"el kit .pnk trae rutas que se pisan "
+                        f"({rel}): rechazado") from None
+        except Exception as e:
+            raise Error("el kit .pnk trae una entrada que no se "
+                        f"puede leer ({type(e).__name__}): "
+                        "rechazado") from None
 
-    if perfil_app.is_dir():     # la base de la app, recursiva como copyExistingBaseDir
-        for f in sorted(perfil_app.rglob("*")):
-            if f.is_symlink() or not f.is_file() \
-                    or "__pycache__" in f.parts or f.name == "patches.py":
-                continue
-            poner(f.relative_to(perfil_app).as_posix(), f.read_bytes())
+    def poner_archivo(rel, ruta):
+        # En trozos: la base trae el shader_map del perfil, que
+        # puede pesar decenas de MB.
+        clave = _clave_ruta(rel)
+        if clave in puestos and puestos[clave] != rel:
+            raise Error(f"el kit .pnk pone {rel} sobre {puestos[clave]} "
+                        "(el mismo archivo en APFS): rechazado")
+        puestos[clave] = rel
+        salida = juegos.joinpath(*rel.split("/"))
+        try:
+            salida.parent.mkdir(parents=True, exist_ok=True)
+            _copiar_seguro(ruta, salida, MAX_DESCOMPRIMIDO)
+        except OSError as e:
+            if _es_sin_espacio(e):
+                raise _error_espacio("colocar el kit .pnk") from None
+            raise Error(f"el kit .pnk trae rutas que se pisan "
+                        f"({rel}): rechazado") from None
+
     total = 0
 
-    def contar(datos):
+    def contar_n(n):
         nonlocal total
-        total += len(datos)
+        total += n
         if total > MAX_DESCOMPRIMIDO:
             raise Error("el kit .pnk descomprime a más de 256 MB: rechazado")
 
+
+    if perfil_app.is_dir():     # la base de la app, recursiva como copyExistingBaseDir
+        for f in _paseo(perfil_app):
+            if f.is_symlink() or not f.is_file() \
+                    or "__pycache__" in f.parts or f.name == "patches.py":
+                continue
+            # La base no contaba para el tope: un shader_map de
+            # gigabytes en el respaldo se copiaba entero al
+            # staging y llenaba el disco antes de cualquier error.
+            contar_n(f.stat().st_size)
+            poner_archivo(f.relative_to(perfil_app).as_posix(), f)
+
     if conjuntos:
         prefijo = f"shaders/{conjuntos[0]}/"
+        # Sin caso, como oldkit::place: en APFS SHADER_MAP.TSV es
+        # la tabla que el packer abre en minúsculas; con la
+        # allowlist exacta se saltaba en silencio y el kit salía
+        # «sin shader_map» trayéndolo. Destino canónico.
         for nombre in sorted(entradas):
-            if nombre.startswith(prefijo) \
-                    and nombre[len(prefijo):] in TABLAS_SHADERS_PNK:
-                contar(entradas[nombre])
-                poner(nombre[len(prefijo):], entradas[nombre])
+            p = nombre.split("/")
+            tabla = "/".join(p[2:]).casefold() if len(p) >= 3 \
+                and p[0].casefold() == "shaders" \
+                and p[1].casefold() == conjuntos[0] else ""
+            if tabla in TABLAS_SHADERS_PNK:
+                contar_n(entradas[nombre].file_size)
+                poner_zip(tabla, [nombre])
         # shader_map partido (joinShaderMap): las partes mandan el
         # total en el nombre; falta una = mapa parcial, no se usa.
         partes = {}
         for nombre in entradas:
-            m = re.fullmatch(re.escape(prefijo)
-                             + r"shader_map\.part(\d+)-of-(\d+)\.tsv", nombre)
+            m = re.fullmatch(re.escape(prefijo.casefold())
+                             + r"shader_map\.part(\d+)-of-(\d+)\.tsv",
+                             nombre.casefold())
             if m:
-                partes[int(m.group(1))] = (int(m.group(2)), entradas[nombre])
+                # Sin tope, un of-999999999999 construía la lista
+                # range entera (memoria/OverflowError) antes de
+                # poder rechazar un mapa partido imposible: hay
+                # como mucho tantas partes como entradas.
+                if len(m.group(1)) > 6 or len(m.group(2)) > 6:
+                    raise Error("al shader_map partido del kit .pnk le "
+                                "falta una parte: no se usa a medias")
+                # part01-of-2 y part1-of-2 son la misma parte:
+                # el dict se quedaba con la última y el mapa
+                # unido era de otra parte sin decir nada.
+                if int(m.group(1)) in partes:
+                    raise Error("el shader_map partido del kit .pnk "
+                                "repite una parte: no se usa a medias")
+                partes[int(m.group(1))] = (int(m.group(2)), nombre)
         if partes:
-            if prefijo + "shader_map.tsv" in entradas:
+            if any(n.casefold() == prefijo.casefold()
+                   + "shader_map.tsv" for n in entradas):
                 raise Error("el kit .pnk trae shader_map.tsv y también "
                             "sus partes: rechazado")
             totales = {t for t, _ in partes.values()}
-            if len(totales) != 1 or sorted(partes) != list(
-                    range(1, totales.pop() + 1)):
+            if len(totales) != 1 or totales.pop() != len(partes) \
+                    or sorted(partes) != list(range(1, len(partes) + 1)):
                 raise Error("al shader_map partido del kit .pnk le "
                             "falta una parte: no se usa a medias")
-            unido = b"".join(partes[i][1] for i in sorted(partes))
-            contar(unido)
-            poner("shader_map.tsv", unido)
-    if "seeds/vk_prewarm.bin" in entradas:
-        contar(entradas["seeds/vk_prewarm.bin"])
-        poner("vk_prewarm.bin", entradas["seeds/vk_prewarm.bin"])
+            contar_n(sum(entradas[partes[i][1]].file_size
+                         for i in partes))
+            poner_zip("shader_map.tsv",
+                      [partes[i][1] for i in sorted(partes)])
+    # La semilla igual: seeds/VK_PREWARM.BIN es el mismo archivo
+    # en APFS y se perdía en silencio (oldkit canoniza .SEED).
+    semilla = next((n for n in entradas
+                    if n.casefold() == "seeds/vk_prewarm.bin"), None)
+    # Vacía = kit viejo de un juego sin semilla (oldkit la
+    # retira): colocarla pisaba la vk_prewarm.bin de la base
+    # de la app y el pack salía sin seed en silencio. Y pasa
+    # de MAX_HELD terminar la descarta igual en silencio tras
+    # copiarla dos veces: se rechaza aquí, como el profiles/
+    # del kit zip.
+    if semilla and entradas[semilla].file_size > MAX_HELD:
+        raise Error("el kit .pnk trae una semilla de más de "
+                    "16 MB: no es un kit de esta app, rechazado")
+    if semilla and entradas[semilla].file_size:
+        contar_n(entradas[semilla].file_size)
+        poner_zip("vk_prewarm.bin", [semilla])
         perfiles = destino / "profiles"
         perfiles.mkdir(parents=True, exist_ok=True)
-        (perfiles / f"{title}.seed").write_bytes(entradas["seeds/vk_prewarm.bin"])
+        try:
+            _copiar_seguro(juegos / "vk_prewarm.bin",
+                           perfiles / f"{title}.seed",
+                           MAX_HELD)
+        except OSError as e:
+            if _es_sin_espacio(e):
+                raise _error_espacio("colocar el kit .pnk") from None
+            raise
     for nombre in sorted(entradas):
-        if not nombre.startswith("profile/"):
+        # PROFILE/extra.tsv igual: se saltaba en silencio. Un
+        # game/patches con esa grafía ya lo rechazó la guarda
+        # de base, así que aquí solo entran las demás tablas.
+        if nombre[:8].casefold() != "profile/":
             continue
-        rel = nombre[len("profile/"):]
+        rel = nombre[8:]
         if ":" in rel:
             raise Error(f"el kit .pnk trae una ruta con ':' ({nombre}): rechazado")
         if not rel.lower().endswith(".tsv"):
             continue            # copyModule: del perfil solo tablas .tsv
-        contar(entradas[nombre])
-        poner(rel, entradas[nombre])
-    if not (juegos / "game.tsv").is_file():
-        raise Error("el kit .pnk no trae profile/game.tsv ni la app tiene "
-                    f"perfil de {title}: no es el kit de este juego")
+        contar_n(entradas[nombre].file_size)
+        poner_zip(rel, [nombre])
+    # Como placeForPack del original: un game.tsv sin fila modules
+    # se completa con los módulos por defecto, y sin game.tsv ni
+    # perfil de la app se sintetiza uno del kit.toml. Sin esto, un
+    # .pnk válido en el original moría aquí o en terminar con
+    # «el perfil no nombra ningún módulo».
+    modulos_defecto = ("main rtld sdk subsdk0 subsdk1 subsdk2 subsdk3 "
+                       "subsdk4 subsdk5 subsdk6 subsdk7 subsdk8 subsdk9")
+    game_tsv = juegos / "game.tsv"
+    if game_tsv.is_file():
+        if game_tsv.stat().st_size > MAX_HELD:
+            raise Error("el game.tsv del perfil pasa de 16 MB: "
+                        "no es un kit de esta app, rechazado")
+        crudo_game = _leer_bytes_acotado(game_tsv, MAX_HELD)
+        if crudo_game is None:
+            raise Error("el game.tsv del perfil no se puede leer: "
+                        "no es un kit de esta app, rechazado")
+        # También el de la base de la app: con replace, un
+        # game.tsv con UTF-8 roto se reescribía con U+FFFD al
+        # completar modules y el perfil quedaba corrupto en
+        # silencio; y sin revisar, el de la base no pasaba por
+        # _revisar_game_tsv como el del kit.
+        _revisar_game_tsv(crudo_game, title)
+        texto = crudo_game.decode("utf-8")
+        tiene_modulos = any(
+            len(c := linea.split("\t")) >= 2
+            and c[0].strip() == "modules" and c[1].strip()
+            for linea in texto.split("\n")
+            if linea.strip() and not linea.strip().startswith("#"))
+        if not tiene_modulos:
+            if texto and not texto.endswith("\n"):
+                texto += "\n"
+            _escribir_bytes_seguro(
+                game_tsv,
+                (texto + f"modules\t{modulos_defecto}\n").encode())
+    else:
+        nombre_kit = ""
+        for tabla in (manifiesto, manifiesto.get("kit")):
+            if not isinstance(tabla, dict) \
+                    or not isinstance(tabla.get("name"), str):
+                continue
+            # Todo control y separador de línea, no solo
+            # tab/CR/LF: un name con U+2028 o \x0b inyectaba
+            # filas (modules, filas de código) en el game.tsv
+            # sintetizado, que no pasa por _revisar_game_tsv
+            # ni por el control de filas CODE_KEYS de un kit
+            # sin firmar. Y el primer name que sobrevive al
+            # saneado manda (r80): un name="" en la raíz
+            # tapaba el bueno de [kit] y salía el title_id.
+            nombre_kit = re.sub(
+                r"[\x00-\x1f\x7f-\x9f\u00ad\u180e"
+                r"\u200b-\u200f\u2028\u2029"
+                r"\u202a-\u202e\u2060\u2066-\u2069\ufeff\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180d\u2061-\u2064\u206a-\u206f\u3164\uffa0\ufff9-\ufffb\U000e0001\U000e0020-\U000e007f]+", " ",
+                tabla["name"]).strip()
+            if nombre_kit:
+                break
+        nombre_kit = nombre_kit or title
+        # Acotado: un name cercano a 1 MiB creaba una fila
+        # game.tsv imposible que la revisión rechazaba después.
+        nombre_kit = nombre_kit[:256]
+        _escribir_bytes_seguro(
+            game_tsv,
+            (f"title_id\t0x{title}\nname\t{nombre_kit}\n"
+             f"status\tbring-up\nmodules\t{modulos_defecto}\n").encode())
     return version
+
+
+def _nivel_reverificado(ruta, title, nivel_meta):
+    """Tier firmado solo si el verificador Rust lo sigue dando
+    AHORA, bajo la confianza activa de este proceso (el
+    constructor aplica la guardada antes de encolar): el
+    .installed.json no lleva época de confianza ni caducidad, y
+    una delegación revocada o caducada tras instalar seguía
+    concediendo tier firmado en cada pack futuro. Manda el peor
+    de los dos niveles (meta y reverificado); sin verificador
+    enlazado, con respuesta ilegible o de otro juego, tier 2:
+    el nivel firmado no se finge desde un JSON mutable."""
+    if nivel_meta >= 2:
+        return 2
+    if "\x00" in str(ruta):
+        # Con NUL se verificaría el prefijo, no este archivo.
+        return 2
+    import ctypes
+    binario = os.environ.get("PN_BINARIO_APP")
+    try:
+        lib = ctypes.CDLL(binario) if binario else ctypes.CDLL(None)
+        verificar = lib.pnk_verificar
+        liberar = lib.pnk_liberar
+    except (OSError, AttributeError):
+        return 2
+    verificar.argtypes = [ctypes.c_char_p]
+    verificar.restype = ctypes.c_void_p
+    liberar.argtypes = [ctypes.c_void_p]
+    liberar.restype = None
+    ptr = verificar(os.fsencode(ruta))
+    if not ptr:
+        return 2
+    try:
+        # strnlen acotado: string_at copiaba entera una
+        # respuesta desbocada o sin NUL antes del tope.
+        try:
+            strnlen = ctypes.CDLL(None).strnlen
+            strnlen.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+            strnlen.restype = ctypes.c_size_t
+            longitud = strnlen(ptr, (1 << 20) + 1)
+        except (OSError, AttributeError):
+            longitud = len(ctypes.string_at(ptr))
+        if longitud > (1 << 20):
+            return 2
+        datos = ctypes.string_at(ptr, longitud)
+    finally:
+        liberar(ptr)
+    try:
+        # Duplicadas fuera: json.loads se queda con la última
+        # y un ok/tier repetido se leía como el bueno.
+        def sin_duplicadas(pares):
+            objeto = {}
+            for clave_j, valor in pares:
+                if clave_j in objeto:
+                    raise ValueError("clave duplicada")
+                objeto[clave_j] = valor
+            return objeto
+        ficha = json.loads(
+            datos.decode("utf-8"),
+            object_pairs_hook=sin_duplicadas,
+            parse_constant=lambda c: (_ for _ in ()).throw(
+                ValueError(c)))
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return 2
+    # missing tal como lo emite pnk_verificar: lista, y vacía.
+    # Un missing ausente o de otro tipo no es «no falta nada».
+    if not isinstance(ficha, dict) or ficha.get("ok") is not True \
+            or not isinstance(ficha.get("title_id"), str) \
+            or not _es_titulo(ficha["title_id"], title) \
+            or ficha.get("missing") != []:
+        return 2
+    # Espejo de KitsPnk.nivelConfianza: texto y número, manda el
+    # peor; bool no es tier (bool es int en Python). El recorte
+    # es solo espacio/tab en los dos lados: con strip() entero
+    # un «official\n» concedía aquí lo que la ficha negaba.
+    texto = ficha.get("tier")
+    limpio = texto.strip(" \t").lower() \
+        if isinstance(texto, str) else ""
+    por_texto = {"official": 0, "tier0": 0,
+                 "trusted_creator": 1, "trusted": 1,
+                 "tier1": 1}.get(limpio, 2)
+    numero = ficha.get("tier_level")
+    if type(numero) is int and numero in (0, 1, 2):
+        nivel = numero if not limpio else max(numero, por_texto)
+    else:
+        nivel = por_texto
+    return max(nivel_meta, nivel)
+
+
+def _nivel_instalado(ruta, title, sha):
+    """Nivel de un .pnk que el feed instaló (meta en
+    kits-instalados/<title> con huella que casa), reverificado
+    ahora; 2 en cualquier otro caso. Lo comparten la extracción
+    y el reuse del kit fijado: reusar un «pnk-firmado» sin
+    reverificar dejaba la revocación fuera justo en el pack
+    futuro que la reverificación de r24 debía cerrar."""
+    instalada = ruta.parent.parent / "kits-instalados" / title
+    meta_ruta = instalada / ".installed.json"
+    # Padres por enlace: kits-instalados/ (o kits/) enlazado fuera
+    # dejaba una .installed.json ajena conceder el nivel firmado
+    # a este .pnk aunque el archivo meta no fuera enlace.
+    padres_enlace = any(c.is_symlink() for c in (
+        ruta.parent, ruta.parent.parent,
+        ruta.parent.parent / "kits-instalados", instalada))
+    if padres_enlace or not meta_ruta.is_file() \
+            or meta_ruta.is_symlink() \
+            or meta_ruta.stat().st_size > 65536:
+        return 2
+    # Sin tope, un .installed.json de gigabytes se leía entero
+    # en RAM antes de poder ignorarlo. _json_estricto además
+    # rechaza duplicadas/NaN y lee por descriptor acotado.
+    meta = _json_estricto(meta_ruta, 65536)
+    if meta is None:
+        return 2
+    # Solo texto: un title_id numérico de 16 dígitos casaba
+    # por str() con un juego de title ID todo dígitos.
+    if not isinstance(meta, dict) \
+            or not isinstance(meta.get("sha256"), str) \
+            or meta["sha256"].lower() != sha \
+            or not isinstance(meta.get("title_id"), str) \
+            or not _es_titulo(meta["title_id"], title):
+        return 2
+    nivel_meta = meta.get("tier_level", 2)
+    # bool es int en Python: un tier_level true no es tier 1.
+    # Y el meta solo no concede: sin época de confianza en
+    # el .installed.json, el tier firmado se reverifica
+    # contra la confianza activa o cae a tier 2.
+    return _nivel_reverificado(ruta, title, nivel_meta) \
+        if type(nivel_meta) is int \
+        and nivel_meta in (0, 1, 2) else 2
 
 
 def _extraer_pnk(ruta, destino, title, perfil_app):
     """Un .pnk local -> destino. Si el feed ya lo instaló con el
     verificador Rust (kits-instalados/<title> junto a kits/, con
-    .installed.json cuya huella casa), se coloca desde ahí con su
-    nivel; si no, se lee el zip como tier 2. Devuelve (versión,
-    nivel). La firma de un .pnk suelto NO se finge: sin instalación
-    verificada manda tier 2 aunque trajera kit.sig."""
-    if ruta.stat().st_size > MAX_KIT:
+    .installed.json cuya huella casa con este .pnk), se coloca con
+    su nivel reverificado ahora (ver _nivel_reverificado); si no,
+    tier 2. Devuelve (versión, nivel). La firma de un .pnk suelto
+    NO se finge: sin instalación verificada manda tier 2 aunque
+    trajera kit.sig.
+
+    Lo colocado sale siempre del zip cuya huella casó, nunca de la
+    carpeta instalada: esa carpeta es mutable tras instalar y su
+    contenido ya no es lo que el verificador vio (un patches.tsv
+    cambiado ahí entraba con el nivel firmado del .pnk intacto)."""
+    try:
+        tamano_kit = ruta.lstat().st_size
+    except OSError:
+        raise Error("el archivo de kit no se puede leer: "
+                    "vuelve a elegirlo") from None
+    if ruta.is_symlink() or tamano_kit > MAX_KIT:
         raise Error("el kit .pnk pasa de 64 MB: no es un kit de esta app")
-    sha = _sha256_archivo(ruta)
-    instalada = ruta.parent.parent / "kits-instalados" / title
-    meta_ruta = instalada / ".installed.json"
-    if meta_ruta.is_file() and not meta_ruta.is_symlink():
-        try:
-            meta = json.loads(meta_ruta.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            meta = {}
-        if isinstance(meta, dict) \
-                and str(meta.get("sha256", "")).lower() == sha \
-                and str(meta.get("title_id", "")).upper() == title:
-            entradas, total = {}, 0
-            for f in sorted(instalada.rglob("*")):
-                if f.name == ".installed.json" and f.parent == instalada:
-                    continue
-                # Un enlace dentro de lo instalado leería fuera de
-                # la carpeta verificada: no se sigue ninguno.
-                if f.is_symlink():
-                    raise Error("la carpeta del kit instalado trae un "
-                                "enlace: no se usa")
-                if not f.is_file():
-                    continue
-                total += f.stat().st_size
-                if total > MAX_DESCOMPRIMIDO or len(entradas) >= MAX_ENTRADAS_ZIP:
-                    raise Error("el kit instalado pasa de 256 MB o de "
-                                f"{MAX_ENTRADAS_ZIP} entradas: rechazado")
-                entradas[f.relative_to(instalada).as_posix()] = f.read_bytes()
-            nivel = meta.get("tier_level", 2)
-            # bool es int en Python: un tier_level true no es tier 1.
-            nivel = nivel if type(nivel) is int and nivel in (0, 1, 2) else 2
-            return _colocar_pnk(entradas, destino, title, perfil_app, nivel), nivel
+    sha = _sha256_archivo(ruta, MAX_KIT)
+    nivel = _nivel_instalado(ruta, title, sha)
     entradas = {}
     total = 0
     with _abrir_zip(ruta, "el kit .pnk") as z:
         for info in z.infolist():
-            nombre = info.filename.replace("\\", "/")
+            # Sin convertir \\ en /: _colocar_pnk rechaza la
+            # barra invertida, pero aquí ya venía convertida y
+            # un profile\\game.tsv se colocaba como el
+            # profile/game.tsv que el verificador no vio.
+            nombre = info.filename
             _revisar_entrada_zip(info, nombre)
             if nombre.endswith("/"):
                 continue
-            if nombre.startswith("/") or ".." in nombre.split("/"):
-                raise Error(f"kit .pnk con ruta insegura: {nombre}")
+            if nombre.startswith("/") or ".." in nombre.split("/") \
+                    or "\\" in nombre \
+                    or nombre.casefold().endswith((".so", ".dylib")):
+                raise Error(f"kit .pnk con ruta insegura o código: {nombre}")
+            if nombre in entradas:
+                # Duplicado exacto: el dict se quedaba con el último
+                # y lo colocado no era lo que el verificador vio.
+                raise Error(f"el kit .pnk repite {nombre}: rechazado")
             total += info.file_size
             if total > MAX_DESCOMPRIMIDO:
                 raise Error("el kit .pnk descomprime a más de 256 MB: rechazado")
-            # En trozos y contra lo declarado: z.read() de una
-            # entrada que miente en su tamaño se comía la memoria.
-            trozos, leidos = [], 0
-            with z.open(info) as entrada:
-                while trozo := entrada.read(1 << 20):
-                    leidos += len(trozo)
-                    if leidos > info.file_size:
-                        raise Error("el kit .pnk descomprime a más de "
-                                    "lo que declara: rechazado")
-                    trozos.append(trozo)
-            entradas[nombre] = b"".join(trozos)
-    if "kit.toml" not in entradas:
-        raise Error("eso no es un kit .pnk (sin kit.toml): no se usa")
-    return _colocar_pnk(entradas, destino, title, perfil_app, 2), 2
+            if (nombre == "kit.toml" and info.file_size > (1 << 20)) \
+                    or (nombre in ("profile/game.tsv", "profile/patches.tsv")
+                        and info.file_size > MAX_HELD):
+                raise Error("el kit .pnk trae kit.toml, game.tsv o "
+                            "patches.tsv de un tamaño que no es de un "
+                            "kit: rechazado")
+            entradas[nombre] = info
+        if "kit.toml" not in entradas:
+            raise Error("eso no es un kit .pnk (sin kit.toml): no se usa")
+        version = _colocar_pnk(z, entradas, destino, title,
+                               perfil_app, nivel)
+    if _sha256_archivo(ruta, MAX_KIT) != sha:
+        raise Error("el archivo de kit cambió mientras se "
+                    "comprobaba: vuelve a construir")
+    return version, nivel
+
+def _leer_marca(ruta):
+    """version.txt/sello: archivo regular pequeño o nada. Sin
+    tope, una marca de gigabytes se leía entera en RAM en cada
+    etapa; por enlace, casaba con contenido de fuera."""
+    try:
+        # Descriptor manda, no el stat previo: cambiar la marca
+        # por un FIFO/enlace entre mirar y leer colgaba la etapa
+        # o casaba con contenido de fuera.
+        fd = os.open(ruta, os.O_RDONLY
+                     | getattr(os, "O_NONBLOCK", 0)
+                     | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(fd, "rb") as f:
+            datos = os.fstat(f.fileno())
+            if not stat.S_ISREG(datos.st_mode) or datos.st_size > 4096:
+                return ""
+            return f.read(4097).decode("utf-8", "replace")
+    except OSError:
+        return ""
+
+
+def _perfil_app(herramientas, trabajo, title):
+    """El perfil que trae la app, no el kit que Contexto puso encima
+    de herramientas/games/<title> en un build anterior: sin
+    distinguirlos, un kit descargado/local se volvía «incluido» para
+    siempre y era la base contra la que un .pnk sin firmar comparaba
+    patches.tsv y las filas de código. El respaldo de Contexto vale
+    si es de esta versión de tools; si el destino lleva la marca de
+    kit puesto y no hay respaldo válido, la app no trae perfil."""
+    destino = herramientas / "games" / title
+    respaldo = trabajo / "perfil-app" / title
+    # El enlace en el padre también manda fuera: games/ o
+    # perfil-app/ enlazados hacían pasar contenido de fuera por
+    # perfil de la app aunque el destino no fuera enlace.
+    if herramientas.is_symlink() \
+            or (herramientas / "games").is_symlink() \
+            or (trabajo / "perfil-app").is_symlink():
+        return trabajo / "sin-perfil-app" / title
+    marca = herramientas.parent / "version.txt"
+    version_tools = _leer_marca(marca)
+    sello = trabajo / "perfil-app" / f"{title}.version"
+    # Cualquier enlace dentro del perfil manda fuera, no solo
+    # game.tsv: un shader_map.tsv enlazado pasaba por perfil
+    # completo incluido y la etapa moría con «trae un enlace»
+    # en vez de tratarlo como sin perfil y descargar/reutilizar.
+    def hay_enlace(carpeta):
+        try:
+            return carpeta.is_symlink() or (
+                carpeta.is_dir()
+                and any(f.is_symlink() for f in _paseo(carpeta)))
+        except OSError:
+            return True
+    if not hay_enlace(respaldo) and (respaldo / "game.tsv").is_file() \
+            and version_tools and _leer_marca(sello) == version_tools:
+        # Respaldo truncado tras capturarlo (shader_map a 0):
+        # tapaba el perfil incluido completo que aún está en
+        # herramientas y la etapa pedía descargar sin permiso
+        # teniendo el perfil en la app. Si el destino no es un
+        # kit puesto y está completo, manda el destino.
+        if not _perfil_completo(respaldo, title) \
+                and not hay_enlace(destino) \
+                and not os.path.lexists(
+                    destino / ".kit-puesto") \
+                and _perfil_completo(destino, title):
+            return destino
+        return respaldo
+    # La marca como carpeta tambien es kit puesto:
+    # con is_file, una .kit-puesto carpeta dejaba el
+    # kit como perfil de la app (r88, gemelo del
+    # reuse que ya la rechazaba como carpeta).
+    if hay_enlace(destino) or os.path.lexists(
+            destino / ".kit-puesto"):
+        return trabajo / "sin-perfil-app" / title
+    return destino
+
+
+def _perfil_completo(perfil_app, title):
+    """Perfil incluido de verdad completo: game.tsv de este juego
+    y shader_map.tsv no vacío, o sin mapa cuando el perfil dice
+    que no hay NVN / trae captura. Exigir mapa siempre dejaba
+    fuera los tres Kingdom Hearts guest del catálogo
+    (010090C022978001/3/4, sin NVN shaders): el perfil incluido
+    completo nunca se usaba y sin permiso se pedía descargar.
+    Con solo «existen», un shader_map de 0 bytes (tools.zip a
+    medias) se colocaba como incluido y la etapa de shaders
+    moría sin haber intentado descargar el kit ni reutilizar
+    el fijado."""
+    return _carpeta_kit_completa(perfil_app, title)
+
+
+def _incluido_sellado(herramientas, trabajo, title, perfil_app):
+    """Perfil incluido completo y con el sello de la primera vez
+    que se usó con esta versión de tools (r83). El sello de tools
+    desempaquetado excluye games/<title>/ porque el kit lo muta,
+    así que las tablas bundled (la pieza mayor) quedaban sin
+    sellar: una truncada a filas válidas pasaba por completa,
+    pisaba el kit fijado bueno en cada build y moría en shaders.
+    Aquí se registra el árbol entero del perfil en
+    trabajo/perfil-app/<title>.sello, atado a version.txt; si
+    cambia con la misma versión no es el perfil de la app y la
+    etapa cae a descargar/reutilizar/pedir permiso, sin tocar el
+    fijado. Sin registro o con otra versión se registra el de
+    hoy: un truncado anterior al primer uso sigue sin verse
+    (no hay huella de origen en tools.zip; eso lo daría la forma
+    remote, con manifiesto firmado, o un manifiesto de huellas
+    al empaquetar, fuera de este alcance)."""
+    if not _perfil_completo(perfil_app, title):
+        return False
+    sello = _sello_arbol(perfil_app)
+    if not sello:
+        # Enlace/FIFO dentro: no sellable, que caiga a
+        # descargar/reutilizar en vez de morir copiándolo.
+        return False
+    version = _leer_marca(
+        herramientas.parent / "version.txt").strip()
+    registro = trabajo / "perfil-app" / f"{title}.sello"
+    previo = _leer_marca(registro).strip().splitlines()
+    if previo and "\n".join(previo[:-1]) == version:
+        # Registro de esta versión: manda, y si está dañado no
+        # se re-sella encima (eso aceptaría el truncado).
+        return previo[-1] == sello
+    # Registro presente pero danado tampoco se
+    # re-sella (r88): solo el sello sin su version, una
+    # linea extra tras la version de hoy o un registro
+    # ilegible/vacio/enlace se leian como «otra
+    # version» y el perfil cambiado con la misma
+    # version se aceptaba sellandolo encima, justo lo
+    # que el sello de r83 existe para impedir. Cae a
+    # descargar/reutilizar/pedir permiso.
+    if os.path.lexists(registro) and (
+            not previo or len(previo) == 1
+            or (len(previo) > 2 and previo[0] == version)):
+        return False
+    if registro.parent.is_symlink():
+        return False
+    try:
+        escribir_lf(registro, f"{version}\n{sello}\n")
+    except (Error, OSError):
+        pass    # sin registro se construye igual; se reintenta
+    return True
+
+
+def _mapa_shader_valido(mapa):
+    """True si hay mapa y la etapa de shaders lo acepta entero,
+    False si hay mapa y lo rechaza, None si no hay fila de
+    paquete (la etapa cae a no_nvn/captura sin mirarlo)."""
+    try:
+        paquete_invalido = False
+        hay_mapa = False
+        sitios = {}
+        for linea in _lineas_archivo(mapa, estricto=True):
+            c = linea.rstrip("\n").split("\t")
+            if len(c) <= 4 or not c[0].endswith(".bin"):
+                # Fila de paquete que map_keys no cuenta (corta
+                # o .BIN con otro caso): la etapa la rechaza
+                # («fila incompleta»/«no se puede usar») en
+                # cuanto hay mapa, sin caer a no_nvn. Sin fila
+                # válida no hay mapa y cae sin mirarla: por eso
+                # bandera y no retorno inmediato.
+                if c[0].lower().endswith(".bin"):
+                    paquete_invalido = True
+                continue
+            hay_mapa = True
+            # Fila que map_keys cuenta pero la etapa rechaza al
+            # validar (un comentario «# vs_….bin», clave no hex,
+            # etapa que no casa, clave repetida en dos sitios):
+            # hay_mapa sería true y moriría allí sin caer a
+            # no_nvn, así que tampoco vale como completo aquí.
+            if not re.fullmatch(r"[0-9a-f]{16}", c[3]) \
+                    or not re.fullmatch(
+                        r"(vs|ps|cs|gs|ds|hs|ts|ms)"
+                        r"_[A-Za-z0-9_.-]+\.bin", c[0]) \
+                    or ".." in c[0] \
+                    or not re.fullmatch(r"[0-9]{1,10}", c[1]) \
+                    or _etapa_fila_mapa(c) is None \
+                    or sitios.setdefault(c[3], (c[0], int(c[1]))) \
+                    != (c[0], int(c[1])):
+                return False
+        return not paquete_invalido if hay_mapa else None
+    except Error:
+        return False
+
+
+def _companeras_shaders_validas(carpeta):
+    """shader_seen/shader_pairs/pso_pairs del kit como las leen
+    _claves_seleccionadas y _pares_msl: un mapa válido con una
+    tabla de pares dañada, o un seen vacío/ajeno, se fijaba
+    como kit completo y la etapa de shaders moría allí sin
+    caer a otro kit ni a pedir permiso (gemelo de r68 en las
+    tablas compañeras). Pares ausente o vacía vale: cae a la
+    copia del split, como en las dos lectoras."""
+    seen = carpeta / "shader_seen.tsv"
+    hay_seen = seen.exists() or seen.is_symlink()
+    if hay_seen and (seen.is_symlink() or not seen.is_file()):
+        return False
+    try:
+        for tabla in ("shader_pairs.tsv", "pso_pairs.tsv"):
+            ruta = carpeta / tabla
+            if not ruta.exists() and not ruta.is_symlink():
+                continue
+            if ruta.is_symlink() or not ruta.is_file():
+                return False
+            if ruta.stat().st_size == 0:
+                continue
+            for linea in _lineas_archivo(ruta):
+                # Con seen manda _claves_seleccionadas (comentario
+                # solo sin sangrar, claves distintas); sin seen,
+                # _pares_msl (sangrado y autopar valen).
+                c = linea.split()
+                if not c or (linea.startswith("#") if hay_seen
+                             else linea.lstrip().startswith("#")):
+                    continue
+                if len(c) != 2 or (hay_seen and c[0] == c[1]) \
+                        or not all(re.fullmatch(
+                            r"[0-9a-f]{16}", k) for k in c):
+                    return False
+        if hay_seen:
+            # selection del original: alguna línea empieza por
+            # una clave que el mapa trae; si no, la etapa muere
+            # («no nombra ningún shader»). UTF-8 estricto, como
+            # el read_text de selected_keys.
+            claves = set()
+            for linea in _lineas_archivo(
+                    carpeta / "shader_map.tsv", estricto=True):
+                c = linea.rstrip("\n").split("\t")
+                if len(c) > 4 and c[0].endswith(".bin"):
+                    claves.add(c[3])
+            # Sin cortocircuito: un UTF-8 roto tras la línea
+            # buena también mata el read_text de la etapa.
+            nombra = False
+            for linea in _lineas_archivo(seen, estricto=True):
+                nombra = nombra or bool(
+                    re.match(r"[0-9a-f]{16}", linea)
+                    and linea[:16] in claves)
+            return nombra
+    except Error:
+        return False
+    return True
+
+
+def _tablas_kit_legibles(presentes):
+    """Contenido de las tablas que las lectoras de después
+    parsean, no solo que sean archivo regular (r71): un
+    pso_manifest dañado (gzip truncado, UTF-8 roto, línea
+    imposible) moría en _inputs_msl al sellar Metal, un
+    bf_want/conflictos con línea imposible en _bf_want/
+    _pc_paired al convertir, y un shader_facts sin
+    clave<TAB>JSON en dmsh_facts.load() al empezar shaders
+    (el manual, además, se funde con ** en el split: objeto
+    JSON), todo con el kit ya fijado completo y sin caer a
+    otro kit ni a pedir permiso. Criterio exacto de cada
+    lectora, en streaming; el .gz del manifiesto manda si
+    está, como en _inputs_msl."""
+    try:
+        manifiesto = ("pso_manifest.tsv.gz",) \
+            if "pso_manifest.tsv.gz" in presentes \
+            else ("pso_manifest.tsv",)
+        for nombre in manifiesto:
+            for ruta in presentes.get(nombre, ()):
+                for _linea in _lineas_archivo(
+                        ruta, admitir_gzip=True, estricto=True):
+                    pass
+        for nombre in ("bf_want.tsv",
+                       "shader_map.tsv.conflicts.tsv"):
+            for ruta in presentes.get(nombre, ()):
+                for _linea in _lineas_archivo(ruta):
+                    pass
+        # optional/files y los pares opcionales los leen en
+        # UTF-8 estricto el split (profile_files/profile_differs)
+        # y may_lack de encontrar/shaders: con UTF-8 roto el kit
+        # se fijaba completo y esas etapas morían sin fallback
+        # (gemelo de r72 en las tablas que quedaban).
+        for nombre in ("shader_optional.tsv", "shader_files.tsv",
+                       "shader_pairs_optional.tsv",
+                       "pso_pairs_optional.tsv"):
+            for ruta in presentes.get(nombre, ()):
+                for _linea in _lineas_archivo(ruta, estricto=True):
+                    pass
+        for nombre in ("shader_facts.tsv",
+                       "shader_facts_manual.tsv"):
+            for ruta in presentes.get(nombre, ()):
+                for linea in _lineas_archivo(ruta, estricto=True):
+                    if not linea.strip() \
+                            or linea.startswith("#"):
+                        continue
+                    _clave, sep, valor = linea.rstrip(
+                        "\n").partition("\t")
+                    if not sep or (nombre.endswith(
+                            "_manual.tsv") and not isinstance(
+                                json.loads(valor), dict)):
+                        return False
+                    if not nombre.endswith("_manual.tsv"):
+                        json.loads(valor)
+    except (Error, ValueError, RecursionError):
+        return False
+    return True
+
+
+
+def _filas_game_utiles(datos, carpeta):
+    """Filas de game.tsv que reescribir/terminar parsean sin
+    red: sin modules (o primera fila vacía/inválida, que es la
+    que Game.words mira) dump_modules moría con KeyError o
+    lista vacía, una build corta o sin «=» en los módulos con
+    ValueError en builds(), variant/guest_vulkan imposibles
+    con Error de reescribir y cheats sin su archivo/build con
+    ValueError en place_cheats; gemelos que r74 no espejó:
+    variant con módulos ajenos/imposibles o más de 16,
+    guest_spirv malformada (verified_guest_bank al terminar,
+    salvo que guest_vulkan la tape), shader_key_skip que
+    _skey no parsea (solo con mapa: sin NVN no corre) y
+    cheats tras una carpeta enlazada fuera del kit, todo con
+    el kit ya fijado
+    completo y sin caer a otro kit ni a pedir permiso (el
+    .pnk sí completa modules al colocar; el zip/incluido/
+    restaurado no). Espejo de esas lectoras, no de header()."""
+    filas = {}
+    for linea in datos.decode("utf-8").split("\n"):
+        linea = linea[:-1] if linea.endswith("\r") else linea
+        if not linea.strip() or linea.lstrip().startswith("#"):
+            continue
+        c = [x.strip() for x in linea.split("\t")]
+        filas.setdefault(c[0], []).append(c[1:])
+    mods = "\t".join(filas.get("modules", [[]])[0]).split()
+    if not mods:
+        return False
+    try:
+        _revisar_modulos(mods)
+    except Error:
+        return False
+    # builds() del original: por versión manda la ÚLTIMA fila
+    # y en ella el último main=; unir los mains de todas
+    # dejaba pasar cheats de una build ya tapada (r76).
+    builds = {}
+    for fila in filas.get("build", ()):
+        if len(fila) < 2 or any("=" not in m for m in fila[2:]):
+            return False
+        builds[fila[0]] = [m[5:] for m in fila[2:]
+                           if m.startswith("main=")][-1:]
+    mains = {m[:16].upper() for v in builds.values()
+             for m in v if len(m) >= 16}
+    variantes = {"shaders", "msl", "kit", "scene_res", "ue_ui",
+                 "cheats", "romfs", "aoc"}
+    nombradas = 0
+    for fila in filas.get("variant", ()):
+        if not fila or not fila[0]:
+            continue
+        nombradas += 1
+        mods_var = (fila[1] if len(fila) > 1 and fila[1]
+                    else "main").replace(",", " ").split()
+        try:
+            _revisar_modulos(mods_var)
+        except Error:
+            return False
+        if nombradas > 16 or not mods_var \
+                or not set(mods_var) <= set(mods) \
+                or not fila[0].isalnum() or len(fila[0]) > 64 \
+                or _clave_ruta(fila[0]) in variantes:
+            return False
+        variantes.add(_clave_ruta(fila[0]))
+    guest = filas.get("guest_vulkan", ())
+    if guest and (len(guest) != 1 or len(guest[0]) != 1
+                  or not guest[0][0]):
+        return False
+    spirv = filas.get("guest_spirv", ())
+    if spirv and not guest:
+        if len(spirv) != 1 or len(spirv[0]) != 4 \
+                or not re.fullmatch(r"[0-9a-f]{32}", spirv[0][0]) \
+                or not re.fullmatch(r"[0-9a-f]{64}", spirv[0][3]):
+            return False
+        try:
+            at, size = int(spirv[0][1], 16), int(spirv[0][2], 16)
+        except ValueError:
+            return False
+        if at < 0 or size <= 0:
+            return False
+    salto = filas.get("shader_key_skip", ())
+    mapa = carpeta / "shader_map.tsv"
+    if salto and mapa.is_file() and not mapa.is_symlink() \
+            and mapa.stat().st_size > 0:
+        try:
+            par = tuple(int(x, 0) for x in
+                        "\t".join(salto[0]).split("+"))
+        except ValueError:
+            return False
+        if len(par) != 2 or min(par) < 0 or max(par) > (1 << 20):
+            return False
+    for fila in filas.get("cheats", ()):
+        rel = fila[0] if fila else ""
+        ruta = carpeta / rel
+        if not rel or rel.startswith("/") \
+                or ".." in rel.split("/") \
+                or not re.fullmatch(r"[0-9A-F]{16}\.txt",
+                                    ruta.name) \
+                or ruta.name[:16] not in mains \
+                or carpeta.resolve() not in ruta.resolve().parents \
+                or ruta.is_symlink() or not ruta.is_file():
+            return False
+    return True
+
+def _carpeta_kit_completa(carpeta, title):
+    """game.tsv de este juego y shader_map no vacío, o el perfil
+    dice que no hay NVN / trae captura (no_nvn_shaders). Un kit
+    recién elegido sin mapa se fijaba como completo y la etapa
+    de shaders moría sin caer a otro kit ni a pedir permiso:
+    el reuse sin permiso ya lo miraba (R11), el kit nuevo no."""
+    game_tsv = carpeta / "game.tsv"
+    if game_tsv.is_symlink() or not game_tsv.is_file():
+        return False
+    # Por descriptor acotado: stat+read_bytes seguía un
+    # enlace sustituido y leía sin tope si crecía.
+    datos = _leer_bytes_acotado(game_tsv, MAX_HELD)
+    if not datos:
+        return False
+    try:
+        _revisar_game_tsv(datos, title)
+    except Error:
+        return False
+    if not _filas_game_utiles(datos, carpeta):
+        return False
+    # Tabla conocida como carpeta/enlace/FIFO (o patches.tsv
+    # imposible): el mapa y sus compañeras ya se miraban, pero
+    # un shader_facts/bf_want/geo_pairs/pso_manifest.tsv.gz
+    # carpeta (zip con shader_facts.tsv/x.tsv, perfil incluido
+    # o restaurado que se sella a sí mismo) se fijaba completo
+    # y _inputs_msl moría al sellar Metal, tras traducir todo,
+    # sin caer a otro kit ni a pedir permiso; en APFS también
+    # la variante de caso/ſ es la tabla que se abre en
+    # minúsculas. Ausente vale; presente tiene que ser el
+    # archivo regular que las lectoras de después exigen.
+    conocidas = TABLAS_SHADERS_PNK | set(TABLAS_INPUTS_MSL) | {
+        "shader_seen.tsv", "patches.tsv", "pso_manifest.tsv.gz"}
+    presentes = {}
+    try:
+        for f in carpeta.iterdir():
+            nombre = f.name.casefold()
+            if nombre not in conocidas:
+                continue
+            if f.is_symlink() or not f.is_file() \
+                    or f.lstat().st_size > (
+                        MAX_HELD if nombre == "patches.tsv"
+                        else MAX_DESCOMPRIMIDO):
+                return False
+            presentes.setdefault(nombre, []).append(f)
+    except OSError:
+        return False
+    mapa = carpeta / "shader_map.tsv"
+    if mapa.is_symlink() or (mapa.exists() and not mapa.is_file()):
+        return False
+    if mapa.is_file() and mapa.stat().st_size > 0:
+        # No basta «no vacío»: la etapa de shaders decide con
+        # pa.map_keys del original (filas de paquete .bin con
+        # más de 4 celdas), y un mapa solo-cabecera, basura,
+        # comentado, de filas cortas o con .BIN en mayúsculas
+        # se fijaba como completo y allí moría «no trae
+        # shader_map.tsv» sin caer a otro kit ni a pedir
+        # permiso. Espejo exacto de map_keys y de la
+        # validación de la etapa de shaders, en streaming y
+        # con el veredicto cacheado por stat: parar en la
+        # primera fila válida (r36) dejaba fuera toda fila
+        # inválida posterior (corta, .BIN, clave/etapa mala,
+        # clave repetida en otro sitio, UTF-8 roto tras la
+        # primera), el kit se fijaba como completo y la
+        # etapa moría sin caer a otro kit ni a pedir permiso
+        # (r68). Sin fila de paquete se cae a no_nvn/captura
+        # de abajo, como en la etapa.
+        # La clave incluye las compañeras (seen/pares): su
+        # veredicto entra en el de completo (r69) y cambiar
+        # solo una no debe reusar el anterior.
+        def huella_stat(ruta):
+            try:
+                d = ruta.lstat()
+            except OSError:
+                return None
+            return (d.st_dev, d.st_ino, d.st_size,
+                    d.st_mtime_ns, d.st_ctime_ns)
+        # Y las tablas de contenido (r72): cambiar solo el
+        # pso_manifest/facts/bf_want no debe reusar el
+        # veredicto anterior.
+        clave_cache = (str(mapa), huella_stat(mapa)) + tuple(
+            huella_stat(carpeta / nombre) for nombre in
+            ("shader_seen.tsv", "shader_pairs.tsv",
+             "pso_pairs.tsv")) + tuple(
+            (nombre, huella_stat(ruta))
+            for nombre in sorted(presentes)
+            if nombre in ("pso_manifest.tsv",
+                          "pso_manifest.tsv.gz", "bf_want.tsv",
+                          "shader_map.tsv.conflicts.tsv",
+                          "shader_facts.tsv",
+                          "shader_facts_manual.tsv",
+                          "shader_optional.tsv", "shader_files.tsv",
+                          "shader_pairs_optional.tsv",
+                          "pso_pairs_optional.tsv")
+            for ruta in presentes[nombre])
+        if clave_cache in _CACHE_MAPA:
+            veredicto = _CACHE_MAPA[clave_cache]
+            if veredicto is not None:
+                return veredicto
+        else:
+            veredicto = _mapa_shader_valido(mapa)
+            if veredicto and not (
+                    _companeras_shaders_validas(carpeta)
+                    and _tablas_kit_legibles(presentes)):
+                veredicto = False
+            # El False no se cachea: puede ser un error de
+            # lectura transitorio y quedaría pegado toda la
+            # etapa, como ya evita _CACHE_SHA con su None.
+            if veredicto is not False:
+                if len(_CACHE_MAPA) >= 64:
+                    _CACHE_MAPA.clear()
+                _CACHE_MAPA[clave_cache] = veredicto
+            if veredicto is not None:
+                return veredicto
+    # Como pa.no_nvn_shaders del original: la PRIMERA fila
+    # shader_note (Game.get) dice «no nvn shaders», o hay
+    # captura. La subcadena en cualquier sitio (un comentario,
+    # el name, otra fila, una segunda shader_note) marcaba
+    # completo un kit sin mapa y la etapa de shaders moría
+    # sin caer a otro kit ni a pedir permiso, porque allí
+    # pa.no_nvn_shaders sí mira solo esa fila.
+    sin_nvn = False
+    for linea in datos.decode("utf-8", "replace").split("\n"):
+        linea = linea[:-1] if linea.endswith("\r") else linea
+        if not linea.strip() or linea.lstrip().startswith("#"):
+            continue
+        celdas = [c.strip() for c in linea.split("\t")]
+        if celdas and celdas[0] == "shader_note":
+            sin_nvn = "no nvn shaders" in "\t".join(
+                celdas[1:]).lower()
+            break
+    captura = any((carpeta / nombre).is_file()
+                  and not (carpeta / nombre).is_symlink()
+                  for nombre in ("vk_capture.tsv", "gl_capture.tsv"))
+    return sin_nvn or captura
+
+
+def _sello_arbol(carpeta):
+    """Sello de contenido de un árbol de kit (ruta, tamaño y
+    SHA por archivo, con caché por stat en la etapa): distingue
+    el kit nuevo del anterior tras una muerte en el swap y
+    sigue casando tras restaurar el contenedor o reinstalar
+    en LiveContainer, donde inode/ctime cambian con el mismo
+    contenido y el sello stat anterior no casaba nunca (reuse
+    imposible y _exigir_kit_estable fatal a mitad de build).
+    Un sello de una versión anterior no casa: el kit se re-fija
+    una vez. Los directorios (también vacíos) entran y el
+    separador es NUL, imposible en un nombre: con tabulador,
+    un nombre con tabulador/salto hacía el sello ambiguo y un
+    directorio vacío podía aparecer/desaparecer sin cambiarlo."""
+    huella = hashlib.sha256()
+    try:
+        if carpeta.is_symlink() or not carpeta.is_dir():
+            return ""
+        for f in sorted(_paseo(carpeta)):
+            if f.is_symlink():
+                return ""
+            rel = f.relative_to(carpeta).as_posix()
+            if f.is_file():
+                sha = _sha256_cacheado(f)
+                if sha is None:
+                    return ""
+                # surrogateescape: un nombre no UTF-8 en el
+                # árbol (contenedor restaurado) moría con
+                # UnicodeEncodeError crudo en cada etapa en
+                # vez de sellar el árbol que hay (r86).
+                huella.update(
+                    rel.encode("utf-8", "surrogateescape")
+                    + b"\0" +
+                    f"{f.lstat().st_size}:{sha}\n".encode())
+            elif f.is_dir():
+                huella.update(
+                    rel.encode("utf-8", "surrogateescape")
+                    + b"/\0dir\n")
+            else:
+                return ""
+    except OSError:
+        return ""
+    return huella.hexdigest()
+
+
+def _codificar_ruta_kit(ruta):
+    # En b64, como entradas/importado: la ruta cruda con un
+    # salto partía kit-fijado/kit-pendiente y el reuse firmado
+    # (y la recuperación del pendiente) leía una ruta truncada
+    # o rechazaba el registro entero, aunque el .pnk firmado
+    # seguía en el teléfono.
+    if not ruta:
+        return ""
+    return "b64:" + base64.b64encode(
+        ruta.encode("utf-8", "surrogateescape")).decode()
+
+
+def _decodificar_ruta_kit(valor):
+    # Un fijado anterior trae la ruta cruda y vale igual.
+    if not valor.startswith("b64:"):
+        return valor
+    try:
+        return base64.b64decode(valor[4:], validate=True) \
+            .decode("utf-8", "surrogateescape")
+    except ValueError:
+        return ""
+
+
+def _texto_fijado(title, origen, version, sha, sello, ruta_kit=""):
+    # ruta_kit solo para «pnk-firmado»: el reuse sin permiso
+    # reverifica ese .pnk contra la confianza activa antes de
+    # reusar sus patches/filas de código; sin ruta no hay reuse
+    # firmado (un fijado anterior a esta fila pide permiso una
+    # vez y se re-fija con ella).
+    return (f"title_id\t{title}\norigen\t{origen}\n"
+            f"version\t{version}\nsha256\t{sha}\n"
+            f"sello\t{sello}\n"
+            f"ruta_kit\t{_codificar_ruta_kit(ruta_kit)}\n"
+            "completa\t1\n")
+
+
+def _sello_fijado(trabajo):
+    """Sello del kit fijado según kit-fijado.tsv, o None si no
+    hay fijado legible con sello (formato anterior a R18)."""
+    fijado = trabajo / "kit-fijado.tsv"
+    if not fijado.is_file() or fijado.is_symlink() \
+            or fijado.stat().st_size > 4096:
+        return None
+    try:
+        filas = {}
+        for linea in _lineas_registro(fijado):
+            if not linea:
+                continue
+            clave, sep, valor = linea.partition("\t")
+            if not sep or clave in filas:
+                return None
+            filas[clave] = valor
+    except Error:
+        return None
+    # Forma exacta, como el reuse: con sello repetido ganaba el
+    # primero que casara el árbol y el kit se daba por estable
+    # con un fijado que el reuse rechaza entero.
+    if set(filas) not in (
+            {"title_id", "origen", "version",
+             "sha256", "sello", "completa"},
+            {"title_id", "origen", "version",
+             "sha256", "sello", "ruta_kit", "completa"}) \
+            or filas["completa"] != "1" \
+            or not re.fullmatch(r"[0-9a-f]{64}", filas["sello"]):
+        return None
+    return filas["sello"]
+
+
+def _exigir_kit_estable(trabajo):
+    """El kit puesto en trabajo/kit es el que etapa_kit fijó:
+    cambiarlo entre etapas (otro build, kit actualizado a
+    mitad, restauración manual) mezclaba perfil de un kit con
+    módulos/shaders de otro y terminar lo daba por listo."""
+    sello = _sello_fijado(trabajo)
+    if not sello or _sello_arbol(trabajo / "kit") != sello:
+        raise Error("el kit de construcción cambió durante la "
+                    "construcción: vuelve a construir")
 
 
 def etapa_kit(a):
+    # Permiso y kit coherentes también en el packer suelto,
+    # espejo de Swift/C: un --kit-local con permiso 0/1 se
+    # ignoraba en silencio y se construía con el incluido, el
+    # descargado o el reuse en vez del archivo elegido.
+    if bool(a.kit_local) != (a.permiso == 2):
+        raise Error("elegiste un archivo de kit pero el permiso "
+                    "no es el de kit local: no se construye con otro")
     herramientas = Path(a.herramientas)
     trabajo = Path(a.trabajo)
-    perfil_app = herramientas / "games" / a.title
+    perfil_app = _perfil_app(herramientas, trabajo, a.title)
     fijado = trabajo / "kit-fijado.tsv"
     # Sin «kit ya fijado» eterno: trabajo/ persiste entre builds y
     # el pin del original es por build. Antes, el primer kit que
@@ -719,9 +3493,429 @@ def etapa_kit(a):
     # otro archivo o bajar un fix no cambiaba nada. Ahora cada
     # build reelige según su permiso; solo sin permiso se conserva
     # el kit ya fijado en el teléfono (caché, como el original).
+    # Corte justo en el swap (kit apartado a kit-anterior, fijado
+    # ya invalidado, staging sin poner): el anterior estaba entero
+    # y sin permiso se pedía descargar de nuevo como si no hubiera
+    # kit en el teléfono. Se restaura como fijado restaurado.
+    anterior = trabajo / "kit-anterior"
+    game_anterior = anterior / "games" / a.title / "game.tsv"
+    if a.permiso == 0 and not fijado.is_file() \
+            and not (trabajo / "kit").exists() \
+            and not anterior.is_symlink() \
+            and not (anterior / "games").is_symlink() \
+            and not (anterior / "games" / a.title).is_symlink() \
+            and game_anterior.is_file() \
+            and not game_anterior.is_symlink():
+        try:
+            os.replace(anterior, trabajo / "kit")
+            # Con kit-pendiente, reuse_fijado recupera el fijado
+            # de verdad (origen/versión) por el sello; escribir
+            # «restaurado» aquí lo perdía para siempre.
+            if not (trabajo / "kit-pendiente.tsv").is_file():
+                escribir_lf(fijado, _texto_fijado(
+                    a.title, "restaurado", "", "",
+                    _sello_arbol(trabajo / "kit")))
+        except OSError:
+            pass    # sin restauración manda el flujo normal (2)
     origen = None
     version_kit = ""
     sha_kit = ""
+    ruta_kit_fijado = ""
+    # El fijado anterior deja de valer en cuanto se toca el kit: si
+    # el cambio se corta a medias (copytree, patches.py, disco), el
+    # siguiente build sin permiso no debe reutilizar un kit a medias
+    # con el fijado viejo como si estuviera entero.
+    if a.permiso == 2 and not a.kit_local:
+        raise Error("elegiste un archivo de kit pero no hay ninguno elegido")
+    # El fijado se invalida justo antes del swap, no al empezar:
+    # hacerlo al empezar destruía la caché reutilizable si la
+    # descarga/extracción fallaba con el kit anterior intacto, y un
+    # perfil parcial de la app (game.tsv sin shader_map) dejaba sin
+    # reuse sin permiso a un kit completo ya en el teléfono.
+    def preparar_staging(staging):
+        # patches.py siempre es el de la app, nunca el del kit
+        # (regla del original: el código viaja con la app, el
+        # kit solo trae datos), y se pone en staging ANTES del
+        # swap: hacerlo después, un fallo al copiarlo dejaba
+        # el kit nuevo puesto sin fijado y el anterior ya
+        # borrado, sin reuse posible.
+        destino = staging / "games" / a.title
+        if destino.is_symlink() or not destino.is_dir():
+            raise Error("el kit no trae la carpeta de este "
+                        "juego: no se pone")
+        # Sufijo sin caso: un EVIL.PY/Patches.PY de la base del
+        # perfil sobrevivía al glob exacto y en APFS el import
+        # puede resolverlo como módulo.
+        for py in list(_paseo(destino)):
+            # endswith, no suffix: un «.py» a secas tiene
+            # suffix vacío en Path y sobrevivía como código.
+            # Y claves/datos con espacio/punto final o como
+            # carpeta (r89): el incluido/respaldo no pasa
+            # por _revisar_entrada_zip.
+            if py.name.casefold().endswith(
+                    (".py", ".pyc", ".so", ".dylib")) \
+                    or _nombre_prohibido_kit(
+                        py.relative_to(destino).as_posix(),
+                        es_carpeta=py.is_dir()
+                        and not py.is_symlink()):
+                # Una carpeta llamada x.py también sale: unlink
+                # moría con traceback crudo.
+                _limpiar_dir(py, "el código que traía el kit")
+        if (perfil_app / "patches.py").is_file() \
+                and not (perfil_app / "patches.py").is_symlink():
+            try:
+                _copiar_seguro(perfil_app / "patches.py",
+                               destino / "patches.py", 64 << 20)
+            except OSError as e:
+                raise Error("no se pudo poner el patches.py de la app "
+                            f"({type(e).__name__}): vuelve a construir") from None
+    pendiente = trabajo / "kit-pendiente.tsv"
+
+    def poner_staging(staging, origen_nuevo, version_nueva, sha_nueva,
+                      ruta_nueva=""):
+        fijado_previo = _leer_bytes_acotado(fijado, 4096)
+        # Registro pendiente ANTES de invalidar el fijado y del
+        # swap, con el sello del kit nuevo y del anterior:
+        # morir entre el swap y escribir el fijado reconstruía
+        # el kit como «restaurado» sin origen ni versión, y el
+        # anti-rollback dejaba de ver la versión ya puesta (un
+        # manifiesto viejo rebajaba el kit) y un kit sin firmar
+        # pasaba a contar como restaurado. El sello dice cuál
+        # de los dos kits quedó puesto.
+        previo = {}
+        if fijado_previo is not None:
+            for linea in fijado_previo.decode(
+                    "utf-8", "replace").split("\n"):
+                clave, sep, valor = linea.partition("\t")
+                if sep:
+                    previo[clave] = valor
+        escribir_lf(pendiente,
+                    f"title_id\t{a.title}\n"
+                    f"origen\t{origen_nuevo}\n"
+                    f"version\t{version_nueva}\n"
+                    f"sha256\t{sha_nueva}\n"
+                    f"sello\t{_sello_arbol(staging)}\n"
+                    f"ruta_kit\t{_codificar_ruta_kit(ruta_nueva)}\n"
+                    f"previo_origen\t{previo.get('origen', '')}\n"
+                    f"previo_version\t{previo.get('version', '')}\n"
+                    f"previo_sha256\t{previo.get('sha256', '')}\n"
+                    f"previo_ruta_kit\t{previo.get('ruta_kit', '')}\n"
+                    f"previo_sello\t{_sello_arbol(trabajo / 'kit')}\n")
+        _limpiar_dir(fijado, "el fijado anterior")
+        # El kit anterior se aparta, no se borra: si el cambio
+        # falla tras limpiarlo, el teléfono se quedaba sin kit y
+        # sin permiso no había reuse aunque el anterior estaba bien.
+        anterior = trabajo / "kit-anterior"
+        _limpiar_dir(anterior, "la carpeta del kit anterior")
+        apartado = False
+        try:
+            if (trabajo / "kit").exists() \
+                    or (trabajo / "kit").is_symlink():
+                os.replace(trabajo / "kit", anterior)
+                apartado = True
+            os.replace(staging, trabajo / "kit")
+        except OSError as e:
+            if apartado and not (trabajo / "kit").exists():
+                try:
+                    os.replace(anterior, trabajo / "kit")
+                    if fijado_previo is not None:
+                        escribir_lf(fijado,
+                                    fijado_previo.decode(
+                                        "utf-8", "replace"))
+                        pendiente.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            raise Error("no se pudo poner el kit en su carpeta "
+                        f"({type(e).__name__}): vuelve a construir") from None
+        # El kit nuevo ya está puesto: que no salga el apartado
+        # no tumba el build ni deja el fijado sin escribir (el
+        # siguiente poner_staging lo limpia antes de apartar).
+        try:
+            _limpiar_dir(anterior, "la carpeta del kit anterior")
+        except Error:
+            pass
+    def completar_patches(staging):
+        # Un kit zip que omite patches.tsv vale (es el de la app),
+        # pero sin rellenarlo el build perdía las tablas de código
+        # de la app en silencio: el original pone el kit sobre el
+        # perfil incluido, no en su lugar.
+        destino = staging / "games" / a.title / "patches.tsv"
+        app_patches = perfil_app / "patches.tsv"
+        if not destino.is_file() and app_patches.is_file() \
+                and not app_patches.is_symlink():
+            if app_patches.stat().st_size > MAX_HELD:
+                raise Error("el patches.tsv de la app pasa de 16 MB: "
+                            "no es un perfil de esta app")
+            try:
+                _copiar_seguro(app_patches, destino, MAX_HELD)
+            except OSError as e:
+                raise Error("no se pudo completar patches.tsv del kit "
+                            f"({type(e).__name__}): vuelve a construir") from None
+    def completar_play(staging):
+        # profile.bin/seed/programs de la app (herramientas/
+        # profiles/, assets del bundled) solo se copiaban en
+        # la rama incluida: un kit local/descargado/.pnk sin
+        # ellos salía sin seed/programs aunque la app los
+        # trae, y terminar los borraba del pack en silencio
+        # (el original pone el kit sobre el perfil incluido,
+        # no en su lugar). Solo se rellena lo ausente o vacío:
+        # lo que trae el kit manda. En forma remote no hay
+        # profiles/ en tools.zip y esto no hace nada.
+        if herramientas.is_symlink() or \
+                (herramientas / "profiles").is_symlink():
+            return
+        for sufijo in ("profile.bin", "seed", "programs"):
+            destino = staging / "profiles" / f"{a.title}.{sufijo}"
+            if destino.is_file() and not destino.is_symlink() \
+                    and destino.stat().st_size > 0 \
+                    and (sufijo != "programs"
+                         or _programs_valido(destino)):
+                # programs con formato imposible tampoco
+                # manda (r89): tapaba el bueno de la app y
+                # el arranque lo rechazaba en silencio.
+                continue
+            play = herramientas / "profiles" / f"{a.title}.{sufijo}"
+            if not play.is_file() or play.is_symlink() \
+                    or not 0 < play.stat().st_size <= MAX_HELD:
+                continue
+            if destino.is_symlink() or (destino.exists()
+                                        and not destino.is_file()):
+                _limpiar_dir(destino, "el archivo de juego anterior")
+            try:
+                destino.parent.mkdir(parents=True, exist_ok=True)
+                _copiar_seguro(play, destino, MAX_HELD)
+            except OSError as e:
+                if _es_sin_espacio(e):
+                    raise _error_espacio(
+                        "completar el kit") from None
+                raise Error(
+                    "no se pudo completar el archivo de juego "
+                    f"del kit ({type(e).__name__}): vuelve a "
+                    "construir") from None
+    def reuse_fijado():
+        # Reuse solo si el fijado es de este juego, está completo
+        # sin filas repetidas ni ajenas y el game.tsv que hay hoy
+        # sigue siendo el de este juego: sustituirlo tras fijar
+        # el kit reutilizaba el perfil de otro juego sin permiso.
+        # Origen/versión/sha también se validan: un fijado
+        # plantado con un origen inventado o una versión con
+        # separadores Unicode se copiaba al registro del pack.
+        game_fijado = trabajo / "kit" / "games" / a.title / "game.tsv"
+        # Muerte entre el swap y el fijado, con pendiente: el
+        # sello del kit puesto dice si es el nuevo o el anterior
+        # y se recupera su fijado entero, no un «restaurado».
+        if not fijado.exists() and not fijado.is_symlink() \
+                and pendiente.is_file() and not pendiente.is_symlink():
+            try:
+                filas_p = {}
+                for linea in _lineas_registro(pendiente):
+                    if not linea:
+                        continue
+                    clave, sep, valor = linea.partition("\t")
+                    if not sep or clave in filas_p:
+                        filas_p = {}
+                        break
+                    filas_p[clave] = valor
+                sello_puesto = _sello_arbol(trabajo / "kit")
+                elegido = None
+                if filas_p.get("title_id") == a.title and sello_puesto:
+                    if sello_puesto == filas_p.get("sello"):
+                        elegido = (filas_p.get("origen", ""),
+                                   filas_p.get("version", ""),
+                                   filas_p.get("sha256", ""),
+                                   sello_puesto,
+                                   filas_p.get("ruta_kit", ""))
+                    elif sello_puesto == filas_p.get("previo_sello") \
+                            and filas_p.get("previo_origen"):
+                        elegido = (filas_p["previo_origen"],
+                                   filas_p.get("previo_version", ""),
+                                   filas_p.get("previo_sha256", ""),
+                                   sello_puesto,
+                                   filas_p.get("previo_ruta_kit", ""))
+                if elegido and elegido[0] in (
+                        "local", "incluido", "descargado", "pnk",
+                        "pnk-firmado", "restaurado") \
+                        and re.fullmatch(
+                            r"([0-9A-Za-z][0-9A-Za-z.+-]{0,79})?",
+                            elegido[1]) \
+                        and re.fullmatch(r"([0-9a-f]{64})?", elegido[2]):
+                    escribir_lf(fijado, _texto_fijado(
+                        a.title, elegido[0], elegido[1],
+                        elegido[2], elegido[3],
+                        _decodificar_ruta_kit(elegido[4])))
+                    pendiente.unlink(missing_ok=True)
+            except (Error, OSError):
+                pass
+        # Muerte entre el swap y escribir el fijado: el kit ya
+        # puesto está completo (staging se valida antes del
+        # swap) pero sin fijado se pedía permiso/descarga como
+        # si no hubiera kit. Se reconstruye como restaurado.
+        if not fijado.exists() and not fijado.is_symlink() \
+                and not (trabajo / "kit").is_symlink() \
+                and not (trabajo / "kit" / "games").is_symlink() \
+                and not game_fijado.parent.is_symlink() \
+                and _carpeta_kit_completa(game_fijado.parent,
+                                          a.title):
+            try:
+                escribir_lf(fijado, _texto_fijado(
+                    a.title, "restaurado", "", "",
+                    _sello_arbol(trabajo / "kit")))
+            except OSError:
+                pass
+        if not fijado.is_file() or fijado.is_symlink() \
+                or fijado.stat().st_size > 4096 \
+                or not game_fijado.is_file() \
+                or game_fijado.is_symlink():
+            return False
+        filas_fijado = {}
+        for linea in _lineas_registro(fijado):
+            if not linea:
+                continue
+            clave, sep, valor = linea.partition("\t")
+            if not sep or clave in filas_fijado:
+                return False
+            filas_fijado[clave] = valor
+        # ruta_kit es de r25: un fijado anterior no la trae y
+        # vale para todo menos para reusar firmado (abajo).
+        if set(filas_fijado) not in (
+                {"title_id", "origen", "version",
+                 "sha256", "sello", "completa"},
+                {"title_id", "origen", "version",
+                 "sha256", "sello", "ruta_kit", "completa"}) \
+                or filas_fijado["title_id"] != a.title \
+                or filas_fijado["completa"] != "1" \
+                or filas_fijado["origen"] not in (
+                    "local", "incluido", "descargado", "pnk",
+                    "pnk-firmado", "restaurado") \
+                or not re.fullmatch(
+                    r"([0-9A-Za-z][0-9A-Za-z.+-]{0,79})?",
+                    filas_fijado["version"]) \
+                or not re.fullmatch(r"([0-9a-f]{64})?",
+                                    filas_fijado["sha256"]) \
+                or not re.fullmatch(r"[0-9a-f]{64}",
+                                    filas_fijado["sello"]):
+            return False
+        # El árbol que hay hoy es el fijado: sustituir el
+        # shader_map (o cualquier tabla) en trabajo/kit tras
+        # fijar reutilizaba ese kit como si fuera el firmado/
+        # descargado, sin permiso y sin decir nada. Un fijado
+        # anterior a R18 no trae sello: no hay reuse sin
+        # permiso y la siguiente elección de kit lo re-fija
+        # con sello (migración de una vez).
+        if _sello_arbol(trabajo / "kit") != filas_fijado["sello"]:
+            return False
+        # Completo también es patches.tsv: borrarlo (o cambiarlo en
+        # un kit sin firmar) tras fijar reutilizaba el kit sin las
+        # tablas de código de la app, o con unas que el kit sin
+        # firmar nunca pudo poner, y el build seguía en silencio.
+        kit_patches = game_fijado.parent / "patches.tsv"
+        app_patches = perfil_app / "patches.tsv"
+        app_game = (perfil_app / "game.tsv").is_file() \
+            and not (perfil_app / "game.tsv").is_symlink()
+        # «restaurado» es origen desconocido: como sin firmar,
+        # sus patches solo valen si son los de la app.
+        compara = filas_fijado["origen"] in (
+            "local", "pnk", "incluido", "restaurado")
+        if app_patches.is_file() and not app_patches.is_symlink():
+            if kit_patches.is_symlink() or (
+                    kit_patches.exists()
+                    and not kit_patches.is_file()) \
+                    or (kit_patches.is_file()
+                        and kit_patches.stat().st_size > MAX_HELD):
+                return False
+            # Ausente ≠ vacío (r78): vacío firmado quita los
+            # de la app; app vacía + ausente/vacío, sin patches.
+            if not kit_patches.is_file() \
+                    or kit_patches.stat().st_size == 0:
+                if app_patches.stat().st_size \
+                        and not (kit_patches.is_file()
+                                 and not compara):
+                    return False
+            elif compara and (
+                    app_patches.stat().st_size > MAX_HELD
+                    or _leer_bytes_acotado(kit_patches, MAX_HELD)
+                    != _leer_bytes_acotado(app_patches, MAX_HELD)):
+                return False
+        elif kit_patches.is_symlink() or (
+                kit_patches.exists() and not kit_patches.is_file()):
+            return False
+        elif compara and kit_patches.is_file() and not (
+                filas_fijado["origen"] == "incluido"
+                and not app_game):
+            # Sin patches de la app, los sin firmar/restaurado
+            # no reusan con privilegio de firmado (solo se
+            # miraba «restaurado», r78); incluido sin game de
+            # la app sigue caché, como en CODE_KEYS.
+            return False
+        if filas_fijado["origen"] in ("pnk", "restaurado") or (
+                filas_fijado["origen"] == "incluido" and app_game):
+            # Gemelo de patches (r45): un .pnk sin firmar solo
+            # pudo fijarse con las filas CODE_KEYS de la app de
+            # entonces; si la app cambió su perfil después, el
+            # reuse sin permiso seguía concediendo las filas
+            # viejas contra el perfil nuevo sin reverificar.
+            # «incluido» igual cuando la app trae game.tsv pero
+            # su perfil ya no está completo (si estuviera, se
+            # repone entero antes del reuse): el kit incluido
+            # de la versión anterior reusaba sus filas contra
+            # el perfil nuevo. Sin game.tsv de la app, el
+            # incluido sigue siendo la caché de confianza.
+            # «local» queda fuera: el zip local sin firmar no
+            # limita CODE_KEYS (paridad del original).
+            datos_kit = _leer_bytes_acotado(game_fijado, MAX_HELD)
+            if datos_kit is None:
+                return False
+            mias = _filas_codigo(datos_kit)
+            suyas = _filas_codigo(_leer_bytes_acotado(
+                perfil_app / "game.tsv", MAX_HELD) or b"")
+            if any(mias.get(clave, []) != suyas.get(clave, [])
+                   for clave in CLAVES_CODIGO_PNK):
+                return False
+        if filas_fijado["origen"] == "pnk-firmado":
+            # El reuse también es un pack futuro: sin
+            # reverificar el .pnk contra la confianza activa,
+            # una delegación revocada/caducada tras fijar
+            # seguía concediendo patches y filas CODE_KEYS
+            # en cada build sin permiso (la extracción de
+            # r24 solo reverificaba con permiso 2). Sin el
+            # .pnk, con otra huella o ya sin nivel firmado,
+            # no hay reuse: se pide permiso/descarga.
+            ruta_pnk = Path(_decodificar_ruta_kit(
+                filas_fijado.get("ruta_kit", "")))
+            if not filas_fijado["sha256"] \
+                    or "\0" in str(ruta_pnk) \
+                    or not _es_pnk(ruta_pnk) \
+                    or ruta_pnk.is_symlink() \
+                    or not ruta_pnk.is_file() \
+                    or ruta_pnk.stat().st_size > MAX_KIT \
+                    or _sha256_archivo(ruta_pnk, MAX_KIT) \
+                    != filas_fijado["sha256"] \
+                    or _nivel_instalado(
+                        ruta_pnk, a.title,
+                        filas_fijado["sha256"]) >= 2:
+                return False
+        # Ponible también, espejo de Contexto._poner_kit: el
+        # restaurado se sella a sí mismo sobre el árbol que haya
+        # (sin fijado/pendiente, o kit-anterior apartado) y un
+        # helper.py/.so o una carpeta .kit-puesto entraban en
+        # ese sello, el reuse daba el kit por bueno sin permiso
+        # y la etapa siguiente moría «trae código»/«marca que
+        # no es un archivo» sin caer a pedir permiso ni a otro
+        # kit, en cada build. Enlace/FIFO ya dan sello vacío y
+        # no reusaban; el patches.py de la raíz sí vale (es el
+        # de la app que preparar_staging pone).
+        marca_puesto = game_fijado.parent / ".kit-puesto"
+        if marca_puesto.exists() and not marca_puesto.is_file():
+            return False
+        for f in _paseo(game_fijado.parent):
+            if f.is_file() and _nombre_prohibido_kit(
+                    f.relative_to(
+                        game_fijado.parent).as_posix()) \
+                    and f.relative_to(
+                        game_fijado.parent).as_posix() \
+                    != "patches.py":
+                return False
+        return _carpeta_kit_completa(game_fijado.parent, a.title)
     if a.permiso == 2 and a.kit_local:
         progreso(0, 1, "comprobando el archivo de kit")
         ruta_kit = Path(a.kit_local)
@@ -731,97 +3925,239 @@ def etapa_kit(a):
         if not ruta_kit.is_file() or ruta_kit.stat().st_size > MAX_KIT:
             raise Error("el archivo de kit no existe o pasa de 64 MB: "
                         "no es un kit de esta app")
+        sha_kit = _sha256_archivo(ruta_kit, MAX_KIT)
         staging = trabajo / "kit-nuevo"
-        shutil.rmtree(staging, ignore_errors=True)
+        _limpiar_dir(staging, "la carpeta temporal del kit")
         try:
-            if ruta_kit.suffix.lower() == ".pnk":
+            if _es_pnk(ruta_kit):
                 version_kit, nivel = _extraer_pnk(
                     ruta_kit, staging, a.title, perfil_app)
                 origen = "pnk" if nivel >= 2 else "pnk-firmado"
+                if origen == "pnk-firmado":
+                    ruta_kit_fijado = str(ruta_kit)
             else:
                 _extraer_kit(ruta_kit, staging, a.title, firmado=False)
                 # patches.tsv sin firmar: solo el de la app, byte a byte.
                 kit_patches = staging / "games" / a.title / "patches.tsv"
                 app_patches = perfil_app / "patches.tsv"
-                if kit_patches.is_file() and (not app_patches.is_file() or
-                                              kit_patches.read_bytes() != app_patches.read_bytes()):
+                if kit_patches.is_file() and (not app_patches.is_file()
+                                              or app_patches.is_symlink()
+                                              or app_patches.stat().st_size > MAX_HELD
+                                              or _leer_bytes_acotado(kit_patches, MAX_HELD) != _leer_bytes_acotado(app_patches, MAX_HELD)):
                     raise Error("el kit local cambia patches.tsv y no está firmado: "
                                 "eso solo lo puede hacer un kit firmado")
+                completar_patches(staging)
                 origen = "local"
+            completar_play(staging)
+            preparar_staging(staging)
+            if not _carpeta_kit_completa(
+                    staging / "games" / a.title, a.title):
+                raise Error("ese archivo de kit no trae el perfil "
+                            "completo de este juego (sin "
+                            "shader_map.tsv): no se usa")
         except BaseException:
             # Sin staging a medias ocupando sitio ni mezclándose
             # con el kit que ya estaba en el teléfono.
             shutil.rmtree(staging, ignore_errors=True)
             raise
-        shutil.rmtree(trabajo / "kit", ignore_errors=True)
-        os.replace(staging, trabajo / "kit")
-        sha_kit = _sha256_archivo(ruta_kit)
-    elif (perfil_app / "game.tsv").is_file() and (perfil_app / "shader_map.tsv").is_file():
-        # Perfil completo incluido en tools.zip (como el APK bundled):
-        # no hace falta descargar nada ni pedir permiso. Destino
+        if _sha256_archivo(ruta_kit, MAX_KIT) != sha_kit:
+            shutil.rmtree(staging, ignore_errors=True)
+            raise Error("el archivo de kit cambió mientras se "
+                        "comprobaba: vuelve a construir")
+        poner_staging(staging, origen, version_kit, sha_kit,
+                      ruta_kit_fijado)
+    elif _incluido_sellado(herramientas, trabajo, a.title,
+                           perfil_app):
+        # Perfil completo incluido en tools.zip (forma bundled):
+        # no hace falta descargar nada ni pedir permiso, y manda
+        # sobre la descarga aunque haya permiso. Sin mapa (forma
+        # remote del original) o con el sello cambiado cae a
+        # descargar/reutilizar/pedir permiso de abajo. Destino
         # limpio, sin restos del kit anterior.
-        shutil.rmtree(trabajo / "kit", ignore_errors=True)
-        destino = trabajo / "kit" / "games" / a.title
-        shutil.copytree(perfil_app, destino)
-        for sufijo in ("profile.bin", "seed", "programs"):
-            play = herramientas / "profiles" / f"{a.title}.{sufijo}"
-            if play.is_file():
-                (trabajo / "kit" / "profiles").mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(play, trabajo / "kit" / "profiles" / play.name)
+        staging = trabajo / "kit-nuevo"
+        _limpiar_dir(staging, "la carpeta temporal del kit")
+        try:
+            # copytree sigue enlaces: un enlace en el perfil/respaldo
+            # metía contenido de fuera como si fuera de la app.
+            if any(f.is_symlink() for f in _paseo(perfil_app)):
+                raise Error("el perfil incluido trae un enlace: no se usa")
+            # Un FIFO/dispositivo en el perfil colgaba copytree
+            # para siempre abriéndolo como archivo.
+            if any(not f.is_dir() and not f.is_file()
+                   for f in _paseo(perfil_app)):
+                raise Error("el perfil incluido trae algo que no "
+                            "es un archivo: no se usa")
+            # Sin tope total, un shader_map de gigabytes en el
+            # perfil/respaldo se copiaba entero al staging y
+            # llenaba el disco (la base del .pnk ya contaba).
+            if sum(f.stat().st_size for f in _paseo(perfil_app)
+                   if f.is_file()) > MAX_DESCOMPRIMIDO:
+                raise Error("el perfil incluido pasa de 256 MB: "
+                            "no se usa")
+            destino = staging / "games" / a.title
+            shutil.copytree(perfil_app, destino)
+            completar_play(staging)
+            preparar_staging(staging)
+            if not _carpeta_kit_completa(destino, a.title):
+                raise Error("el perfil incluido no está completo: "
+                            "no se usa")
+        except BaseException:
+            shutil.rmtree(staging, ignore_errors=True)
+            raise
+        poner_staging(staging, "incluido", VERSION_APP, "")
         origen = "incluido"
         version_kit = VERSION_APP
     elif a.permiso == 1:
         progreso(0, 2, "descargando el manifiesto firmado de kits")
-        filas = _manifiesto_kits()
+        try:
+            filas = _manifiesto_kits()
+        except Error:
+            # Permiso de descarga no es obligación de descargar:
+            # sin red, un kit ya fijado y completo en el iPhone
+            # construía igual en el original (pinned) y aquí el
+            # build moría aunque no hiciera falta bajar nada.
+            if reuse_fijado():
+                progreso(1, 1, "sin conexión: se usa el kit ya "
+                               "en el iPhone")
+                return 0
+            raise
         fila = filas.get(a.title)
         if not fila:
+            # Sin fila usable (retirado, baseline o min_app de
+            # una app más nueva) tampoco se pierde el fijado.
+            if reuse_fijado():
+                progreso(1, 1, "la release no trae kit usable: "
+                               "se usa el kit ya en el iPhone")
+                return 0
             raise Error(f"la release de kits no tiene kit para {a.title}")
+        # Anti-rollback de kit: un manifiesto firmado viejo (caché
+        # del camino pese al ?t=, o release retirada) rebajaba el
+        # kit ya fijado a una versión anterior sin decir nada.
+        if reuse_fijado():
+            version_fijada = ""
+            try:
+                for linea in _lineas_registro(fijado):
+                    clave, _, valor = linea.partition("\t")
+                    if clave == "version":
+                        version_fijada = valor
+            except Error:
+                pass
+            # Versión fijada de 2 o 4 partes (un .pnk local no
+            # promete x.y.z): con el patrón de 3 partes el
+            # anti-rollback se saltaba y la descarga rebajaba.
+            fijada_t = _tupla_version(version_fijada)
+            if fijada_t is not None and \
+                    _tupla_version(fila["version"]) < fijada_t:
+                progreso(1, 1, "la release trae un kit más viejo "
+                               "que el ya en el iPhone: se usa ese")
+                return 0
+        if (trabajo / "kits").is_symlink() or (
+                (trabajo / "kits").exists()
+                and not (trabajo / "kits").is_dir()):
+            # La caché caía fuera de trabajo siguiendo el
+            # enlace, o mkdir moría con traceback si kits era
+            # un archivo/FIFO plantado.
+            _limpiar_dir(trabajo / "kits",
+                         "la caché de kits anterior")
         cache = trabajo / "kits" / (fila["sha256"] + ".zip")
         # La caché se verifica siempre: antes un zip truncado de una
         # descarga cortada se usaba para siempre sin casar su huella.
-        en_cache = cache.is_file() \
-            and cache.stat().st_size == fila["tamano"] \
-            and _sha256_archivo(cache) == fila["sha256"]
+        try:
+            en_cache = cache.is_file() and not cache.is_symlink() \
+                and cache.stat().st_size == fila["tamano"] \
+                and _sha256_archivo(cache, MAX_KIT) == fila["sha256"]
+        except OSError:
+            en_cache = False
         if not en_cache:
             progreso(1, 2, "descargando el kit del juego")
-            datos = _descargar(BASE_KITS + fila["archivo"], MAX_KIT)
+            # Con bytes: un kit de decenas de MB sin progreso
+            # parecía colgado y se cancelaba a mitad.
+            try:
+                # Tope = tamaño declarado en el manifiesto
+                # firmado, no MAX_KIT: el permiso era bajar ese
+                # kit, no hasta 64 MB de lo que sirviera el host.
+                datos = _descargar(
+                    BASE_KITS + fila["archivo"], fila["tamano"],
+                    lambda n: progreso(n, fila["tamano"],
+                                       "descargando el kit del juego"))
+            except Error:
+                if reuse_fijado():
+                    progreso(1, 1, "no se pudo descargar: se usa "
+                                   "el kit ya en el iPhone")
+                    return 0
+                raise
             if len(datos) != fila["tamano"] or \
                     hashlib.sha256(datos).hexdigest() != fila["sha256"]:
                 raise Error("el kit descargado no coincide con el manifiesto firmado")
             cache.parent.mkdir(parents=True, exist_ok=True)
             parcial = cache.with_suffix(".zip.parcial")
-            parcial.write_bytes(datos)
+            _escribir_bytes_seguro(parcial, datos)
             os.replace(parcial, cache)
         staging = trabajo / "kit-nuevo"
-        shutil.rmtree(staging, ignore_errors=True)
+        _limpiar_dir(staging, "la carpeta temporal del kit")
         try:
             _extraer_kit(cache, staging, a.title, firmado=True)
+            # La caché se verificó antes de extraer; si cambió
+            # entre medias, lo extraído no es el kit firmado del
+            # manifiesto aunque se fije como «descargado» (el
+            # kit local ya se reverificaba tras extraer).
+            try:
+                cache_cambio = cache.stat().st_size != fila["tamano"] \
+                    or _sha256_archivo(cache, MAX_KIT) != fila["sha256"]
+            except OSError:
+                cache_cambio = True
+            if cache_cambio:
+                raise Error("el kit en caché cambió mientras se "
+                            "extraía: no se usa")
+            completar_patches(staging)
+            completar_play(staging)
+            preparar_staging(staging)
+            if not _carpeta_kit_completa(
+                    staging / "games" / a.title, a.title):
+                raise Error("el kit descargado no trae el perfil "
+                            "completo de este juego (sin "
+                            "shader_map.tsv)")
+        except Error:
+            shutil.rmtree(staging, ignore_errors=True)
+            if reuse_fijado():
+                progreso(1, 1, "el kit descargado no está "
+                               "completo: se usa el kit ya en "
+                               "el iPhone")
+                return 0
+            raise
         except BaseException:
             shutil.rmtree(staging, ignore_errors=True)
             raise
-        shutil.rmtree(trabajo / "kit", ignore_errors=True)
-        os.replace(staging, trabajo / "kit")
+        poner_staging(staging, "descargado", fila["version"],
+                      fila["sha256"])
+        # La caché guarda un zip por huella: cada kit nuevo
+        # dejaba el anterior (hasta 64 MB) para siempre en
+        # trabajo/kits. Solo queda el que se acaba de fijar.
+        for viejo in (trabajo / "kits").glob("*"):
+            # Sin caso: un .ZIP/.ZIP.parcial viejo no se podaba
+            # y ocupaba la caché para siempre.
+            if viejo != cache and viejo.name.lower().endswith(
+                    (".zip", ".zip.parcial")):
+                try:
+                    _limpiar_dir(viejo, "el kit descargado anterior")
+                except Error:
+                    pass
         origen = "descargado"
         version_kit = fila["version"]
         sha_kit = fila["sha256"]
-    elif fijado.is_file() and (trabajo / "kit" / "games" / a.title / "game.tsv").is_file() \
-            and f"title_id\t{a.title}" in fijado.read_text(
-                encoding="utf-8", errors="replace").splitlines():
+    elif reuse_fijado():
         progreso(1, 1, "kit ya en el iPhone (sin descargar nada)")
         return 0
     else:
         # Sin kit y sin permiso: parar ANTES de escribir nada (2).
         print("sin kit en el iPhone y sin permiso de descarga", flush=True)
         return 2
-    # patches.py siempre es el de la app, nunca el del kit (regla del
-    # original: el código viaja con la app, el kit solo trae datos).
-    destino = trabajo / "kit" / "games" / a.title
-    for py in destino.rglob("*.py"):
-        py.unlink()
-    if (perfil_app / "patches.py").is_file():
-        shutil.copyfile(perfil_app / "patches.py", destino / "patches.py")
-    escribir_lf(fijado, f"title_id\t{a.title}\norigen\t{origen}\n"
-                        f"version\t{version_kit}\nsha256\t{sha_kit}\n")
+    # completa va la última: es la marca de que kit, patches.py y
+    # registro quedaron enteros (sin ella no hay reuse sin permiso).
+    escribir_lf(fijado, _texto_fijado(
+        a.title, origen, version_kit, sha_kit,
+        _sello_arbol(trabajo / "kit"), ruta_kit_fijado))
+    (trabajo / "kit-pendiente.tsv").unlink(missing_ok=True)
     progreso(1, 1, f"kit listo ({origen})")
     return 0
 
@@ -844,21 +4180,157 @@ def etapa_kit(a):
 EXTENSIONES_VOLCADO = {".nsp", ".xci", ".nsz", ".xcz"}
 
 
+def _lineas_registro(ruta):
+    """Líneas de un registro TSV propio, cortadas solo por \\n:
+    splitlines también corta en \\v, \\f, U+0085, U+2028… y una
+    ruta con uno de esos caracteres se leía truncada."""
+    # Con tope y solo archivo regular sin enlace: un registro
+    # de gigabytes se leía entero en RAM en cada etapa, un
+    # FIFO colgaba la lectura para siempre y un enlace leía
+    # el registro de fuera de trabajo como si fuera el propio.
+    try:
+        datos = os.lstat(ruta)
+    except OSError:
+        raise Error(f"el registro {ruta.name} no se puede leer: "
+                    "vuelve a construir") from None
+    if not stat.S_ISREG(datos.st_mode) or datos.st_size > (1 << 20):
+        raise Error(f"el registro {ruta.name} no es un archivo "
+                    "regular o es demasiado grande: vuelve a construir")
+    try:
+        fd = os.open(ruta, os.O_RDONLY
+                     | getattr(os, "O_NONBLOCK", 0)
+                     | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(fd, "rb") as f:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                raise Error(f"el registro {ruta.name} no es un archivo "
+                            "regular: vuelve a construir")
+            crudo = f.read((1 << 20) + 1)
+    except OSError:
+        raise Error(f"el registro {ruta.name} no se puede leer: "
+                    "vuelve a construir") from None
+    if len(crudo) > (1 << 20):
+        raise Error(f"el registro {ruta.name} es demasiado grande: "
+                    "vuelve a construir")
+    return [linea[:-1] if linea.endswith("\r") else linea
+            for linea in crudo.decode(
+                "utf-8", errors="replace").split("\n")]
+
+
 def _entradas(trabajo):
     """[(tipo, ruta)] de trabajo/entradas.tsv (base/actualizacion/
     dlc, ruta absoluta), sin repetidas; [] si el constructor no lo
-    dejó (builds antiguos o uso en ordenador)."""
+    dejó (builds antiguos o uso en ordenador).
+
+    Una línea dañada es error, no una entrada que se salta: saltarla
+    construía solo el base fingiendo que la actualización/DLC que
+    el escaneo encontró habían entrado."""
     registro = trabajo / "entradas.tsv"
-    if not registro.is_file():
+    try:
+        datos_registro = os.lstat(registro)
+    except FileNotFoundError:
         return []
-    entradas, vistas = [], set()
-    for linea in registro.read_text(encoding="utf-8").splitlines():
-        tipo, _, valor = linea.partition("\t")
-        valor = valor.strip()
-        if valor and valor not in vistas:
-            vistas.add(valor)
-            entradas.append((tipo.strip() or "base", Path(valor)))
+    except OSError:
+        raise Error("la lista de archivos a construir "
+                    "(entradas.tsv) no se puede leer: vuelve a "
+                    "escanear la carpeta de juegos") from None
+    if not stat.S_ISREG(datos_registro.st_mode):
+        # Una carpeta/FIFO con ese nombre se leía como «sin
+        # entradas» y se construía solo el base fingiendo que
+        # la actualización/DLC habían entrado.
+        raise Error("la lista de archivos a construir "
+                    "(entradas.tsv) no es un archivo: vuelve a "
+                    "escanear la carpeta de juegos")
+    entradas, vistas = [], {}
+    lineas_vistas = 0
+    for linea in _lineas_registro(registro):
+        if not linea:
+            continue
+        # Corte durante el bucle, no al final: miles de líneas
+        # (duplicadas o no) hacían resolve+stat por línea antes
+        # del rechazo por pasar de 256 entradas.
+        lineas_vistas += 1
+        if lineas_vistas > 512 or len(entradas) > 256:
+            raise Error("la lista de archivos a construir trae "
+                        "demasiadas entradas: vuelve a escanear la "
+                        "carpeta de juegos")
+        tipo, sep, valor = linea.partition("\t")
+        tipo = tipo.strip()
+        # Sin strip del valor: una ruta que empieza o termina en
+        # espacio es esa ruta, no otra; Swift manda en b64 las que
+        # llevan tabulador/salto/retorno o espacios en los bordes.
+        if not sep or tipo not in ("base", "actualizacion", "dlc") \
+                or not valor:
+            raise Error("la lista de archivos a construir "
+                        "(entradas.tsv) trae una línea dañada: vuelve "
+                        "a escanear la carpeta de juegos")
+        if valor.startswith("b64:"):
+            try:
+                valor = base64.b64decode(valor[4:], validate=True) \
+                    .decode("utf-8")
+            except ValueError:
+                raise Error("la lista de archivos a construir "
+                            "(entradas.tsv) trae una ruta que no se "
+                            "puede leer: vuelve a escanear la carpeta "
+                            "de juegos") from None
+        if not valor.startswith("/") or any(
+                ord(c) < 0x20 and c not in "\t\n\r" for c in valor):
+            raise Error("la lista de archivos a construir "
+                        "(entradas.tsv) trae una ruta que no es "
+                        "absoluta: vuelve a escanear la carpeta de juegos")
+        # El mismo archivo por otra grafía (/a/./x, enlace, caso
+        # APFS) es el mismo: con la clave cruda entraba como base
+        # y como DLC a la vez y el importador lo recibía dos veces.
+        # Por hardlink también: otra ruta, mismo inode.
+        claves = {_clave_ruta(str(Path(valor).resolve()))}
+        try:
+            datos = Path(valor).stat()
+            claves.add(f"inode:{datos.st_dev}:{datos.st_ino}")
+        except OSError:
+            pass
+        repetida = next((c for c in claves if c in vistas), None)
+        if repetida is not None:
+            if vistas[repetida] != tipo:
+                raise Error("la lista de archivos a construir pone "
+                            "el mismo archivo como base y como "
+                            "actualización/DLC: vuelve a escanear la "
+                            "carpeta de juegos")
+            continue
+        for clave in claves:
+            vistas[clave] = tipo
+        entradas.append((tipo, Path(valor)))
+    # Tope de entradas: el registro admite 1 MB y miles de DLC
+    # falsos retenían la importación (resolve+stat por línea y
+    # el importador recibiéndolos todos). Ningún juego trae
+    # cientos de DLC sueltos junto al base.
+    if len(entradas) > 256:
+        raise Error("la lista de archivos a construir trae "
+                    "demasiadas entradas: vuelve a escanear la "
+                    "carpeta de juegos")
+    # Orden canónico, no el del escaneo: el base primero y el
+    # resto por tipo y ruta. Con el orden de la carpeta, la
+    # huella de entradas aplicadas y el orden de importación
+    # cambiaban entre escaneos del mismo juego y se reimportaba
+    # (y se invalidaba el split) sin que nada hubiera cambiado.
+    orden = {"base": 0, "actualizacion": 1, "dlc": 2}
+    entradas.sort(key=lambda e: (orden[e[0]], str(e[1])))
     return entradas
+
+def _ruta_registro(valor):
+    """Ruta de importado.tsv: el backend C la manda en b64: si
+    lleva tabulador/salto/retorno, que partirían el registro.
+    Una ruta que no decodifica, no es absoluta o trae controles
+    no vale: antes el b64 roto se escaneaba como ruta literal
+    «b64:…» y una relativa contra el cwd de la etapa."""
+    if valor.startswith("b64:"):
+        try:
+            valor = base64.b64decode(valor[4:], validate=True) \
+                .decode("utf-8")
+        except ValueError:
+            return None
+    if not valor.startswith("/") or any(
+            ord(c) < 0x20 and c not in "\t\n\r" for c in valor):
+        return None
+    return Path(valor)
 
 
 def _huella_entradas(entradas):
@@ -869,18 +4341,78 @@ def _huella_entradas(entradas):
             marca = f"{datos.st_size}:{datos.st_mtime_ns}:{datos.st_ctime_ns}:{datos.st_ino}"
         except OSError:
             marca = "ausente"
-        huella.update(f"{tipo}\t{ruta}\t{marca}\n".encode())
+        # Encuadre con NUL, no tabulador/salto: las rutas con
+        # tabulador y salto son legítimas (van en b64 en
+        # entradas.tsv) y una sola entrada cuyo nombre
+        # incrustaba «\t<marca>\ndlc\t<otra ruta>» daba la
+        # misma huella que base+DLC (r51, demostrado), así
+        # que el reuse/estabilidad no veía el cambio de
+        # entradas. Una ruta no puede llevar NUL.
+        huella.update(f"{tipo}\0{ruta}\0{marca}\0".encode())
     return huella.hexdigest()
+
+
+def _marca_binario_app():
+    """Stat del binario de la app (helpers C, importador y
+    traductor enlazados en él): actualizar la app sin tocar
+    tools.zip reutilizaba módulos convertidos con el rwspin/
+    zbic anterior y la importación completa del importador
+    anterior, porque ningún sello miraba el binario."""
+    binario = os.environ.get("PN_BINARIO_APP")
+    if binario:
+        try:
+            d = Path(binario).stat()
+            return (f"{d.st_size}:{d.st_mtime_ns}:"
+                    f"{d.st_ctime_ns}:{d.st_ino}")
+        except OSError:
+            pass
+    return "sin-binario"
+
+
+def _huella_entradas_actual(trabajo):
+    return _huella_entradas(_entradas(trabajo))
+
+
+def _exigir_entradas_estables(trabajo):
+    """Las entradas de reescribir son las de ahora: añadir un
+    DLC (o cambiar el base) entre etapas reimportaba en el
+    Contexto de terminar y el pack salía «listo» con filas
+    aoc/romfs nuevas sin split ni conversión de ese DLC."""
+    registrada = ""
+    registro = trabajo / "reescrito.tsv"
+    if registro.is_file() and not registro.is_symlink():
+        try:
+            for linea in _lineas_registro(registro):
+                clave, sep, valor = linea.partition("\t")
+                if sep and clave == "entradas":
+                    registrada = valor
+                    break
+        except Error:
+            registrada = ""
+    if not registrada \
+            or registrada != _huella_entradas_actual(trabajo):
+        raise Error("los archivos del juego cambiaron durante "
+                    "la construcción: vuelve a construir")
 
 
 def _invalidar_shaders(trabajo):
     """El split anterior se hizo sin estas entradas: su paquete y
     sus tablas no valen (etapa_encontrar los reutilizaría)."""
-    shutil.rmtree(trabajo / "shaders" / "pkg", ignore_errors=True)
+    # shaders/ por enlace: _limpiar_dir mira pkg, no su padre, y
+    # borraba el paquete/tablas de fuera de trabajo. El enlace se
+    # retira como enlace y no se toca su destino.
+    if (trabajo / "shaders").is_symlink() or (
+            (trabajo / "shaders").exists()
+            and not (trabajo / "shaders").is_dir()):
+        _limpiar_dir(trabajo / "shaders",
+                     "la carpeta de shaders anterior")
+        return
+    _limpiar_dir(trabajo / "shaders" / "pkg", "el paquete de shaders anterior")
     for nombre in ("shader_map.tsv", "shader_facts.tsv",
                    "shader_pairs.tsv", "pso_pairs.tsv",
                    "sin-shaders.tsv", "pkg-origen.tsv"):
-        (trabajo / "shaders" / nombre).unlink(missing_ok=True)
+        _limpiar_dir(trabajo / "shaders" / nombre,
+                     "las tablas del split anterior")
 
 
 def _lib_importador():
@@ -911,8 +4443,13 @@ def _lib_importador():
 
 
 def _error_importador(lib):
+    # Texto crudo del importador: puede ecoar la ruta de las
+    # claves o una línea de clave; a la tarjeta va saneado.
     texto = lib.nximport_last_error()
-    return texto.decode("utf-8", "replace") if texto else "sin motivo"
+    if not texto:
+        return "sin motivo"
+    return _sanear_motivo(texto.decode("utf-8", "replace")) \
+        or "sin motivo"
 
 
 def _progreso_importador():
@@ -923,9 +4460,12 @@ def _progreso_importador():
     ultimo = [-1]
 
     def al_progresar(_usuario, paso, hechos, total):
-        if total <= 0:
+        if total <= 0 or hechos < 0:
             return
-        porcentaje = int(hechos * 100 / total)
+        # Entero y saturado: hechos*100/total en float
+        # desbordaba con longlong enormes y hechos>total
+        # imprimía porcentajes imposibles en la tarjeta.
+        porcentaje = min(100, hechos * 100 // total)
         if porcentaje == ultimo[0]:
             return
         ultimo[0] = porcentaje
@@ -940,7 +4480,7 @@ def _progreso_importador():
             texto = "importando el juego con su actualización y DLC"
         else:
             texto = "importando el juego"
-        progreso(hechos, total, texto)
+        progreso(min(hechos, total), total, texto)
 
     tipo = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_char_p,
                             ctypes.c_longlong, ctypes.c_longlong)
@@ -959,12 +4499,63 @@ def _asegurar_importacion(a, trabajo, principal):
     de las dos vías es error con el motivo del importador, nunca un
     build solo con el base fingiendo que el DLC entró."""
     entradas = _entradas(trabajo)
-    if not entradas or principal.is_dir() \
-            or principal.suffix.lower() not in EXTENSIONES_VOLCADO:
+    if not entradas:
         return None
-    if principal not in [ruta for _, ruta in entradas]:
+    if principal.is_dir() \
+            or principal.suffix.lower() not in EXTENSIONES_VOLCADO:
+        # Carpeta/.nup ya traen su actualización/DLC dentro, pero
+        # si el registro nombra además archivos sueltos, ignorarlos
+        # construía sin ellos fingiendo que entraron.
+        if any(tipo != "base" for tipo, _ in entradas):
+            raise Error("la lista de archivos trae actualización/DLC "
+                        "sueltos para un juego que ya los trae dentro: "
+                        "vuelve a escanear la carpeta de juegos")
+        return None
+    if (trabajo / "importado").is_symlink() or (
+            (trabajo / "importado").exists()
+            and not (trabajo / "importado").is_dir()):
+        # La completa reutilizada/borrada era la de fuera de
+        # trabajo siguiendo el enlace de importado/.
+        raise Error("la carpeta de importación no es una carpeta "
+                    "de trabajo: vuelve a construir")
+    # El principal por otra grafía/enlace/hardlink ya está en las
+    # entradas: por igualdad de ruta entraba dos veces (como base
+    # y como actualización/DLC) y el importador lo recibía doble.
+    def mismo_archivo(x, y):
+        if x == y:
+            return True
+        try:
+            dx, dy = x.stat(), y.stat()
+            return (dx.st_dev, dx.st_ino) == (dy.st_dev, dy.st_ino)
+        except OSError:
+            return x.resolve() == y.resolve()
+    if not any(mismo_archivo(principal, ruta) for _, ruta in entradas):
         entradas = [("base", principal)] + entradas
+    elif any(tipo == "base" and not mismo_archivo(principal, ruta)
+             for tipo, ruta in entradas) and any(
+            tipo != "base" and mismo_archivo(principal, ruta)
+            for tipo, ruta in entradas):
+        # El principal es el juego que se construye: si el
+        # registro lo pone como actualización/DLC y nombra otro
+        # base, el importador construía ese otro juego con este
+        # de DLC en silencio. Sin otro base sí vale la
+        # actualización sola como principal.
+        raise Error("la lista de archivos pone el juego elegido "
+                    "como actualización/DLC y otro como base: "
+                    "vuelve a escanear la carpeta de juegos")
+    if sum(tipo == "base" for tipo, _ in entradas) > 1:
+        raise Error("el escaneo dejó dos juegos base para construir: "
+                    "vuelve a escanear la carpeta de juegos")
     rutas = [ruta for _, ruta in entradas]
+    # Vacío/truncado a cero antes de importar: el importador lo
+    # intentaba en directo y otra vez a .nup para morir con su
+    # motivo en inglés, en vez de decir aquí que el archivo del
+    # escaneo no vale.
+    if vacios := [ruta.name for ruta in rutas
+                  if ruta.is_file() and ruta.stat().st_size == 0]:
+        raise Error("hay archivos del juego vacíos o truncados "
+                    f"({', '.join(vacios)}): vuelve a copiarlos y "
+                    "construye de nuevo")
     if faltan := [ruta.name for ruta in rutas if not ruta.is_file()]:
         raise Error("faltan archivos encontrados al escanear "
                     f"({', '.join(faltan)}): vuelve a escanear la "
@@ -974,10 +4565,10 @@ def _asegurar_importacion(a, trabajo, principal):
     efectiva_actual = None
     registro = trabajo / "importado.tsv"
     if registro.is_file():
-        for linea in registro.read_text(encoding="utf-8").splitlines():
+        for linea in _lineas_registro(registro):
             clave, _, valor = linea.partition("\t")
             if clave == "ruta" and valor:
-                efectiva_actual = Path(valor)
+                efectiva_actual = _ruta_registro(valor)
     # Solo vale como reuse la importación COMPLETA de esta pieza:
     # el backend C reescribe importado.tsv en cada build apuntando
     # a su importación de solo el base (title.nup / directo), y
@@ -985,17 +4576,110 @@ def _asegurar_importacion(a, trabajo, principal):
     # segundo build con las mismas entradas.
     completas = {trabajo / "importado" / f"{a.title}-completo",
                  trabajo / "importado" / f"{a.title}-completo.nup"}
-    if aplicadas.is_file() \
-            and aplicadas.read_text(encoding="utf-8").strip() == huella \
-            and efectiva_actual in completas and efectiva_actual.exists():
-        return efectiva_actual
+    lineas_aplicadas = _lineas_registro(aplicadas) \
+        if aplicadas.is_file() else []
+    huella_aplicada = lineas_aplicadas[0].strip() \
+        if lineas_aplicadas else ""
+    # Qué completa es la de la huella: directo y .nup pueden
+    # coexistir (una importación anterior por la otra vía) y
+    # elegir por orden de nombre reutilizaba la vieja, de otras
+    # entradas, restaurando el registro sobre ella.
+    ruta_aplicada = None
+    sello_aplicada = ""
+    binario_aplicada = ""
+    for linea in lineas_aplicadas[1:]:
+        clave, _, valor = linea.partition("\t")
+        if clave == "ruta" and valor:
+            ruta_aplicada = _ruta_registro(valor)
+        elif clave == "completa" and valor:
+            sello_aplicada = valor.strip()
+        elif clave == "binario" and valor:
+            binario_aplicada = valor.strip()
+    def completa_valida(ruta):
+        # Por enlace no: la completa reutilizada era la de
+        # fuera de trabajo/importado, y su sello (stat del
+        # destino) casaba igual.
+        return ruta is not None and not ruta.is_symlink() and (
+            (ruta.is_dir() and (ruta / "nsp-direct.tsv").is_file()
+             and not (ruta / "nsp-direct.tsv").is_symlink())
+            or (ruta.is_file() and ruta.stat().st_size > 0))
+    def sello_completa(ruta):
+        # La completa que hay hoy, no solo su ruta: sustituir el
+        # .nup/directo tras aplicar las entradas reutilizaba otra
+        # importación con la huella de estas. En el directo manda
+        # todo su árbol (exefs/ incluido): sellar solo el
+        # manifiesto dejaba sustituir el main extraído sin que
+        # el reuse lo notara.
+        try:
+            if not ruta.is_dir():
+                datos = ruta.stat()
+                return (f"{datos.st_size}:{datos.st_mtime_ns}:"
+                        f"{datos.st_ctime_ns}:{datos.st_ino}")
+            huella = hashlib.sha256()
+            for f in sorted(_paseo(ruta)):
+                if f.is_symlink():
+                    return ""   # el destino cambia sin cambiar el sello
+                datos = f.lstat()
+                # NUL de encuadre como en _huella_entradas
+                # (r51): un nombre con tabulador/salto
+                # incrustaba la línea de otro archivo.
+                huella.update(
+                    f"{f.relative_to(ruta)}\0{datos.st_size}:"
+                    f"{datos.st_mtime_ns}:{datos.st_ctime_ns}:"
+                    f"{datos.st_ino}\0".encode())
+            return huella.hexdigest()
+        except OSError:
+            return ""
+    def guardar_aplicadas(efectiva):
+        codificada = base64.b64encode(str(efectiva).encode()).decode()
+        escribir_lf(aplicadas, f"{huella}\nruta\tb64:{codificada}\n"
+                               f"completa\t{sello_completa(efectiva)}\n"
+                               f"binario\t{_marca_binario_app()}\n")
+    def guardar_registro(efectiva):
+        # Siempre en b64: la ruta cruda con tabulador/salto partía
+        # el registro y la siguiente etapa escaneaba otra ruta.
+        codificada = base64.b64encode(str(efectiva).encode()).decode()
+        escribir_lf(registro, f"ruta\tb64:{codificada}\n"
+                              f"title_id\t{a.title}\n")
+    # Sin fila binario (registro anterior a R18) o con otro
+    # binario, la completa la hizo otro importador: se
+    # reimporta una vez tras actualizar la app.
+    if huella_aplicada == huella \
+            and binario_aplicada == _marca_binario_app():
+        # El backend C reescribe importado.tsv en cada build con su
+        # importación de solo el base: exigir que el registro apuntara
+        # al completo reimportaba todo (y borraba el split) en cada
+        # build con DLC. La huella aplicada ya dice que el completo
+        # que hay es el de estas entradas; se restaura el registro.
+        validas = [c for c in completas if completa_valida(c)
+                   and sello_aplicada
+                   and sello_completa(c) == sello_aplicada]
+        # La ruta aplicada también pasa por el sello: exigirlo
+        # solo en validas dejaba reutilizar la completa sustituida
+        # tras aplicar las entradas, porque guardar_aplicadas
+        # siempre deja ruta y esa rama nunca miraba el sello.
+        candidata = ruta_aplicada if ruta_aplicada in validas else \
+            validas[0] if ruta_aplicada is None and len(validas) == 1 \
+            else None
+        if candidata is not None:
+            if efectiva_actual != candidata:
+                guardar_registro(candidata)
+            return candidata
     if len(rutas) == 1 and efectiva_actual is not None \
-            and efectiva_actual.is_dir():
+            and not efectiva_actual.is_symlink() \
+            and efectiva_actual.is_dir() \
+            and (efectiva_actual / "nsp-direct.tsv").is_file() \
+            and not (efectiva_actual / "nsp-direct.tsv").is_symlink():
         # Solo el base y la importación de esta pasada ya es directa
         # (el backend reextrae siempre): no hay actualización/DLC
-        # que añadir ni un .nup viejo que pueda esconderlos.
-        escribir_lf(aplicadas, huella + "\n")
-        _invalidar_shaders(trabajo)
+        # que añadir ni un .nup viejo que pueda esconderlos. Solo se
+        # invalida el split si las entradas cambiaron: hacerlo en
+        # cada Contexto borraba el pkg entre encontrar y shaders y
+        # todo build de un solo NSP/XCI directo moría en shaders.
+        if huella_aplicada != huella \
+                or binario_aplicada != _marca_binario_app():
+            guardar_aplicadas(efectiva_actual)
+            _invalidar_shaders(trabajo)
         return efectiva_actual
     if not a.claves:
         raise Error("para importar la actualización/DLC hacen falta "
@@ -1006,7 +4690,7 @@ def _asegurar_importacion(a, trabajo, principal):
     # limpia al empezar, nximport.h): sin esto toda importación
     # posterior moría «the import was stopped».
     lib.nximport_cancel(0)
-    if lib.nximport_keys(str(a.claves).encode()) != 0:
+    if lib.nximport_keys(os.fsencode(a.claves)) != 0:
         raise Error(f"prod.keys no vale: {_error_importador(lib)}")
     extras = [tipo for tipo, _ in entradas[1:]]
     que = ("con su actualización y DLC" if extras else "de nuevo")
@@ -1014,28 +4698,67 @@ def _asegurar_importacion(a, trabajo, principal):
     importado = trabajo / "importado"
     importado.mkdir(parents=True, exist_ok=True)
     entradas_c = (ctypes.c_char_p * len(rutas))(
-        *[str(ruta).encode() for ruta in rutas])
+        *[os.fsencode(ruta) for ruta in rutas])
     callback = _progreso_importador()
     callback_c = ctypes.cast(callback, ctypes.c_void_p)
     efectiva = None
     if all(ruta.suffix.lower() in (".nsp", ".xci") for ruta in rutas):
         salida = importado / f"{a.title}-completo"
         parcial = importado / f"{a.title}-completo.parcial"
-        shutil.rmtree(parcial, ignore_errors=True)
+        anterior = importado / f"{a.title}-completo.anterior"
+        # Muerte en el swap anterior: la completa apartada vuelve
+        # antes de reextraer, no se pierde.
+        if not salida.exists() and not salida.is_symlink() \
+                and anterior.exists() and not anterior.is_symlink():
+            os.replace(anterior, salida)
+        _limpiar_dir(parcial, "la importación parcial anterior")
         parcial.mkdir(parents=True)
         rc = lib.nximport_extract_exefs(
-            str(parcial).encode(), entradas_c, len(rutas),
+            os.fsencode(parcial), entradas_c, len(rutas),
             a.title.encode(), callback_c, None)
-        if rc == 0 and (parcial / "nsp-direct.tsv").is_file():
-            shutil.rmtree(salida, ignore_errors=True)
-            os.replace(parcial, salida)
-            efectiva = salida
+        if rc == 0 and (parcial / "nsp-direct.tsv").is_file() \
+                and not (parcial / "nsp-direct.tsv").is_symlink():
+            try:
+                _fsync_arbol(parcial)
+                # Apartar, no borrar: cancelar/disco entre borrar
+                # la completa anterior y renombrar la nueva dejaba
+                # sin importación reutilizable y con el registro
+                # apuntando a nada.
+                _limpiar_dir(anterior,
+                             "la importación completa apartada")
+                apartado = False
+                try:
+                    if salida.exists() or salida.is_symlink():
+                        os.replace(salida, anterior)
+                        apartado = True
+                    os.replace(parcial, salida)
+                    _fsync_dir(importado)
+                except BaseException:
+                    if apartado and not salida.exists():
+                        os.replace(anterior, salida)
+                    raise
+                _limpiar_dir(anterior,
+                             "la importación completa anterior")
+                efectiva = salida
+            except Error:
+                shutil.rmtree(parcial, ignore_errors=True)
+                raise
+            except OSError as e:
+                shutil.rmtree(parcial, ignore_errors=True)
+                if _es_sin_espacio(e):
+                    raise _error_espacio(
+                        "importar el juego") from None
+                raise
         else:
             shutil.rmtree(parcial, ignore_errors=True)
     if efectiva is None:
         # El .nup completo va junto al anterior: sin espacio para
-        # las entradas no se empieza a escribirlo a medias.
-        necesario = sum(ruta.stat().st_size for ruta in rutas)
+        # las entradas no se empieza a escribirlo a medias. Con
+        # el margen de 512 MB del backend C y de Swift: un NSZ
+        # descomprime a mucho más que su tamaño y estimar solo
+        # la suma llenaba el disco a mitad de importar.
+        necesario = sum(ruta.stat().st_size for ruta in rutas) \
+            + (512 << 20)
         libre = shutil.disk_usage(trabajo).free
         if libre < necesario:
             raise Error("no hay espacio libre para importar el juego con "
@@ -1044,24 +4767,104 @@ def _asegurar_importacion(a, trabajo, principal):
                         f"{libre // (1 << 20)} MB")
         salida = importado / f"{a.title}-completo.nup"
         parcial = importado / f"{a.title}-completo.nup.parcial"
-        parcial.unlink(missing_ok=True)
+        _limpiar_dir(parcial, "la importación parcial anterior")
         rc = lib.nximport_write_nup(
-            str(parcial).encode(), entradas_c, len(rutas),
+            os.fsencode(parcial), entradas_c, len(rutas),
             a.title.encode(), callback_c, None)
         if rc != 0:
+            # El parcial puede quedar como carpeta si el
+            # importador murió a mitad: unlink moría con
+            # IsADirectoryError tapando el motivo real y el
+            # parcial se quedaba ocupando el disco.
+            shutil.rmtree(parcial, ignore_errors=True)
             parcial.unlink(missing_ok=True)
             raise Error("no se pudo importar el juego "
                         f"{que}: {_error_importador(lib)}")
-        os.replace(parcial, salida)
+        try:
+            _fsync_arbol(parcial)
+            os.replace(parcial, salida)
+            _fsync_dir(importado)
+        except OSError as e:
+            shutil.rmtree(parcial, ignore_errors=True)
+            parcial.unlink(missing_ok=True)
+            if _es_sin_espacio(e):
+                raise _error_espacio("importar el juego") from None
+            raise
         efectiva = salida
-    escribir_lf(registro, f"ruta\t{efectiva}\ntitle_id\t{a.title}\n")
-    escribir_lf(aplicadas, huella + "\n")
+    # La completa de la otra vía es de otras entradas: fuera, o
+    # un reuse futuro sin registro la tomaría por esta.
+    for otra in completas:
+        if otra != efectiva:
+            _limpiar_dir(otra, "la importación completa anterior")
+    guardar_registro(efectiva)
+    guardar_aplicadas(efectiva)
     _invalidar_shaders(trabajo)
     progreso(1, 1, f"juego importado {que}")
     return efectiva
 
 
 # ------------------------------------------------------- contexto común
+
+def _revisar_codigo_herramientas(herramientas):
+    """Ningún .py/.pth de los árboles que se importan viene por
+    enlace: packer/nso.py o scripts/dump_layout.py enlazados
+    fuera se ejecutaban como si fueran los de tools.zip."""
+    for sub in ("scripts", "packer", "apple-tools",
+                "engine/peanuts/profile",
+                "engine/peanuts/reuse", "engine/peanuts/mods"):
+        carpeta = herramientas
+        for parte in sub.split("/"):
+            carpeta = carpeta / parte
+            if carpeta.is_symlink():
+                raise Error(f"las herramientas traen {sub}/ por un "
+                            "enlace: no se usan")
+        if not carpeta.is_dir():
+            continue
+        for f in _paseo(carpeta):
+            # Una subcarpeta enlace (packer/formats -> fuera) no
+            # es .py: rglob no entra en ella y sus ssr_*.py se
+            # importaban de fuera como si fueran de tools.zip.
+            if f.is_symlink():
+                raise Error("las herramientas traen código por un "
+                            f"enlace ({f.relative_to(herramientas)}): "
+                            "no se usan")
+    # Un .py plantado con nombre de la stdlib en un árbol que va
+    # delante en sys.path (scripts/ctypes.py, packer/json.py) se
+    # importaba en vez del módulo de CPython en cuanto una pieza
+    # lo pedía por primera vez: código ajeno como si fuera stdlib.
+    for sub in ("scripts", "packer", "games"):
+        carpeta = herramientas / sub
+        if not carpeta.is_dir() or carpeta.is_symlink():
+            continue
+        for f in carpeta.iterdir():
+            # También paquete (json/__init__.py) y extensión
+            # (ctypes.so, ctypes.cpython-314-….so): mirar solo
+            # el .py suelto dejaba esas dos formas tapando la
+            # stdlib igual, con código ajeno importado como si
+            # fuera de CPython.
+            raiz = f.name.split(".", 1)[0]
+            # casefold en raíz y sufijo: jſon.py/ctypes.ſo son
+            # json.py/ctypes.so en APFS.
+            tapa = raiz.casefold() in sys.stdlib_module_names and (
+                f.suffix.casefold() in (".py", ".pyc", ".so", ".dylib")
+                or (f.is_dir() and not f.is_symlink() and any(
+                    (f / f"__init__{suf}").is_file()
+                    for suf in (".py", ".pyc"))))
+            if tapa:
+                raise Error("las herramientas traen un módulo que "
+                            f"tapa la stdlib ({sub}/{f.name}): "
+                            "no se usan")
+    juegos = herramientas / "games"
+    if juegos.is_symlink():
+        raise Error("las herramientas traen games/ por un enlace: "
+                    "no se usan")
+    if juegos.is_dir():
+        for f in juegos.iterdir():
+            if f.is_symlink() and f.suffix.casefold() in (
+                    ".py", ".pyc", ".pth"):
+                raise Error("las herramientas traen código por un "
+                            f"enlace (games/{f.name}): no se usan")
+
 
 class Contexto:
     """Herramientas del original importadas desde tools.zip ya
@@ -1073,11 +4876,43 @@ class Contexto:
         self.herramientas = Path(a.herramientas).resolve()
         self.trabajo = Path(a.trabajo).resolve()
         self.pack = Path(a.pack).resolve()
-        for sub in ("scripts", "games", "packer"):
-            sys.path.insert(0, str(self.herramientas / sub))
-        # Asignado, no setdefault: un DM_GAME heredado de otro
-        # juego en el mismo proceso (CPython vive entre etapas)
-        # hacía leer a las herramientas el perfil equivocado.
+        # Sin duplicar ni dejar las herramientas de un build anterior
+        # detrás: un módulo que la versión nueva ya no trae se
+        # importaba de la vieja en el CPython que vive entre etapas.
+        # Fuera cualquier árbol de herramientas anterior, viva donde
+        # viva: se reconoce por su módulo centinela, no por la ruta
+        # del iPhone (en ordenador las viejas quedaban detrás).
+        centinelas = {"scripts": "pack_android.py", "games": "game.py",
+                      "packer": "patch_nso.py"}
+        actuales = {str(self.herramientas / sub) for sub in centinelas}
+        viejas = [x for x in sys.path
+                  if x not in actuales
+                  and Path(x).name in centinelas
+                  and (Path(x) / centinelas[Path(x).name]).is_file()]
+        for x in viejas:
+            sys.path.remove(x)
+        for sub in ("packer", "games", "scripts"):
+            # Una subcarpeta enlace importaba código de fuera
+            # como si fuera el de tools.zip.
+            if (self.herramientas / sub).is_symlink():
+                raise Error(f"las herramientas traen {sub}/ por un "
+                            "enlace: no se usan")
+            # Siempre delante, aunque ya estuviera en sys.path:
+            # quedarse en su sitio dejaba que un árbol anterior
+            # sin centinela (no se retiraba arriba) importara
+            # su pack_android/game por delante del actual.
+            ruta_sub = str(self.herramientas / sub)
+            while ruta_sub in sys.path:
+                sys.path.remove(ruta_sub)
+            sys.path.insert(0, ruta_sub)
+        # Ningún DM_* heredado manda: DM_GAMES_DIR/DM_TABLES_STORE
+        # redirigían el perfil/tablas fuera del kit, DM_OODLE_* y
+        # DM_SPLIT_* cambiaban el split, y los helpers de un build
+        # anterior quedaban vivos en el CPython entre etapas. Solo
+        # DM_PACKER_COMMIT (lo pone CI para la fila packer) se queda.
+        for var in list(os.environ):
+            if var.startswith("DM_") and var != "DM_PACKER_COMMIT":
+                del os.environ[var]
         os.environ["DM_GAME"] = a.title
         os.environ["DM_REWRITE_J"] = "1"      # en proceso, sin fork
         os.environ["DM_SPLIT_J"] = "1"
@@ -1102,6 +4937,27 @@ class Contexto:
                 os.environ["DM_CRA_LIB"] = binario
             os.environ["DM_REWRITE_NATIVE"] = \
                 binario if tiene("rws_source") else "0"
+        # Los archivos que se importan/ejecutan tampoco van por
+        # enlace: la carpeta sin enlace con pack_android.py o
+        # dmsh_chain.py enlazado fuera ejecutaba código ajeno
+        # como si fuera el de tools.zip.
+        for rel in ("scripts/pack_android.py", "scripts/pack_dump.py",
+                    "games/game.py", "packer/patch_nso.py",
+                    "packer/shader_split.py", "packer/dmsh_build.py",
+                    "packer/dmsh_chain.py",
+                    "packer/dmsh_abi.py", "packer/dmsh_ampere.py",
+                    "packer/dmsh_facts.py",
+                    "engine/peanuts/profile/gen_runtime_profile.py"):
+            actual = self.herramientas
+            for parte in rel.split("/"):
+                actual = actual / parte
+                if actual.is_symlink():
+                    raise Error(f"las herramientas traen {rel} por "
+                                "un enlace: no se usan")
+        # Y cualquier otro .py que esos importan (nso.py,
+        # dump_layout.py, formats/ssr_*.py…): la lista de arriba
+        # dejaba fuera justo los imports de segundo nivel.
+        _revisar_codigo_herramientas(self.herramientas)
         self._poner_kit()
         import pack_android
         import pack_dump
@@ -1114,7 +4970,11 @@ class Contexto:
         # entradas (el backend C solo importó el base).
         self.juego = _asegurar_importacion(
             a, self.trabajo, Path(a.juego)) or self._ruta_efectiva()
-        app, vers, dlc = pack_dump.scan(self.juego)
+        try:
+            app, vers, dlc = pack_dump.scan(self.juego)
+        except Exception as e:
+            detalle = _sanear_motivo(str(e), 200)
+            raise Error(f"no se pudo leer el dump del juego: {detalle}") from None
         if f"{app:016X}" != a.title:
             raise Error(f"el dump es de {app:016X}, no de {a.title}")
         self.app, self.vers, self.dlc = app, vers, dlc
@@ -1129,75 +4989,1085 @@ class Contexto:
 
     def _poner_kit(self):
         origen = self.trabajo / "kit" / "games" / self.a.title
+        if origen.is_symlink() or origen.parent.is_symlink() \
+                or origen.parent.parent.is_symlink():
+            raise Error("el kit fijado viene por un enlace: no se pone")
         if not (origen / "game.tsv").is_file():
             raise Error("falta el kit fijado: la etapa del kit no terminó")
+        _exigir_kit_estable(self.trabajo)
         destino = self.herramientas / "games" / self.a.title
         # Respaldo del perfil incluido una sola vez (patches.py de la
         # app); el kit se pone encima, como Kits.place.
         respaldo = self.trabajo / "perfil-app" / self.a.title
+        # Con games/ o perfil-app/ por enlace, limpiar destino
+        # borraba fuera y el respaldo capturaba/ponía fuera.
+        if destino.parent.is_symlink() \
+                or respaldo.parent.is_symlink():
+            raise Error("la carpeta del perfil o su respaldo viene "
+                        "por un enlace: no se pone")
         # El respaldo es de la versión de tools que lo hizo: tras
         # actualizar la app, herramientas/ trae el perfil nuevo y
         # el respaldo viejo resucitaba su patches.py para siempre.
         marca = self.herramientas.parent / "version.txt"
-        version_tools = marca.read_text(encoding="utf-8", errors="replace") \
-            if marca.is_file() else ""
+        version_tools = _leer_marca(marca)
         sello = self.trabajo / "perfil-app" / f"{self.a.title}.version"
+        respaldo_nuevo = respaldo.with_name(respaldo.name + ".nuevo")
+        respaldo_anterior = respaldo.with_name(
+            respaldo.name + ".anterior")
+        sello_nuevo = sello.with_name(sello.name + ".nuevo")
+        # Recuperación de una captura cortada: morir recapturando
+        # borraba el respaldo bueno y su sello, y con el kit ya
+        # puesto nadie recapturaba (destino es kit, no app): el
+        # patches.py de la app se perdía hasta actualizar tools.
+        # La captura va a .nuevo y el swap aparta el anterior;
+        # aquí se termina o se deshace según qué quedó.
+        if respaldo_anterior.exists() \
+                or respaldo_anterior.is_symlink():
+            if not respaldo.exists() and not respaldo.is_symlink():
+                os.replace(respaldo_anterior, respaldo)
+            else:
+                _limpiar_dir(respaldo_anterior,
+                             "el respaldo anterior del perfil")
+        if sello_nuevo.is_file() and not respaldo_nuevo.exists() \
+                and respaldo.is_dir() \
+                and _leer_marca(sello_nuevo) == version_tools \
+                and version_tools:
+            # Swap hecho y muerte antes del sello: el respaldo
+            # que hay es el capturado entero (vino por rename).
+            escribir_lf(sello, version_tools)
+            sello_nuevo.unlink(missing_ok=True)
         if destino.is_dir() and (not respaldo.exists()
                                  or not sello.is_file()
-                                 or sello.read_text(encoding="utf-8",
-                                                    errors="replace") != version_tools):
+                                 or _leer_marca(sello) != version_tools):
             # Solo se refresca si destino aún no es un kit puesto:
             # sin sello y con kit puesto, el respaldo que hay vale
             # más que capturar el kit como si fuera la app.
-            if not respaldo.exists() or sello.is_file():
-                shutil.rmtree(respaldo, ignore_errors=True)
+            if (not respaldo.exists() or sello.is_file()) \
+                    and not os.path.lexists(
+                        destino / ".kit-puesto") \
+                    and not destino.is_symlink() \
+                    and not any(f.is_symlink()
+                                or (not f.is_dir() and not f.is_file())
+                                for f in _paseo(destino)):
+                # Sin tope, un perfil plantado de gigabytes
+                # se copiaba entero al respaldo y llenaba el
+                # disco (el incluido real pasa el tope de
+                # 256 MB del empaquetador, r86).
+                if sum(f.stat().st_size for f in _paseo(destino)
+                       if f.is_file()) > MAX_DESCOMPRIMIDO:
+                    raise Error("el perfil de la app pasa de "
+                                "256 MB: no se pone el kit")
                 respaldo.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copytree(destino, respaldo)
+                _limpiar_dir(respaldo_nuevo,
+                             "la captura del respaldo del perfil")
+                shutil.copytree(destino, respaldo_nuevo)
+                escribir_lf(sello_nuevo, version_tools)
+                _limpiar_dir(respaldo_anterior,
+                             "el respaldo anterior del perfil")
+                apartado = False
+                try:
+                    if respaldo.exists() or respaldo.is_symlink():
+                        os.replace(respaldo, respaldo_anterior)
+                        apartado = True
+                    os.replace(respaldo_nuevo, respaldo)
+                except OSError:
+                    if apartado and not respaldo.exists():
+                        os.replace(respaldo_anterior, respaldo)
+                    raise
                 escribir_lf(sello, version_tools)
-        if any(f.is_symlink() for f in origen.rglob("*")):
+                sello_nuevo.unlink(missing_ok=True)
+                _limpiar_dir(respaldo_anterior,
+                             "el respaldo anterior del perfil")
+        if any(f.is_symlink() for f in _paseo(origen)):
             raise Error("el kit fijado trae un enlace: no se pone")
-        if destino.exists():
-            shutil.rmtree(destino)
-        shutil.copytree(origen, destino)
-        if (respaldo / "patches.py").is_file():
-            shutil.copyfile(respaldo / "patches.py", destino / "patches.py")
+        # Un FIFO en el kit fijado (reuse/restaurado) colgaba
+        # copytree abriéndolo como archivo para siempre.
+        if any(not f.is_dir() and not f.is_file()
+               for f in _paseo(origen)):
+            raise Error("el kit fijado trae algo que no es un "
+                        "archivo: no se pone")
+        # Código en el kit reutilizado/restaurado: preparar_staging
+        # lo quita del kit nuevo, pero el reuse no pasa por ahí y
+        # un helper.py/.pyc/.so plantado en el kit fijado se ponía
+        # sobre herramientas/games/<title> tal cual. Solo vale el
+        # patches.py de la raíz, que abajo se sustituye por el de
+        # la app.
+        for f in _paseo(origen):
+            if f.is_file() and _nombre_prohibido_kit(
+                    f.relative_to(origen).as_posix()) \
+                    and f.relative_to(origen).as_posix() != "patches.py":
+                raise Error("el kit fijado trae código, claves "
+                            "o datos del juego "
+                            f"({f.relative_to(origen)}): no se pone")
+        if (origen / ".kit-puesto").exists() \
+                and not (origen / ".kit-puesto").is_file():
+            raise Error("el kit fijado trae una marca que no es un "
+                        "archivo: no se pone")
+        # El kit nuevo entra con tope de 256 MB en staging,
+        # pero el reutilizado/restaurado no pasaba por ahí:
+        # un archivo ajeno de gigabytes en el árbol fijado
+        # (con su sello plantado casando) se copiaba entero
+        # sobre herramientas en cada etapa (r86).
+        if sum(f.stat().st_size for f in _paseo(origen)
+               if f.is_file()) > MAX_DESCOMPRIMIDO:
+            raise Error("el kit fijado pasa de 256 MB: "
+                        "no se pone")
+        _limpiar_dir(destino, "la carpeta del perfil")
+        destino.mkdir(parents=True, exist_ok=True)
+        # Marca ANTES de copiar: un corte a mitad de copytree con
+        # la marca solo al final dejaba un kit parcial sin marca, y
+        # la siguiente etapa_kit lo leía como perfil de la app.
+        escribir_lf(destino / ".kit-puesto", self.a.title + "\n")
+        shutil.copytree(origen, destino, dirs_exist_ok=True)
+        escribir_lf(destino / ".kit-puesto", self.a.title + "\n")
+        # patches.py solo del respaldo con sello de esta versión:
+        # el que traiga el kit fijado (código de la app de cuando se
+        # fijó, o ninguno si el perfil ya no lo trae) no se queda
+        # sobre el kit tras actualizar la app.
+        _limpiar_dir(destino / "patches.py", "el patches.py anterior")
+        if (respaldo / "patches.py").is_file() \
+                and not (respaldo / "patches.py").is_symlink() \
+                and version_tools \
+                and _leer_marca(sello) == version_tools:
+            _copiar_seguro(respaldo / "patches.py",
+                           destino / "patches.py", 64 << 20)
 
     def _ruta_efectiva(self):
         registro = self.trabajo / "importado.tsv"
         if registro.is_file():
-            for linea in registro.read_text(encoding="utf-8").splitlines():
+            for linea in _lineas_registro(registro):
                 clave, _, valor = linea.partition("\t")
                 if clave == "ruta" and valor:
-                    return Path(valor)
+                    return _ruta_registro(valor) or Path(self.a.juego)
         return Path(self.a.juego)
 
 
 # ------------------------------------------------------------ reescribir
 
 def _revisar_modulos(mods):
+    # Forma exacta: un texto se recorría por letras y un
+    # no-texto moría con TypeError crudo en el regex.
+    if not isinstance(mods, (list, tuple)) or not all(
+            isinstance(m, str) for m in mods):
+        raise Error("el perfil nombra módulos que no son "
+                    "nombres: rechazado")
+    # Tope: un perfil con miles de módulos (game.tsv en su tope
+    # de 16 MB) convertía miles de archivos en reescribir y los
+    # reverificaba en terminar. Un exefs real trae decenas.
+    if len(mods) > 1024:
+        raise Error("el perfil nombra demasiados módulos: rechazado")
     # El nombre de módulo es nombre de archivo en el pack: un
     # ../ en el perfil escribía fuera de él.
+    if len(set(mods)) != len(mods):
+        raise Error("el perfil nombra un módulo dos veces: rechazado")
+    # Main y main son el mismo archivo en APFS: sus salidas
+    # (patched/fixups/clave) se pisaban y el pack llevaba un solo
+    # módulo con el nombre de los dos.
+    if len({_clave_ruta(m) for m in mods}) != len(mods):
+        raise Error("el perfil nombra dos módulos que en APFS son "
+                    "el mismo archivo: rechazado")
     for m in mods:
-        if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", m) or ".." in m:
+        # Tope de nombre: uno de miles de caracteres pasaba el
+        # regex y moría después con errores de nombre de
+        # archivo crudos en cada salida del módulo.
+        if len(m) > 128 or not re.fullmatch(
+                r"[A-Za-z0-9_][A-Za-z0-9_.-]*", m) or ".." in m:
             raise Error(f"el perfil nombra un módulo que no es un "
                         f"nombre de archivo ({m!r}): rechazado")
 
 
-def etapa_reescribir(a):
-    ctx = Contexto(a)
+def _fixups_valido(ruta):
+    """La cabecera que patch_nso.py siempre escribe y el loader
+    exige (read_layout): sin KEY_*_IDX, BUILD_ID o KEY_PAGE_SIZE,
+    con PATCH_OFF 0, KEY_PAGE_OFF sin alinear o un área trasera
+    incoherente, el reuse/terminar daban el pack por listo y el
+    host moría al jugar. Cada línea es «# CLAVE\\tvalor» con el
+    valor que el loader parsea (%lx, BUILD_ID hex, índices 0-3),
+    sin claves repetidas y con la longitud que su fgets admite."""
+    valores = {}
+    # Por descriptor acotado: stat+open por nombre colgaba con
+    # un FIFO sustituido entre medias y seguía un enlace; la
+    # longitud se mide en BYTES, que es lo que lee el fgets
+    # del loader (una línea multibyte pasaba en caracteres y
+    # se partía en dos lecturas en el host).
+    crudo = _leer_bytes_acotado(ruta, 1 << 20)
+    if crudo is None:
+        return False
+    try:
+        texto = crudo.decode("utf-8")
+    except ValueError:
+        return False
+    # Solo \n parte líneas: el modo texto universal convertía
+    # un \r suelto en salto y aquí se veían dos líneas buenas
+    # donde el loader ve una sola que no parsea.
+    lineas = texto.split("\n")
+    if lineas and lineas[-1] == "":
+        lineas.pop()
+    for linea in lineas:
+        if not linea:
+            return False
+        if len(linea.encode()) > 254 or not linea.startswith("# "):
+            return False
+        c = linea[2:].split("\t")
+        if len(c) != 2:
+            return False
+        clave, valor = c[0].strip(), c[1].strip()
+        if len(clave) > 47 or clave in valores \
+                or clave == "TARGET_ANDROID" \
+                or not re.fullmatch(
+                    r"[A-Z][A-Z0-9_]*"
+                    r"(:[A-Za-z0-9][A-Za-z0-9_.-]*)?", clave):
+            return False
+        valores[clave] = valor
+    def entero(clave, negativo=False):
+        valor = valores.get(clave, "")
+        patron = r"-?0x[0-9a-fA-F]{1,16}" if negativo \
+            else r"0x[0-9a-fA-F]{1,16}"
+        return int(valor, 16) if re.fullmatch(patron, valor) else None
+    patch = entero("PATCH_OFF", negativo=True)
+    key_off = entero("KEY_PAGE_OFF")
+    obligatorias = ("KEY_PAGE_SIZE", "TEXT_END", "RO_OFF", "DATA_OFF")
+    if patch in (None, 0) or key_off is None or key_off % 0x4000 \
+            or any(entero(k) is None for k in obligatorias) \
+            or entero("KEY_PAGE_SIZE") != 0x4000 \
+            or not re.fullmatch(r"[0-9a-fA-F]{32}",
+                                valores.get("BUILD_ID", "")):
+        # BUILD_ID son 16 bytes en hex: el loader lo lee con
+        # %32s y uno más largo quedaba truncado a otro build.
+        return False
+    for i, nombre in enumerate(("K18", "KTLS", "KTLR", "KGATE")):
+        if valores.get(f"KEY_{nombre}_IDX") != str(i):
+            return False
+    # UE_CVAR:<nombre>: el loader guarda 8 con nombre de 31
+    # como mucho (ue_cvar[8], name[32]) y muere con la novena.
+    cvars = [k[8:] for k in valores if k.startswith("UE_CVAR:")]
+    if len(cvars) > 8 or any(len(n) > 31 for n in cvars):
+        return False
+    # Áreas opcionales coherentes, como read_layout: la delantera
+    # negativa exige IMAGE_SIZE/FILE_IMAGE_LEN y la trasera casa
+    # con el final de la imagen.
+    imagen = entero("IMAGE_SIZE")
+    archivo = entero("FILE_IMAGE_LEN")
+    trasera = entero("BACK_OFF")
+    trasera_len = entero("BACK_LEN")
+    if patch < 0 and (not imagen or not archivo
+                      or archivo % 0x4000 or patch % 0x4000
+                      or key_off + 0x4000 > imagen):
+        return False
+    if (trasera or trasera_len) and (
+            patch >= 0 or not trasera or not trasera_len
+            or trasera % 0x4000 or trasera_len % 0x4000
+            or trasera < key_off + 0x4000
+            or trasera + trasera_len != imagen):
+        return False
+    # El resto de claves también las parsea el loader con %lx:
+    # un valor que no es hex lo tumba al jugar.
+    conocidas = {"PATCH_OFF", "KEY_PAGE_OFF", "KEY_PAGE_SIZE",
+                 "TEXT_END", "RO_OFF", "DATA_OFF", "IMAGE_SIZE",
+                 "FILE_IMAGE_LEN", "BACK_OFF", "BACK_LEN", "BUILD_ID"}
+    for clave, valor in valores.items():
+        if clave in conocidas:
+            continue
+        # Las KEY_* extra también las parsea el loader: un
+        # KEY_FOO_IDX no numérico o un KEY_* no hex pasaba
+        # aquí y moría en el host. Sin rechazar claves
+        # legítimas desconocidas: solo su forma de valor.
+        if clave.startswith("KEY_") and clave.endswith("_IDX"):
+            if not re.fullmatch(r"[0-9]{1,2}", valor):
+                return False
+            continue
+        if not re.fullmatch(r"(0x)?[0-9a-fA-F]{1,16}", valor):
+            return False
+    return True
+
+
+SALIDAS_MODULO = ("patched.bin", "fixups.tsv", "gates.tsv",
+                  "sites.tsv", "cuts.tsv", "changed.tsv", "orig.bin",
+                  "obs.tsv")
+# xmod.tsv no está: patch_nso.py solo lo escribe con --xmod, que
+# el packer iOS nunca pasa, y el host lo trata como opcional.
+# Exigirlo aquí hacía fallar todo pack nuevo tras convertir bien
+# («módulo incompleto») y el reuse solo casaba con un xmod viejo
+# plantado. match.tsv igual: solo build no registrado con match.
+SALIDAS_CONDICIONALES = ("xmod.tsv", "match.tsv")
+
+
+def _filas_tabla_modulo(ruta):
+    """Filas de una tabla de módulo, o None si alguna no cierra
+    con salto: patch_nso.py termina cada fila en \\n, así que una
+    última fila sin salto es un corte a medias aunque su prefijo
+    parsee (un gates cortado tras medio orig hex registraba un
+    gate en otra dirección). CRLF de una copia sí vale."""
+    filas = []
+    try:
+        for linea in _lineas_archivo(ruta, estricto=True):
+            if not linea.endswith("\n"):
+                return None
+            filas.append(linea[:-1].rstrip("\r"))
+    except Error:
+        return None
+    return filas
+
+
+def _tablas_modulo_coherentes(carpeta, m):
+    """Las cinco tablas de este build, fila a fila, y orig.bin
+    del tamaño que changed.tsv promete: patch_nso.py siempre
+    abre cuts/changed/obs con «# BUILD_ID» del módulo, escribe
+    gates/sites con las formas de abajo y orig.bin trae los
+    bytes originales de los runs de changed, en su orden. Con
+    solo «existen» (o solo la cabecera), una tabla truncada, de
+    otro build o con filas dañadas tras la cabecera pasaba el
+    reuse y terminar: el host moría al jugar con un gates roto
+    o jugaba degradado (cheats sobre changed, companion sobre
+    orig/sites W) con el pack «listo». gates/sites sí pueden
+    venir vacías del original, y cuts/obs solo con cabecera."""
+    nombres = ("fixups.tsv", "gates.tsv", "sites.tsv",
+               "cuts.tsv", "changed.tsv", "obs.tsv", "orig.bin")
+    try:
+        clave = (str(carpeta), m) + tuple(
+            (d.st_dev, d.st_ino, d.st_size, d.st_mtime_ns,
+             d.st_ctime_ns)
+            for d in ((carpeta / f"{m}.{s}").lstat()
+                      for s in nombres))
+    except OSError:
+        return False
+    if clave in _CACHE_MODULO:
+        return _CACHE_MODULO[clave]
+    coherente = False
+    crudo = _leer_bytes_acotado(carpeta / f"{m}.fixups.tsv",
+                                 1 << 20)
+    if crudo is not None:
+        try:
+            lineas = crudo.decode("utf-8").split("\n")
+        except UnicodeDecodeError:
+            lineas = []
+        valores = {}
+        for l in lineas:
+            par = re.fullmatch(r"# ([A-Z][A-Z0-9_]*)\t(.+)",
+                               l.rstrip("\r"))
+            if par:
+                valores.setdefault(par.group(1),
+                                   []).append(par.group(2).strip())
+        def unico(clave_, patron):
+            v = valores.get(clave_, [])
+            return v[0] if len(v) == 1 and re.fullmatch(
+                patron, v[0]) else None
+        bid = unico("BUILD_ID", r"[0-9a-fA-F]{32}")
+        texto = unico("TEXT_END", r"0x[0-9a-fA-F]{1,16}")
+        parche = unico("PATCH_OFF", r"-?0x[0-9a-fA-F]{1,16}")
+        trasera = unico("BACK_OFF", r"0x[0-9a-fA-F]{1,16}")
+        trasera_len = unico("BACK_LEN", r"0x[0-9a-fA-F]{1,16}")
+        if bid and texto and parche and parche != "0x0" \
+                and bool(trasera) == bool(trasera_len):
+            cabecera = f"# BUILD_ID\t{bid}"
+            texto_fin = int(texto, 16)
+            parche_off = int(parche, 16)
+            trasera_off = int(trasera, 16) if trasera else None
+            trasera_fin = trasera_off + int(trasera_len, 16) \
+                if trasera else None
+            tablas = {s: _filas_tabla_modulo(carpeta / f"{m}.{s}")
+                      for s in ("gates.tsv", "sites.tsv",
+                                "cuts.tsv", "changed.tsv",
+                                "obs.tsv")}
+            if all(v is not None for v in tablas.values()):
+                coherente = _filas_modulo_validas(
+                    tablas, cabecera, texto_fin, parche_off,
+                    trasera_off, trasera_fin,
+                    (carpeta / f"{m}.orig.bin").stat().st_size
+                    if (carpeta / f"{m}.orig.bin").is_file()
+                    else -1)
+    if len(_CACHE_MODULO) >= 4096:
+        _CACHE_MODULO.clear()
+    _CACHE_MODULO[clave] = coherente
+    return coherente
+
+
+def _filas_modulo_validas(tablas, cabecera, texto_fin,
+                          parche_off, trasera_off, trasera_fin,
+                          tamano_orig):
+    """Cada fila con la forma exacta que patch_nso.py escribe:
+    gates «ret\\tkind\\targ\\torig» con ret en el área de parche
+    (delantera negativa, principal o trasera) y orig en el
+    texto; sites de sitio/W/J/T/S; cuts «off\\tob\\tnb\\tmotivo»
+    con ob/nb hex de igual longitud; obs «off\\toid\\tow\\tmotivo»
+    con ow la palabra original de 8 hex; changed runs dentro
+    del texto cuya suma es orig.bin. Un motivo puede llevar
+    tabuladores: se parte solo en los tres primeros."""
+    def en_texto(v):
+        return v % 4 == 0 and 0 <= v < texto_fin
+    # gates: ret único (cada bloque tiene su ldp) y en parche.
+    rets = set()
+    for fila in tablas["gates.tsv"]:
+        par = re.fullmatch(
+            r"(-?0x[0-9a-f]+)\t(svc|cntpct|cntvct|obs|spin)"
+            r"\t([0-9]+)\t0x([0-9a-f]+)", fila)
+        if not par:
+            return False
+        ret = int(par.group(1), 16)
+        en_parche = parche_off <= ret < 0 if parche_off < 0 \
+            else ret >= parche_off
+        if trasera_off is not None:
+            en_parche = en_parche or trasera_off <= ret < trasera_fin
+        if ret % 4 or not en_parche or ret in rets \
+                or int(par.group(3)) > 0x7fffffff \
+                or not en_texto(int(par.group(4), 16)):
+            return False
+        rets.add(ret)
+    # sites: sitio suelto, ventana W, salto J/T, spin S.
+    for fila in tablas["sites.tsv"]:
+        par = re.fullmatch(
+            r"0x([0-9a-f]+)\t(x18|tpidr_r|tpidr_w|tpidrro_r"
+            r"|svc|cntpct|cntvct|ctr|sp_align)", fila)
+        if par:
+            if not en_texto(int(par.group(1), 16)):
+                return False
+            continue
+        par = re.fullmatch(r"0x([0-9a-f]+)\tW\t0x([0-9a-f]+)",
+                           fila)
+        if par:
+            lo, hi = int(par.group(1), 16), int(par.group(2), 16)
+            if not en_texto(lo) or hi % 4 or not lo < hi <= texto_fin:
+                return False
+            continue
+        par = re.fullmatch(
+            r"0x([0-9a-f]+)\tJ\t0x[0-9a-f]+\t([0-9]+)", fila)
+        if par:
+            if not en_texto(int(par.group(1), 16)) \
+                    or not int(par.group(2)):
+                return False
+            continue
+        par = re.fullmatch(
+            r"0x([0-9a-f]+)\t[TS]\t(0x[0-9a-f]+"
+            r"(?: 0x[0-9a-f]+)*)", fila)
+        if par:
+            if not en_texto(int(par.group(1), 16)) or any(
+                    not en_texto(int(t, 16))
+                    for t in par.group(2).split()):
+                return False
+            continue
+        return False
+    # cuts/obs/changed abren con la cabecera de este build.
+    for nombre in ("cuts.tsv", "obs.tsv", "changed.tsv"):
+        if not tablas[nombre] or tablas[nombre][0] != cabecera:
+            return False
+    for fila in tablas["cuts.tsv"][1:]:
+        campos = fila.split("\t", 3)
+        if len(campos) != 4 \
+                or not re.fullmatch(r"0x[0-9a-f]+", campos[0]) \
+                or not campos[1] or len(campos[1]) % 2 \
+                or len(campos[1]) != len(campos[2]) \
+                or not re.fullmatch(r"[0-9a-fA-F]+", campos[1]) \
+                or not re.fullmatch(r"[0-9a-fA-F]+", campos[2]):
+            return False
+    for fila in tablas["obs.tsv"][1:]:
+        campos = fila.split("\t", 3)
+        if len(campos) != 4 \
+                or not re.fullmatch(r"0x([0-9a-f]+)", campos[0]) \
+                or not en_texto(int(campos[0], 16)) \
+                or not re.fullmatch(r"[0-9]+", campos[1]) \
+                or int(campos[1]) > 0x7fffffff \
+                or not re.fullmatch(r"[0-9a-f]{8}", campos[2]):
+            return False
+    suma = 0
+    for fila in tablas["changed.tsv"][1:]:
+        par = re.fullmatch(r"0x([0-9a-f]+)\t0x([0-9a-f]+)", fila)
+        if not par:
+            return False
+        off, n = int(par.group(1), 16), int(par.group(2), 16)
+        suma += n
+        if not n or off + n > texto_fin or suma > tamano_orig:
+            return False
+    return suma == tamano_orig
+
+
+def _sello_modulo_texto(carpeta, m):
+    """Sello propio de las salidas de un módulo: sha256 y
+    tamaño de cada una, en orden fijo. El formato del original
+    no trae conteo ni huella en gates/sites/cuts/obs, así que
+    truncarlas quitando filas enteras al final (corte limpio en
+    salto de línea al copiar el pack o llenarse el disco)
+    pasaba forma y coherencia y el pack salía «listo» degradado
+    o muriendo al jugar; igual un patched.bin a medias o un
+    orig.bin cambiado a igual tamaño. Como .apple.key/.tools,
+    es un archivo iOS junto al módulo que el host ignora."""
+    lineas = []
+    for s in SALIDAS_MODULO:
+        ruta = carpeta / f"{m}.{s}"
+        sha = _sha256_cacheado(ruta)
+        if sha is None:
+            return None
+        try:
+            tamano = ruta.lstat().st_size
+        except OSError:
+            return None
+        lineas.append(f"{s}\t{sha}\t{tamano}\n")
+    return "".join(lineas)
+
+
+def _sellar_modulo(carpeta, m):
+    texto = _sello_modulo_texto(carpeta, m)
+    if texto is None:
+        raise Error(f"no se pudieron sellar las salidas de {m}: "
+                    "módulo incompleto")
+    escribir_lf(carpeta / f"{m}.apple.tablas", texto)
+
+
+def _sello_modulo_valido(carpeta, m):
+    # Acotado y sin enlace: un sello FIFO/enorme colgaba o se
+    # leía entero, y por enlace casaba con contenido de fuera.
+    # Sin sello (pack de antes de este sello) no hay completo:
+    # reescribir reconvierte una vez y lo deja sellado, en vez
+    # de sellar a ciegas unas tablas que ya podían venir
+    # truncadas limpias de la copia anterior.
+    crudo = _leer_bytes_acotado(carpeta / f"{m}.apple.tablas",
+                                 4096)
+    if crudo is None:
+        return False
+    try:
+        texto = crudo.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    esperado = _sello_modulo_texto(carpeta, m)
+    return esperado is not None and texto == esperado
+
+
+def _digest_salidas(carpeta, nombres):
+    """Digest de contenido de un conjunto de salidas (nombre,
+    tamaño y SHA por archivo, orden fijo); None si alguna falta
+    o no es regular sin enlace. La forma sola no ata el
+    contenido: un .spv truncado en frontera de instrucción tras
+    su FunctionEnd, un .res.json sin un recurso y un
+    .runtime.metal cortado tras el entry point pasaban
+    _spv_valido/_res_valido/_runtime_valido y el reuse/terminar
+    daban la librería por buena degradada (corte limpio al
+    copiar el pack o llenarse el disco, como las tablas de
+    módulo de r40). Un digest por conjunto, no una fila por
+    archivo: miles de shaders no inflan el sello, y si no casa
+    se rehace el conjunto entero en vez de sellar a ciegas la
+    parte que la forma no ve."""
+    huella = hashlib.sha256()
+    for nombre in sorted(nombres):
+        ruta = carpeta / nombre
+        sha = _sha256_cacheado(ruta)
+        if sha is None:
+            return None
+        try:
+            tamano = ruta.lstat().st_size
+        except OSError:
+            return None
+        huella.update(nombre.encode() + b"\0"
+                      + f"{tamano}:{sha}\n".encode())
+    return huella.hexdigest()
+
+
+def _digest_pares_spv(carpeta, claves):
+    """Digest de los pares pedidos y de cualquier otra salida
+    de shader que haya en la librería SPIR-V: un par de una
+    clave ausente/no seleccionada o un .metal/.metallib junto
+    al SPIR-V (la carga alternativa del motor lee fuentes y
+    reflexiones Metal de esta carpeta) viajaba invisible al
+    digest de r41 y el host podía cargar por clave un shader
+    que el sello no cubre. Una variante de caso tampoco se
+    sella (en APFS es el nombre en minúsculas que el host
+    abre): None, y la poda de la etapa la retira al
+    reconstruir en vez de sellarla a ciegas."""
+    nombres = {f"{k}{s}" for k in claves
+               for s in (".spv", ".res.json")}
+    try:
+        entradas = list(carpeta.iterdir())
+    except OSError:
+        return _digest_salidas(carpeta, nombres)
+    for f in entradas:
+        # casefold: una .ſpv/.reſ.json extra es la salida que
+        # el host abre por el nombre con s en APFS; con lower()
+        # viajaba invisible al digest y a la poda.
+        bajo = f.name.casefold()
+        if not bajo.endswith((".spv", ".res.json", ".metal",
+                              ".metallib", ".json")):
+            continue
+        if f.name != bajo:
+            return None
+        nombres.add(f.name)
+    return _digest_salidas(carpeta, nombres)
+
+
+def _digest_salidas_msl(carpeta, claves):
+    """Digest de las salidas Metal en b-<host>: json/runtime
+    de _b y laterales, y cualquier .metal/.metallib con ese
+    nombre (el host carga el metallib antes que la fuente:
+    uno plantado o de otra conversión tiene que romper el
+    digest, no viajar invisible). También las de claves que
+    el mapa ya no pide y con el conjunto pedido vacío: el
+    digest de r41 solo miraba las claves pedidas en
+    minúsculas, así que un <CLAVE>_B.METALLIB (en APFS, el
+    metallib que el host abre) o el de una clave ausente
+    pasaba terminar con el sello intacto. Variante de caso:
+    None, nunca se sella; _borrar_salidas_msl la retira al
+    reconstruir. La imagen b-<host>.img junto a la carpeta
+    también entra: el host la lee como fallback por archivo
+    (un metallib que solo está en la imagen gana a la fuente
+    sellada) y era invisible al digest, así que una plantada
+    o truncada tras el sello viajaba en el pack «listo». La
+    conversión iOS nunca la escribe y la retira al sellar
+    (la carpeta reconvertida es la librería); si aparece
+    después, el digest deja de casar y terminar manda
+    reconstruir, donde se retira. Sin imagen el digest es
+    el de antes, byte a byte."""
+    nombres = []
+    try:
+        entradas = list(carpeta.iterdir())
+    except OSError:
+        # Sin carpeta y sin claves pedidas es el conjunto
+        # vacío sellable (todo ausente permitido); con claves,
+        # falta la librería entera.
+        base = hashlib.sha256(b"").hexdigest() \
+            if not claves else None
+        entradas = None
+    if entradas is not None:
+        for f in entradas:
+            if not re.fullmatch(
+                    r"([0-9a-f]{16})_b[0-9a-z]*\."
+                    r"(json|runtime\.metal|metal|metallib)",
+                    f.name.casefold()):
+                continue
+            if f.name != f.name.casefold():
+                return None
+            nombres.append(f.name)
+        if not nombres:
+            # Vacío solo vale si no se pedía ninguna clave: con
+            # claves pedidas y ni una salida, no hay librería que
+            # sellar (la forma por clave ya lo caza, esto no
+            # finge el digest vacío encima).
+            base = hashlib.sha256(b"").hexdigest() \
+                if not claves else None
+        else:
+            base = _digest_salidas(carpeta, nombres)
+    if base is None or not re.fullmatch(r"b-[0-9a-f]{12}",
+                                        carpeta.name):
+        return base
+    imagen = Path(str(carpeta) + ".img")
+    try:
+        hermanas = list(carpeta.parent.iterdir())
+    except OSError:
+        return base
+    for f in hermanas:
+        if f.name.casefold() == imagen.name.casefold() \
+                and f.name != imagen.name:
+            # Variante de caso de la imagen: en APFS es la
+            # b-<host>.img que el host abre; nunca se sella.
+            return None
+    if not imagen.is_symlink() and not imagen.exists():
+        return base
+    sha = _sha256_cacheado(imagen)
+    if sha is None:
+        return None
+    try:
+        tamano = imagen.lstat().st_size
+    except OSError:
+        return None
+    huella = hashlib.sha256()
+    huella.update(base.encode() + b"\0"
+                  + imagen.name.encode() + b"\0"
+                  + f"{tamano}:{sha}\n".encode())
+    return huella.hexdigest()
+
+
+def _leer_digest_salidas(ruta):
+    """Digest guardado en un sello «salidas\\t<hex>»: None si no
+    hay sello (librería de antes del sello o conversión
+    pendiente), \"\" si hay algo que no es ese sello exacto
+    (truncado, por enlace, enorme: no casa nunca)."""
+    if not ruta.exists() and not ruta.is_symlink():
+        return None
+    crudo = _leer_bytes_acotado(ruta, 4096)
+    if crudo is None:
+        return ""
+    m = re.fullmatch(rb"salidas\t([0-9a-f]{64})\n", crudo)
+    return m.group(1).decode() if m else ""
+
+
+def _modulo_completo(carpeta, m):
+    """Todas las salidas que patch_nso.py siempre escribe y el
+    host lee (gates/changed/orig/sites incluidos), con la
+    forma de r38/r39 y el sello de contenido de arriba: con
+    solo patched+fixups+clave, borrar una hermana dejaba el
+    reuse y el pack «listo» degradados sin que nada lo notara."""
+    try:
+        return all((carpeta / f"{m}.{s}").is_file()
+                   and not (carpeta / f"{m}.{s}").is_symlink()
+                   for s in SALIDAS_MODULO) \
+            and (carpeta / f"{m}.patched.bin").stat().st_size > 0 \
+            and _fixups_valido(carpeta / f"{m}.fixups.tsv") \
+            and _tablas_modulo_coherentes(carpeta, m) \
+            and _sello_modulo_valido(carpeta, m)
+    except OSError:
+        # Borrado entre el is_file y el stat: incompleto,
+        # no traceback en reuse/terminar.
+        return False
+
+
+def _clave_modulo(ruta):
+    """La clave .apple.key de un módulo, acotada: read_text()
+    sin tope de una clave plantada de gigabytes se la comía
+    en RAM en reescribir y en terminar, y por enlace casaba
+    con contenido de fuera del pack."""
+    try:
+        fd = os.open(ruta, os.O_RDONLY
+                     | getattr(os, "O_NONBLOCK", 0)
+                     | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(fd, "rb") as f:
+            datos = os.fstat(f.fileno())
+            if not stat.S_ISREG(datos.st_mode) or datos.st_size > 4096:
+                return None
+            return f.read(4097).decode(
+                "utf-8", "replace").strip()
+    except OSError:
+        return None
+
+
+_DIGEST_CODIGO_CACHE = {}
+
+
+def _digest_codigo_herramientas(herramientas, extra=()):
+    """Huella del código que una etapa ejecuta de tools.zip: la
+    marca y todo el .py de scripts/, packer/ (formats/ incluido),
+    games/*.py y engine/peanuts/{profile,reuse,mods}. Mirar solo
+    packer/*.py de primer nivel dejaba fuera justo los imports de
+    segundo nivel (formats/ssr_*, dump_layout, game.py): cambiar
+    uno reutilizaba módulos/split/librería de la versión anterior
+    si la marca no cambiaba o venía plantada casando la vieja."""
+    herramientas = Path(herramientas)
+    archivos = []
+    for sub in ("scripts", "packer", "apple-tools",
+                "engine/peanuts/profile",
+                "engine/peanuts/reuse", "engine/peanuts/mods"):
+        carpeta = herramientas / sub
+        if carpeta.is_dir() and not carpeta.is_symlink():
+            # No solo *.py en minúsculas: un EVIL.PY, un .so o
+            # un .pyc sin fuente dentro del árbol se ejecuta
+            # igual en APFS/import y cambiarlo no movía el
+            # digest (reuse de la versión anterior).
+            # __pycache__ fuera: su bytecode se regenera entre
+            # etapas y movería el digest sin cambio de código.
+            # Los datos que las herramientas leen también son
+            # entrada de la conversión (r45): packer/
+            # sdk_patches.tsv y engine/peanuts/profile/
+            # mod_memory.tsv cambiaban sin mover el digest y
+            # se reutilizaban módulos/split/librería viejos.
+            archivos += sorted(
+                f for f in _paseo(carpeta)
+                if f.is_file() and not f.is_symlink()
+                and "__pycache__" not in f.parts
+                and f.suffix.casefold() in (".py", ".pyc", ".so",
+                                         ".dylib", ".tsv",
+                                         ".json", ".toml",
+                                         ".metal", ".h",
+                                         ".txt"))
+    # dmsh_pull.metal y las cabeceras de cadena/ABI también son
+    # código que la conversión MSL ejecuta/lee: cambiarlas sin
+    # tocar un .py reutilizaba la librería Metal anterior.
+    for rel in ("apple-tools/dmsh_pull.metal", "nvn/dmsh_abi.h",
+                "engine/apple/gfx/nvn/dmsh_chain.h"):
+        f = herramientas / rel
+        if f.is_file() and not f.is_symlink():
+            archivos.append(f)
+    juegos = herramientas / "games"
+    if juegos.is_dir() and not juegos.is_symlink():
+        # Solo el primer nivel: games/<title> es el kit
+        # mutable del jugador, no código de herramientas.
+        archivos += sorted(
+            f for f in juegos.glob("*")
+            if f.is_file() and not f.is_symlink()
+            and f.suffix.casefold() in (".py", ".pyc", ".so",
+                                     ".dylib", ".tsv",
+                                     ".json", ".toml",
+                                     ".metal", ".h", ".txt"))
+    # dmsh_pull.metal entra por el árbol apple-tools y por la
+    # lista explícita: una sola vez, o su peso en la huella
+    # dependía de por cuántas rutas se le nombrara.
+    archivos = list(dict.fromkeys(archivos))
+    # Clave de caché por stat: terminar pide el digest por módulo
+    # y rehashear todo el árbol cada vez era el coste dominante.
+    clave_cache = []
+    for f in archivos:
+        try:
+            d = f.lstat()
+            clave_cache.append((str(f), d.st_size, d.st_mtime_ns,
+                                d.st_ctime_ns, d.st_ino))
+        except OSError:
+            clave_cache.append((str(f), -1, -1, -1, -1))
+    marca = herramientas.parent / "version.txt"
+    clave = (str(herramientas), tuple(extra),
+             _sha256_regular(marca, 4096) or "sin-version",
+             tuple(clave_cache))
+    if clave in _DIGEST_CODIGO_CACHE:
+        return _DIGEST_CODIGO_CACHE[clave]
+    huella = hashlib.sha256()
+    huella.update(clave[2].encode() + b"\0")
+    for dato in extra:
+        huella.update(str(dato).encode() + b"\0")
+    for f in archivos:
+        # Sin tope de 4 MiB: un .py mayor hasheaba como
+        # «ausente» y cambiarlo no movía el digest (reuse de
+        # módulos/split/librería de la versión anterior). En
+        # streaming y con caché por stat, como el resto.
+        huella.update(f.relative_to(herramientas).as_posix().encode()
+                      + b"\0" + (_sha256_regular(f)
+                                  or "ausente").encode() + b"\0")
+    digest = huella.hexdigest()
+    _DIGEST_CODIGO_CACHE.clear()
+    _DIGEST_CODIGO_CACHE[clave] = digest
+    return digest
+
+
+def _digest_tools_reescribir(ctx):
+    """Versión de tools que convirtió un módulo: la clave solo
+    casa fuente+perfil, así que actualizar patch_nso reutilizaba
+    los .patched.bin de la versión anterior sin reconvertir.
+    Capstone/lz4 también: son binarios del bundle fuera de
+    tools.zip y su cambio no movía ni la marca ni el .py."""
+    import importlib.util
+    extra = []
+    for nombre in ("capstone", "lz4"):
+        try:
+            spec = importlib.util.find_spec(nombre)
+        except (ImportError, ValueError):
+            spec = None
+        if spec is None or not spec.origin:
+            extra.append(f"{nombre}:ausente")
+            continue
+        carpeta = Path(spec.origin).parent
+        piezas = []
+        for f in sorted(_paseo(carpeta)):
+            if f.is_file() and f.suffix.casefold() in (
+                    ".py", ".so", ".dylib"):
+                try:
+                    d = f.stat()
+                    piezas.append(f"{f.name}:{d.st_size}:"
+                                  f"{d.st_mtime_ns}:{d.st_ino}")
+                except OSError:
+                    piezas.append(f"{f.name}:ausente")
+        extra.append(nombre + ":" + ",".join(piezas))
+    # rwspin/zbic/cra viven en el binario de la app, no en
+    # tools.zip ni en capstone/lz4: actualizar la app
+    # reutilizaba los .patched.bin del helper anterior.
+    extra.append("binario:" + _marca_binario_app())
+    return _digest_codigo_herramientas(ctx.herramientas, extra)
+
+def _reescribir_modulo(ctx, src, m, destino, clave, digest_tools,
+                       env_extra=None):
+    """Un módulo a destino/ con su clave apple la última; True si
+    hubo reuse. Lo comparten los módulos del pack y los de cada
+    variante (pack/<variante>/), como rewrite/rewrite_variants."""
     pa = ctx.pack_android
+    clave_f = destino / f"{m}.apple.key"
+    if _clave_modulo(clave_f) == clave and \
+            _clave_modulo(destino / f"{m}.apple.tools") \
+            == digest_tools and _modulo_completo(destino, m):
+        # Un xmod/match de otra conversión sobrevivía al reuse y
+        # el host aplicaba ramas de otro build: fuera, esta
+        # conversión no los produce (sin --xmod nunca hay xmod).
+        for s in SALIDAS_CONDICIONALES:
+            viejo = destino / f"{m}.{s}"
+            if viejo.is_symlink() or viejo.exists():
+                _limpiar_dir(viejo, f"la salida vieja {m}.{s}")
+        return True
+    _limpiar_dir(clave_f, "la clave anterior del módulo")
+    # Y su sello: si la conversión muere, las salidas viejas no
+    # quedan completas con la clave ya retirada.
+    _limpiar_dir(destino / f"{m}.apple.tablas",
+                 "el sello anterior del módulo")
+    etapa_dir = destino / f".rewrite-{m}"
+    _limpiar_dir(etapa_dir, f"la carpeta temporal de {m}")
+    etapa_dir.mkdir(parents=True)
+    env = {"DM_GAME": ctx.g.id, "DM_REWRITE_J": "1"}
+    env.update(env_extra or {})
+    log = destino / f"rewrite_{m}.log"
+    try:
+        rc = pa.run_in_process(
+            ctx.herramientas / "packer" / "patch_nso.py",
+            [str(src), str(etapa_dir), m, "--target", "apple"],
+            env, log)
+        if rc != 0:
+            motivo = _motivo_herramienta(log)
+            raise Error(f"patch_nso.py --target apple falló en {m} "
+                        f"(código {rc})"
+                        + (f": {motivo}" if motivo else
+                           f"; ver rewrite_{m}.log"))
+        sufijos = ("patched.bin", "fixups.tsv", "gates.tsv",
+                   "sites.tsv", "cuts.tsv", "obs.tsv", "changed.tsv",
+                   "orig.bin", "xmod.tsv", "match.tsv")
+        salidas = sorted(etapa_dir.iterdir())
+        for f in salidas:
+            if f.is_symlink() or not f.is_file() \
+                    or (f.name != "build_src.sha256"
+                        and f.name not in {f"{m}.{s}" for s in sufijos}):
+                raise Error(f"patch_nso.py dejó algo que no es salida "
+                            f"de {m} ({f.name}): no se pone en el pack")
+        producidas = {f.name for f in salidas}
+        # Todas las obligatorias tienen que venir de ESTA
+        # conversión: si patch_nso.py dejaba solo patched+fixups
+        # (corte, versión a medias), las hermanas de la conversión
+        # anterior seguían en destino, _modulo_completo pasaba
+        # mezclando dos builds y la clave nueva sellaba la mezcla
+        # como reutilizable.
+        faltan = [s for s in SALIDAS_MODULO
+                  if f"{m}.{s}" not in producidas]
+        if faltan:
+            raise Error(f"patch_nso.py no dejó todas las salidas "
+                        f"de {m} (faltan {', '.join(faltan)}): "
+                        f"módulo incompleto")
+        for f in salidas:
+            os.replace(f, destino / f.name)
+        # La condicional que esta conversión no produjo no puede
+        # quedarse de la anterior: el host lee xmod.tsv si está.
+        for s in SALIDAS_CONDICIONALES:
+            if f"{m}.{s}" not in producidas:
+                viejo = destino / f"{m}.{s}"
+                if viejo.is_symlink() or viejo.exists():
+                    _limpiar_dir(viejo, f"la salida vieja {m}.{s}")
+        etapa_dir.rmdir()
+        # Sello antes de la clave y de darlo por completo: ata
+        # estas salidas exactas (filas enteras incluidas) para
+        # el reuse y terminar de builds siguientes.
+        _sellar_modulo(destino, m)
+        if not _modulo_completo(destino, m):
+            raise Error(f"patch_nso.py no dejó las salidas "
+                        f"completas de {m}: módulo incompleto")
+    except BaseException:
+        # Sin .rewrite-<m> a medias en el pack: un fallo dejaba
+        # las salidas parciales ocupando sitio y, si el módulo
+        # salía del perfil, viajaban en el pack para siempre
+        # (terminar no las podaba). El log queda fuera.
+        shutil.rmtree(etapa_dir, ignore_errors=True)
+        raise
+    escribir_lf(clave_f, clave + "\n")
+    escribir_lf(destino / f"{m}.apple.tools", digest_tools + "\n")
+    return False
+
+
+def _variantes_perfil(pa, perfil):
+    """Una carpeta propia por variante, incluso en APFS sin distinción
+    de mayúsculas. Nunca mezclar una variante con datos del pack."""
+    try:
+        variantes = list(pa.variants(perfil))
+    except Exception as e:
+        raise Error("no se pudieron leer las variantes del perfil: "
+                    + _sanear_motivo(str(e))) from None
+    if len(variantes) > 16:
+        raise Error("el perfil declara demasiadas variantes: "
+                    "no se construye")
+    reservados = {"shaders", "msl", "kit", "scene_res", "ue_ui",
+                  "cheats", "romfs", "aoc"}
+    for variante in variantes:
+        # La forma también se valida: desempaquetar a ciegas
+        # moría con ValueError/AttributeError crudos, y unos
+        # módulos como texto ("main") se recorrían por letras
+        # en reescribir/terminar y la variante salía incompleta
+        # en silencio en vez de parar con motivo.
+        if not isinstance(variante, (list, tuple)) \
+                or len(variante) != 2:
+            raise Error("el perfil declara una variante que no "
+                        "es (nombre, módulos): no se construye")
+        nombre, mods = variante
+        if not isinstance(nombre, str) \
+                or not isinstance(mods, (list, tuple)) \
+                or not mods \
+                or not all(isinstance(m, str) and m for m in mods):
+            raise Error(f"la variante {nombre!r} no declara "
+                        "módulos válidos: no se construye")
+        if not nombre.isalnum() or len(nombre) > 64 \
+                or _clave_ruta(nombre) in reservados:
+            raise Error(f"la variante {nombre!r} no tiene un nombre "
+                        "de carpeta válido y exclusivo")
+        reservados.add(_clave_ruta(nombre))
+    return variantes
+
+
+def _comprobar_binarios_packer():
+    """Binarios del bundle que las etapas necesitan, antes de
+    convertir nada: capstone 5 y lz4 (block y frame: el split
+    exige frame, HAL .cmp issue #78 del original, y solo mirar
+    block dejaba morir encontrar a mitad si su extensión no
+    viajó) y zstd de la stdlib 3.14 (módulo binario en
+    Frameworks/; sin él el split/.nup morían a mitad con el
+    ImportError crudo)."""
     try:
         import capstone
         import lz4.block  # noqa: F401
+        import lz4.frame  # noqa: F401
     except ImportError as e:
         raise Error(f"falta {e.name} en el Python embebido: el reescritor lo necesita") from None
+    try:
+        from compression import zstd  # noqa: F401
+    except ImportError:
+        try:
+            from backports import zstd  # noqa: F401
+        except ImportError:
+            raise Error("falta compression.zstd en el Python "
+                        "embebido: el buscador de shaders lo "
+                        "necesita") from None
     if capstone.cs_version()[0] != 5:
         raise Error(f"Capstone {capstone.__version__}: el reescritor exige Capstone 5")
+
+
+def etapa_reescribir(a):
+    ctx = Contexto(a)
+    huella_entradas = _huella_entradas_actual(ctx.trabajo)
+    pa = ctx.pack_android
+    _comprobar_binarios_packer()
     mods = pa.dump_modules(ctx.g, ctx.exe)
     _revisar_modulos(mods)
     srcs = {m: ctx.exe / m for m in mods}
     if falta := [m for m in mods if not srcs[m].is_file()]:
         raise Error(f"faltan módulos del perfil en el dump: {' '.join(falta)}")
+    # Avisos del original antes de convertir (pack_android main):
+    # un DLC que pide una versión mayor y un módulo cuyo build no
+    # es ninguno del perfil construían en silencio y el juego no
+    # usaba el DLC / no aplicaba los cortes por build.
+    for tid, ruta_dlc in sorted(ctx.dlc.items()):
+        try:
+            necesita = ctx.pack_dump.dlc_required_version(ruta_dlc)
+        except Exception:
+            necesita = 0
+        if necesita > ctx.ver:
+            texto = (f"el DLC {tid:016X} pide la versión {necesita} "
+                     f"del juego y este pack es la {ctx.ver}: el "
+                     "juego puede no usarlo")
+            print(f"[RED] {texto}", flush=True)
+            progreso(0, 1, texto)
+    ids = {m: _build_id_fuente(srcs[m]) for m in mods}
+    try:
+        sin_registrar = pa.unregistered(ctx.g, ids)
+    except Exception:
+        sin_registrar = {}
+    for m, conocidos in sin_registrar.items():
+        texto = (f"{m} (build {ids[m]}) no es ninguno de los "
+                 f"builds del perfil ({', '.join(conocidos)}): los "
+                 "cortes por build no se aplican")
+        print(f"[RED] {texto}", flush=True)
+        progreso(0, 1, texto)
+    # Guest Vulkan (Hades): solo vale el main que nombra el
+    # perfil; el original para ANTES de convertir y aquí se
+    # construía entero un pack que no puede dibujar.
+    filas_guest = ctx.g.values("guest_vulkan")
+    if filas_guest:
+        if len(filas_guest) != 1 or len(filas_guest[0]) != 1 \
+                or not filas_guest[0][0]:
+            raise Error("el perfil declara guest_vulkan sin nombrar "
+                        "un solo build de main: no se construye")
+        quiero = filas_guest[0][0]
+        if ids.get("main") != quiero:
+            vers = [f"{b.get('display', v)} ({v})"
+                    for v, b in ctx.g.builds().items()
+                    if b.get("main") == quiero]
+            raise Error(
+                f"{ctx.g.get('name', 'este juego')} dibuja con sus "
+                "propios shaders Vulkan y solo vale la versión "
+                + (" o ".join(vers) or f"de main {quiero}")
+                + f"; el main de este dump es "
+                  f"{ids.get('main') or 'ninguno'}: construye con "
+                  "esa versión")
     if zb := [m for m in mods if pa.nso_zbic(srcs[m])]:
         sys.path.insert(0, str(ctx.herramientas / "packer"))
         import nso
@@ -1209,126 +6079,428 @@ def etapa_reescribir(a):
             raise Error(f"{' '.join(zb)}: ZBIC y no hay decodificador enlazado (zbic)")
     # NROs que el juego carga en runtime, como pack_android.
     nros = pa.collect_nros(ctx.exe, ctx.romfs, ctx.trabajo, in_process=True)
+    if choque := sorted(set(srcs) & set(nros)):
+        raise Error(f"un NRO se llama como un módulo del juego "
+                    f"({' '.join(choque)}): no se convierte a ciegas")
     todos = srcs | nros
+    _revisar_modulos(list(todos))
     ctx.pack.mkdir(parents=True, exist_ok=True)
-    claves = {}
-    for m, src in todos.items():
-        claves[m] = pa.rewrite_key(src, ctx.g)
+    _limpiar_dir(ctx.pack / "pack.tsv", "la marca del pack anterior")
+    claves = {m: _clave_apple(pa, src, ctx.g)
+              for m, src in todos.items()}
+    digest_tools = _digest_tools_reescribir(ctx)
     hechos = 0
     for m, src in todos.items():
-        clave_f = ctx.pack / f"{m}.apple.key"
-        parcheado = ctx.pack / f"{m}.patched.bin"
-        if clave_f.is_file() and clave_f.read_text().strip() == claves[m] and \
-                parcheado.is_file() and parcheado.stat().st_size > 0:
-            hechos += 1
-            progreso(hechos, len(todos), f"{m} ya convertido (reuse)")
-            continue
-        clave_f.unlink(missing_ok=True)
-        etapa_dir = ctx.pack / f".rewrite-{m}"
-        shutil.rmtree(etapa_dir, ignore_errors=True)
-        etapa_dir.mkdir(parents=True)
         progreso(hechos, len(todos), f"convirtiendo {m} para Apple")
-        rc = pa.run_in_process(
-            ctx.herramientas / "packer" / "patch_nso.py",
-            [str(src), str(etapa_dir), m, "--target", "apple"],
-            {"DM_GAME": ctx.g.id, "DM_REWRITE_J": "1"},
-            ctx.pack / f"rewrite_{m}.log")
-        if rc != 0:
-            raise Error(f"patch_nso.py --target apple falló en {m} (código {rc}); "
-                        f"ver rewrite_{m}.log")
-        for f in etapa_dir.iterdir():
-            if f.is_symlink():
-                raise Error(f"patch_nso.py dejó un enlace ({f.name}) "
-                            "en vez de un módulo: no se pone en el pack")
-            if f.is_file():
-                os.replace(f, ctx.pack / f.name)
-        etapa_dir.rmdir()
-        # La clave va la última: un módulo sin clave está sin terminar.
-        escribir_lf(clave_f, claves[m] + "\n")
+        reuse = _reescribir_modulo(ctx, src, m, ctx.pack, claves[m],
+                                   digest_tools)
         hechos += 1
-        progreso(hechos, len(todos), f"{m} convertido")
-    if nros:
-        pa.place_nros(pa.nro_manifest(ctx.trabajo, nros), ctx.pack)
+        progreso(hechos, len(todos),
+                 f"{m} ya convertido (reuse)" if reuse
+                 else f"{m} convertido")
+    # Variantes (rewrite_variants del original): cada módulo de
+    # la fila variant se convierte otra vez con DM_PATCH_VARIANT
+    # en pack/<variante>/; sin esto la variante nunca existía y
+    # terminar solo podía prometer una carpeta que nadie hizo.
+    variantes = _variantes_perfil(pa, ctx.g)
+    for nombre_var, mods_var in variantes:
+        _revisar_modulos(mods_var)
+        if falta_var := [m for m in mods_var if m not in srcs]:
+            raise Error(f"la variante {nombre_var} nombra módulos "
+                        f"que el perfil no tiene: "
+                        f"{' '.join(falta_var)}")
+        carpeta_var = ctx.pack / nombre_var
+        if carpeta_var.is_symlink() or (
+                carpeta_var.exists() and not carpeta_var.is_dir()):
+            _limpiar_dir(carpeta_var,
+                         f"la carpeta de la variante {nombre_var}")
+        carpeta_var.mkdir(parents=True, exist_ok=True)
+        for m in mods_var:
+            progreso(hechos, len(todos),
+                     f"convirtiendo {m} ({nombre_var}) para Apple")
+            _reescribir_modulo(
+                ctx, srcs[m], m, carpeta_var,
+                f"{claves[m]} variant={nombre_var}", digest_tools,
+                {"DM_PATCH_VARIANT": nombre_var})
+    manifiesto_nro = pa.nro_manifest(ctx.trabajo, nros)
+    if manifiesto_nro is not None:
+        pa.place_nros(manifiesto_nro, ctx.pack)
+    else:
+        pa.place_nros(None, ctx.pack)
+    if _huella_entradas_actual(ctx.trabajo) != huella_entradas:
+        raise Error("los archivos del juego cambiaron durante "
+                    "la construcción: vuelve a construir")
     escribir_lf(ctx.trabajo / "reescrito.tsv",
-                "".join(f"{m}\t{claves[m]}\n" for m in todos))
+                f"entradas\t{huella_entradas}\n"
+                + "".join(f"{m}\t{claves[m]}\n" for m in todos))
     return 0
 
 
 # ------------------------------------------------------------- encontrar
 
+def _pkg_completo(pkg, mapa):
+    """El paquete del split con todos los .bin que el mapa del
+    perfil nombra, no vacíos y sin enlaces. Con solo «pkg no
+    vacío + tablas + marca», borrar un paquete tras el split
+    reutilizaba el split a medias y shaders moría (o marcaba
+    ausentes) sin que encontrar lo rehíciera nunca."""
+    if not pkg.is_dir() or pkg.is_symlink():
+        return False
+    paquetes = set()
+    if mapa.is_file():
+        try:
+            for linea in _lineas_archivo(mapa):
+                c = linea.rstrip("\n").split("\t")
+                if len(c) > 4 and c[0].lower().endswith(".bin"):
+                    paquetes.add(c[0])
+        except Error:
+            return False
+    if not paquetes:
+        return any(f.is_file() and not f.is_symlink()
+                   and f.stat().st_size > 0
+                   for f in pkg.glob("*.bin"))
+    return all((pkg / nombre).is_file()
+               and not (pkg / nombre).is_symlink()
+               and (pkg / nombre).stat().st_size > 0
+               for nombre in paquetes
+               if "/" not in nombre and ".." not in nombre) \
+        and len(paquetes) == len([n for n in paquetes
+                                  if "/" not in n and ".." not in n])
+
+
+def _tablas_split_coherentes(trabajo, perfil_dir, table_path):
+    """Las tablas del split no están truncadas a vacío cuando el
+    perfil trae la suya con filas: borrar/truncar shader_pairs
+    o shader_facts tras el split reutilizaba el split y los
+    pixel emparejados/los hechos se perdían sin rehacerlo."""
+    for nombre in ("shader_facts.tsv", "shader_pairs.tsv",
+                   "pso_pairs.tsv"):
+        perfil = table_path(perfil_dir, nombre)
+        split = trabajo / "shaders" / nombre
+        if perfil.is_file() and perfil.stat().st_size > 0 \
+                and (not split.is_file()
+                     or split.stat().st_size == 0):
+            return False
+    return True
+
+
+def _huella_tablas_perfil(ctx):
+    """Huella de todas las tablas .tsv del perfil (y patches.py):
+    la lista cerrada dejaba fuera shader_facts/gl_capture/
+    vk_delta/bf_want/geo_mesh…, y un kit que solo cambiaba una de
+    esas reutilizaba el split y la librería anteriores."""
+    huella = hashlib.sha256()
+    carpeta = ctx.g.dir
+    nombres = set()
+    if carpeta.is_dir() and not carpeta.is_symlink():
+        # Recursivo: profile/speedfix/x.tsv de un .pnk se
+        # coloca en subcarpeta y cambiar solo esa tabla
+        # reutilizaba split y librería anteriores.
+        # _paseo iterativo, no os.walk: un perfil plantado de
+        # miles de niveles moría con RecursionError aqui, el
+        # último walk recursivo que quedaba en el packer.
+        for f in _paseo(carpeta):
+            if f.is_file() and not f.is_symlink() \
+                    and f.name.casefold().endswith(".tsv"):
+                nombres.add(f.relative_to(carpeta).as_posix())
+            if len(nombres) > 65536:
+                # Cortar el conjunto en silencio dejaba tablas
+                # fuera del sello: cambiar una de ellas reusaba
+                # split/librería de otro perfil.
+                raise Error("el perfil trae demasiadas tablas: "
+                            "no se sella a medias")
+    nombres |= {"game.tsv", "shader_map.tsv", "patches.py"}
+    for nombre in sorted(nombres):
+        tabla = ctx.game.table_path(carpeta, nombre) \
+            if nombre != "patches.py" and "/" not in nombre \
+            else carpeta / nombre
+        # Siempre por contenido, también la tabla grande: por
+        # stat, el shader_map real de 24,5 MB de
+        # 0100AD80208A8000 nunca casaba entre etapas, porque
+        # Contexto recopía el kit sobre games/<title> en cada
+        # etapa y inode/mtime/ctime de la copia cambian con el
+        # mismo contenido (terminar rechazaba siempre la
+        # librería de ese juego). La caché por stat evita
+        # rehashear dentro de la etapa; entre etapas es una
+        # lectura de la tabla, acotada por el tope del kit.
+        sello = _sha256_cacheado(tabla) or "ausente"
+        huella.update(nombre.encode() + b"\0" + sello.encode()
+                      + b"\0")
+    return huella.hexdigest()
+
+
+def _marca_split(trabajo, huella):
+    """La marca del split con el sello de sus salidas: la
+    huella sola decía de qué inputs salió, pero una tabla o
+    un .bin truncados tras el split (no vacíos) se
+    reutilizaban igual y los pares/shaders se perdían o la
+    etapa de shaders moría sin rehacer el split. Stat por
+    salida, sin leer gigabytes de paquete."""
+    rutas = [(f"shaders/{t}", trabajo / "shaders" / t)
+             for t in ("shader_map.tsv", "shader_facts.tsv",
+                       "shader_pairs.tsv", "pso_pairs.tsv")]
+    pkg = trabajo / "shaders" / "pkg"
+    if pkg.is_symlink() or not pkg.is_dir():
+        return None
+    rutas += [(f"shaders/pkg/{f.relative_to(pkg).as_posix()}", f)
+              for f in _paseo(pkg)]
+    # Digest de las salidas, no una línea por archivo: con un
+    # paquete de miles de .bin la marca pasaba del tope de
+    # 1 MB de _lineas_registro y el reuse del split no casaba
+    # nunca (split entero rehecho en cada build). La marca
+    # vieja no casa y el split se rehace una vez.
+    salidas = hashlib.sha256()
+    for nombre, ruta in rutas:
+        try:
+            if ruta.is_symlink():
+                return None
+            datos = ruta.lstat()
+        except OSError:
+            return None
+        # NUL de encuadre (r51), como _huella_entradas.
+        salidas.update(
+            f"{nombre}\0{datos.st_size}:{datos.st_mtime_ns}:"
+            f"{datos.st_ctime_ns}:{datos.st_ino}\0".encode())
+    return f"{huella}\nsalidas\t{salidas.hexdigest()}\n"
+
+
+def _marca_split_valida(ruta, trabajo, huella):
+    esperada = _marca_split(trabajo, huella)
+    if esperada is None:
+        return False
+    try:
+        lineas = _lineas_registro(ruta)
+    except Error:
+        return False
+    while lineas and not lineas[-1]:
+        lineas.pop()
+    return lineas == esperada.rstrip("\n").split("\n")
+
+
+def _salidas_split_validas(tmp, tablas):
+    """Lo que el split dejó, antes de sustituir el paquete
+    anterior: un pkg/tabla por enlace se instalaba y la marca
+    lo rechazaba ya con el anterior borrado."""
+    # El interior de pkg también: un .bin por enlace se instalaba
+    # y la marca lo rechazaba ya con el anterior borrado.
+    return not (tmp / "pkg").is_symlink() \
+        and (tmp / "pkg").is_dir() \
+        and all(not f.is_symlink()
+                and (f.is_dir() or f.is_file())
+                for f in _paseo(tmp / "pkg")) \
+        and all(not (tmp / t).is_symlink() and (tmp / t).is_file()
+                for t in tablas)
+
+
+def _sello_dump_split(trabajo, juego, exe, romfs, dlc):
+    """Sello de los inputs del split sin stat volátil de lo
+    derivado: el backend reextrae el directo (y reescribe el
+    .nup) en cada build, así que sellar juego/exe/romfs por
+    inode/mtime/ctime hacía que la marca del split no casara
+    nunca entre builds y el split se rehiciera entero siempre.
+    Lo derivado se sella por las entradas fuente (stat del
+    archivo del jugador, estable), el manifiesto directo por
+    contenido y nombres/tamaños del exefs; el dump del jugador
+    (carpeta/.nup suyo) sí por stat, que es su fuente."""
+    huella = hashlib.sha256()
+    juego = Path(juego)
+    importado = Path(trabajo) / "importado"
+    derivado = str(juego).startswith(str(importado) + "/")
+    # Encuadre con NUL en todo el sello (r51): nombres y
+    # rutas con tabulador/salto incrustaban la línea de
+    # otro archivo y el sello casaba con otro dump, como
+    # en _huella_entradas.
+    if derivado:
+        huella.update(b"derivado\0")
+        huella.update(_huella_entradas_actual(trabajo).encode()
+                      + b"\0")
+        manifiesto = juego / "nsp-direct.tsv"
+        huella.update((_sha256_cacheado(manifiesto)
+                       or "sin-manifiesto").encode() + b"\0")
+        try:
+            if juego.is_file():
+                huella.update(f"nup\0{juego.stat().st_size}\0"
+                              .encode())
+        except OSError:
+            pass
+        for raiz in (exe, romfs,
+                     *(dlc[tid] for tid in sorted(dlc))):
+            candidatos = [raiz] if raiz.is_file() else _paseo(raiz) \
+                if raiz.is_dir() else []
+            for f in candidatos:
+                try:
+                    huella.update(
+                        f"{f.name}\0{f.stat().st_size}\0".encode())
+                except OSError:
+                    huella.update(f"{f.name}\0ausente\0".encode())
+        return huella.hexdigest()
+    try:
+        datos = juego.stat()
+        huella.update(f"juego\0{datos.st_size}:{datos.st_mtime_ns}:"
+                      f"{datos.st_ctime_ns}:{datos.st_ino}\0".encode())
+    except OSError:
+        pass
+    aplicadas = Path(trabajo) / "entradas-aplicadas.tsv"
+    huella.update((_sha256_regular(aplicadas, 1 << 20)
+                   or "sin-aplicadas").encode() + b"\0")
+    for raiz in (exe, romfs, *(dlc[tid] for tid in sorted(dlc))):
+        candidatos = [raiz] if raiz.is_file() else _paseo(raiz) \
+            if raiz.is_dir() else []
+        for f in candidatos:
+            try:
+                datos = f.stat()
+                huella.update(f"{f}\0{datos.st_size}:"
+                              f"{datos.st_mtime_ns}:"
+                              f"{datos.st_ctime_ns}:{datos.st_ino}\0"
+                              .encode())
+            except OSError:
+                huella.update(f"{f}\0ausente\0".encode())
+    return huella.hexdigest()
+
+
 def etapa_encontrar(a):
     ctx = Contexto(a)
+    _exigir_entradas_estables(ctx.trabajo)
     pa = ctx.pack_android
+    # Antes del split, no solo antes del swap: con shaders/ por
+    # enlace, pkg.tmp se limpiaba/creaba y el split escribía
+    # fuera de trabajo aunque luego se rechazara el swap.
+    if (ctx.trabajo / "shaders").is_symlink() or (
+            (ctx.trabajo / "shaders").exists()
+            and not (ctx.trabajo / "shaders").is_dir()):
+        raise Error("la carpeta de shaders no es una carpeta de "
+                    "trabajo: vuelve a construir")
     pkg = ctx.trabajo / "shaders" / "pkg"
     # Reuse solo si el split se hizo de este dump/versión/DLC y con
     # este perfil: antes cualquier pkg viejo valía, y un kit nuevo
     # o una actualización nueva reutilizaban el split anterior.
     huella = hashlib.sha256()
-    huella.update(f"{ctx.juego}\t{ctx.ver}\t{sorted(ctx.dlc)}\n".encode())
-    # Y el estado de los archivos del dump: sustituir el juego en
-    # la misma ruta y versión (otro volcado, DLC cambiado) dejaba
-    # el split anterior como reuse porque la huella solo nombraba
-    # rutas. Stat por archivo, sin leer gigabytes de RomFS.
-    for raiz in (ctx.exe, ctx.romfs):
-        candidatos = [raiz] if raiz.is_file() else sorted(raiz.rglob("*")) \
-            if raiz.is_dir() else []
-        for f in candidatos:
-            try:
-                datos = f.stat()
-                huella.update(f"{f}\t{datos.st_size}:{datos.st_mtime_ns}:"
-                              f"{datos.st_ctime_ns}:{datos.st_ino}\n".encode())
-            except OSError:
-                huella.update(f"{f}\tausente\n".encode())
-    for nombre in ("game.tsv", "shader_map.tsv", "shader_files.tsv"):
-        tabla = ctx.game.table_path(ctx.g.dir, nombre)
-        if tabla.is_file():
-            huella.update(nombre.encode() + tabla.read_bytes())
+    # NUL de encuadre (r51): la ruta del juego con
+    # tabulador/salto incrustaba versión/DLC ajenos.
+    huella.update(f"{ctx.juego}\0{ctx.ver}\0{sorted(ctx.dlc)}\0"
+                  .encode())
+    # La versión de tools y el propio split: tras actualizar la app,
+    # el split anterior se reutilizaba aunque shader_split cambiara.
+    # Todo el código, no solo shader_split.py: el split importa
+    # formats/ssr_* y pack_dump/game, y cambiar uno de esos sin
+    # mover la marca reutilizaba el split anterior.
+    huella.update(_digest_codigo_herramientas(
+        ctx.herramientas).encode() + b"\0")
+    # El split lee el dump con helpers del binario (zbic):
+    # actualizar la app reutilizaba el split anterior.
+    huella.update(_marca_binario_app().encode() + b"\0")
+    # El dump entra por _sello_dump_split: sustituir el juego
+    # en la misma ruta y versión reutilizaba el split anterior
+    # si solo se nombraban rutas, pero sellar por stat el
+    # directo/.nup derivado (reextraído/reecrito en cada build)
+    # hacía que la marca no casara nunca entre builds.
+    huella.update(_sello_dump_split(
+        ctx.trabajo, ctx.juego, ctx.exe, ctx.romfs,
+        ctx.dlc).encode() + b"\0")
+    # Todo lo del perfil que el split lee, no solo el mapa: un kit
+    # que solo cambiaba una tabla reutilizaba el split anterior
+    # como si nada hubiera cambiado.
+    huella.update(_huella_tablas_perfil(ctx).encode())
     marca = ctx.trabajo / "shaders" / "pkg-origen.tsv"
-    if pkg.is_dir() and any(pkg.iterdir()) and marca.is_file() \
-            and marca.read_text(encoding="utf-8").strip() == huella.hexdigest():
-        progreso(1, 1, "shaders ya encontrados (reuse)")
-        return 0
-    tmp = ctx.trabajo / "shaders" / "pkg.tmp"
-    shutil.rmtree(tmp, ignore_errors=True)
-    tmp.mkdir(parents=True)
-    nros = pa.collected_nros(ctx.trabajo)
-    env = {"DM_GAME": ctx.g.id, "DM_SPLIT_TARGETED": "1", "DM_SPLIT_DIRECT": "1",
-           "DM_SPLIT_J": "1"}
-    if nros:
-        env["DM_NRO_DIR"] = str(nros)
+    tablas = ("shader_map.tsv", "shader_facts.tsv",
+              "shader_pairs.tsv", "pso_pairs.tsv")
+    mapa_perfil = ctx.game.table_path(ctx.g.dir, "shader_map.tsv")
+    if _pkg_completo(pkg, mapa_perfil) \
+            and all((ctx.trabajo / "shaders" / t).is_file()
+                    and not (ctx.trabajo / "shaders" / t).is_symlink()
+                    for t in tablas) \
+            and (ctx.trabajo / "shaders" / "shader_map.tsv").stat().st_size > 0 \
+            and _tablas_split_coherentes(ctx.trabajo, ctx.g.dir,
+                                         ctx.game.table_path) \
+            and _marca_split_valida(marca, ctx.trabajo,
+                                    huella.hexdigest()):
+        # El mapa del split más los ausentes marcados son el mapa
+        # del perfil: sin _absent.tsv (borrado/truncado tras el
+        # split) shaders moría buscando un ausente y encontrar
+        # reutilizaba el split a medias para siempre.
+        if mapa_perfil.is_file():
+            quiero = pa.map_keys(mapa_perfil)
+            tengo = pa.map_keys(ctx.trabajo / "shaders"
+                                / "shader_map.tsv")
+            ausentes = _claves_ausentes(pkg / "_absent.tsv", quiero)
+            if tengo | ausentes != quiero or tengo & ausentes:
+                pass    # a rehacer el split, abajo
+            else:
+                progreso(1, 1, "shaders ya encontrados (reuse)")
+                return 0
+        else:
+            progreso(1, 1, "shaders ya encontrados (reuse)")
+            return 0
     aoc = pa.indexed_aoc(ctx.dlc, ctx.app)
-    args = [str(ctx.romfs), str(ctx.exe / "main"), str(tmp / "pkg"),
-            str(tmp / "shader_map.tsv"), str(tmp / "shader_facts.tsv"),
-            str(tmp / "shader_pairs.tsv"), str(tmp / "pso_pairs.tsv")]
-    if aoc:
-        args.append(pa.AOC_SEP.join(f"{i}={p}" for i, p in aoc))
-    progreso(0, 1, "buscando los shaders en el RomFS")
-    rc = pa.run_in_process(ctx.herramientas / "packer" / "shader_split.py",
-                           args, env, ctx.trabajo / "split.log")
-    if rc != 0:
-        raise Error(f"shader_split.py falló (código {rc}); ver split.log")
-    # El split debe contener todos los shaders del mapa del perfil
-    # (salvo los de otra versión registrada), como split_shaders.
-    if ctx.game.table_path(ctx.g.dir, "shader_map.tsv").is_file():
-        quiero = pa.map_keys(ctx.game.table_path(ctx.g.dir, "shader_map.tsv"))
-        tengo = pa.map_keys(tmp / "shader_map.tsv")
-        if not tengo and not pa.no_nvn_shaders(ctx.g):
-            raise Error("no se encontró ningún shader: el dump no es de este juego o está incompleto")
-        faltan = sorted(quiero - tengo)
-        duros = sorted(set(faltan) - pa.may_lack(ctx.g, ctx.ver,
-                                                 pa.other_version_keys(ctx.g, ctx.ver)))
-        if duros:
-            raise Error(f"faltan {len(duros)} shaders del perfil en el dump "
-                        f"(primero {duros[0]}): otra versión o dump incompleto")
-        if faltan:
-            escribir_lf(tmp / "pkg" / "_absent.tsv",
-                        "".join(k + "\n" for k in faltan))
-    shutil.rmtree(pkg, ignore_errors=True)
+    if any(pa.AOC_SEP in str(p) or "\n" in str(p) for _, p in aoc):
+        raise Error("la ruta de un DLC lleva un carácter de control: "
+                    "renombra su carpeta y vuelve a construir")
+    tmp = ctx.trabajo / "shaders" / "pkg.tmp"
+    _limpiar_dir(tmp, "la carpeta temporal del split")
+    tmp.mkdir(parents=True)
+    try:
+        nros = pa.collected_nros(ctx.trabajo)
+        env = {"DM_GAME": ctx.g.id, "DM_SPLIT_TARGETED": "1",
+               "DM_SPLIT_DIRECT": "1", "DM_SPLIT_J": "1"}
+        if nros:
+            env["DM_NRO_DIR"] = str(nros)
+        args = [str(ctx.romfs), str(ctx.exe / "main"), str(tmp / "pkg"),
+                str(tmp / "shader_map.tsv"),
+                str(tmp / "shader_facts.tsv"),
+                str(tmp / "shader_pairs.tsv"),
+                str(tmp / "pso_pairs.tsv")]
+        if aoc:
+            args.append(pa.AOC_SEP.join(f"{i}={p}" for i, p in aoc))
+        progreso(0, 1, "buscando los shaders en el RomFS")
+        rc = pa.run_in_process(
+            ctx.herramientas / "packer" / "shader_split.py",
+            args, env, ctx.trabajo / "split.log")
+        if rc != 0:
+            motivo = _motivo_herramienta(ctx.trabajo / "split.log")
+            raise Error(f"shader_split.py falló (código {rc})"
+                        + (f": {motivo}" if motivo
+                           else "; ver split.log"))
+        # El split debe contener todos los shaders del mapa del
+        # perfil (salvo los de otra versión registrada), como
+        # split_shaders.
+        if not _salidas_split_validas(tmp, tablas):
+            raise Error("el split dejó una salida por un enlace o "
+                        "incompleta: vuelve a construir")
+        if ctx.game.table_path(ctx.g.dir, "shader_map.tsv").is_file():
+            quiero = pa.map_keys(
+                ctx.game.table_path(ctx.g.dir, "shader_map.tsv"))
+            tengo = pa.map_keys(tmp / "shader_map.tsv")
+            if not tengo and not pa.no_nvn_shaders(ctx.g):
+                raise Error("no se encontró ningún shader: el dump no es de este juego o está incompleto")
+            faltan = sorted(quiero - tengo)
+            duros = sorted(set(faltan) - pa.may_lack(
+                ctx.g, ctx.ver,
+                pa.other_version_keys(ctx.g, ctx.ver)))
+            if duros:
+                raise Error(f"faltan {len(duros)} shaders del perfil en el dump "
+                            f"(primero {duros[0]}): otra versión o dump incompleto")
+            if faltan:
+                escribir_lf(tmp / "pkg" / "_absent.tsv",
+                            "".join(k + "\n" for k in faltan))
+        if (ctx.trabajo / "shaders").is_symlink() \
+                or not _salidas_split_validas(tmp, tablas):
+            raise Error("el split dejó una salida por un enlace o "
+                        "incompleta: vuelve a construir")
+    except BaseException:
+        # Sin pkg.tmp a medias ocupando el disco que el
+        # siguiente intento necesita (el log queda fuera).
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
+    _limpiar_dir(pkg, "el paquete de shaders anterior")
     (tmp / "pkg").rename(pkg)
     for f in list(tmp.iterdir()):
         os.replace(f, pkg.parent / f.name)
     tmp.rmdir()
-    escribir_lf(marca, huella.hexdigest() + "\n")
+    marca_texto = _marca_split(ctx.trabajo, huella.hexdigest())
+    if marca_texto is None:
+        raise Error("el split dejó una salida por un enlace o "
+                    "incompleta: vuelve a construir")
+    escribir_lf(marca, marca_texto)
     progreso(1, 1, "shaders encontrados")
     return 0
 
@@ -1354,8 +6526,12 @@ def _skey(ctx):
     """skey(ctl, code) de shader_split.py, tomado por nombre como
     vk_android_build.borrow_key (una sola copia de la clave)."""
     import ast
-    fuente = (ctx.herramientas / "packer" / "shader_split.py").read_text(encoding="utf-8")
-    arbol = ast.parse(fuente)
+    fuente = _leer_fuente(ctx.herramientas / "packer" / "shader_split.py")
+    try:
+        arbol = ast.parse(fuente)
+    except (SyntaxError, RecursionError, ValueError):
+        raise Error("shader_split.py no se puede leer: no se "
+                    "puede verificar el paquete") from None
     nombres = ("nvn2_ctl", "ctl_len", "key_ctl", "skey")
     fns = [n for n in arbol.body
            if isinstance(n, ast.FunctionDef) and n.name in nombres]
@@ -1363,10 +6539,22 @@ def _skey(ctx):
               and any(isinstance(t, ast.Name)
                       and t.id in ("NVN2_KEY_CTL", "CTL_MAGIC")
                       for t in n.targets)]
-    if len(fns) != len(nombres):
+    # Nombres exactos, no solo el conteo: duplicar skey y
+    # omitir ctl_len pasaba el conteo y moría después con
+    # NameError crudo al verificar el primer registro.
+    if sorted(n.name for n in fns) != sorted(nombres):
         raise Error("shader_split.py ya no define skey: no se puede verificar el paquete")
-    salto = tuple(int(x, 0) for x in
-                  ctx.g.get("shader_key_skip", "0+0").split("+"))
+    try:
+        crudo_salto = ctx.g.get("shader_key_skip", "0+0")
+        if not isinstance(crudo_salto, str):
+            raise ValueError
+        salto = tuple(int(x, 0) for x in crudo_salto.split("+"))
+        if len(salto) != 2 or min(salto) < 0 \
+                or max(salto) > (1 << 20):
+            raise ValueError
+    except ValueError:
+        raise Error("el perfil declara un shader_key_skip que no "
+                    "es «a+b»: no se puede verificar el paquete") from None
     ns = {"struct": struct, "hashlib": hashlib, "KEY_SKIP": salto}
     exec(compile(ast.Module(body=consts + fns, type_ignores=[]),
                  "shader_split.py", "exec"), ns)
@@ -1383,21 +6571,2031 @@ def _clave_registro(rec, skey):
     return skey(rec[0x38 + cl:0x38 + cl + tl], rec[0x38:0x38 + cl])
 
 
+def _spv_valido(ruta, etapa=None):
+    """SPIR-V entero, no solo la cabecera: un .spv truncado justo
+    tras los 20 bytes de cabecera contaba como traducido. Se
+    recorre el flujo de instrucciones (wordcount/opcode) hasta el
+    EOF exacto y se exigen OpMemoryModel y OpEntryPoint, con el
+    modelo de ejecución de esta etapa: un vertex en el sitio de
+    un pixel (lote cruzado) contaba como par válido y el host lo
+    rechazaba al jugar."""
+    try:
+        # Por descriptor acotado: lstat+open por nombre dejaba
+        # sustituir el .spv por un enlace/FIFO entre medias.
+        crudo = _leer_bytes_acotado(ruta, 64 << 20)
+        if crudo is None:
+            return False
+        tamano = len(crudo)
+        if tamano < 24 or tamano % 4:
+            return False
+        magia, version, _gen, bound, esquema = \
+            struct.unpack_from("<5I", crudo, 0)
+        # Bound con techo SPIR-V (ids < 0x400000): un bound
+        # astronómico plantado pasaba y el host reservaba por él.
+        if magia != 0x07230203 or not 0 < bound <= 0x400000 \
+                or esquema != 0 \
+                or not 0x00010000 <= version <= 0x000106FF:
+            return False
+        memoria = entrada = funcion = fin_funcion = False
+        entrada_id = None
+        funciones = set()
+        dentro_funcion = False
+        modelos = {"vs": {0}, "hs": {1}, "ds": {2}, "gs": {3},
+                   "ps": {4}, "cs": {5}, "ts": {5267, 5364},
+                   "ms": {5268, 5365}}
+        desplazamiento = 20
+        while desplazamiento < tamano:
+            instruccion, = struct.unpack_from(
+                "<I", crudo, desplazamiento)
+            palabras, opcode = instruccion >> 16, instruccion & 0xFFFF
+            if not palabras \
+                    or desplazamiento + palabras * 4 > tamano:
+                return False
+            operandos = crudo[desplazamiento + 4:
+                              desplazamiento + palabras * 4]
+            if opcode in (14, 15):
+                valores = struct.unpack(
+                    f"<{palabras - 1}I", operandos) \
+                    if palabras > 1 else ()
+                if opcode == 14:    # OpMemoryModel
+                    if len(valores) != 2 or valores[0] > 2 \
+                            or valores[1] > 3 or funcion \
+                            or memoria:
+                        return False
+                    memoria = True
+                else:               # OpEntryPoint
+                    if len(valores) < 3 or funcion or entrada \
+                            or not 0 < valores[1] < bound \
+                            or (etapa in modelos
+                                and valores[0] not in modelos[etapa]):
+                        return False
+                    if not operandos[8:9] or operandos[8] == 0 \
+                            or b"\0" not in operandos[8:]:
+                        return False
+                    # Nombre con controles e ids de interfaz
+                    # fuera de bound: el host los monta tal
+                    # cual y un id imposible lo tumba al jugar.
+                    fin_nombre = operandos.index(b"\0", 8)
+                    nombre_ep = operandos[8:fin_nombre]
+                    if any(b < 0x20 or b == 0x7F
+                           for b in nombre_ep):
+                        return False
+                    try:
+                        nombre_ep.decode("utf-8")
+                    except UnicodeDecodeError:
+                        return False
+                    resto = operandos[((fin_nombre + 4) // 4) * 4:]
+                    if len(resto) % 4:
+                        return False
+                    interfaz = struct.unpack(
+                        f"<{len(resto) // 4}I", resto)
+                    # Interfaz sin duplicados: el traductor no
+                    # los emite y el host monta la lista tal cual.
+                    if len(set(interfaz)) != len(interfaz) or any(
+                            not 0 < i < bound for i in interfaz):
+                        return False
+                    entrada = True
+                    entrada_id = valores[1]
+            elif opcode == 54:    # OpFunction
+                if not (memoria and entrada) or dentro_funcion \
+                        or palabras != 5:
+                    return False
+                valores = struct.unpack("<4I", operandos)
+                if not all(0 < v < bound
+                           for v in (valores[0], valores[1],
+                                     valores[3])):
+                    return False
+                if valores[1] in funciones:
+                    return False
+                funciones.add(valores[1])
+                funcion = dentro_funcion = True
+            elif opcode == 56:  # OpFunctionEnd
+                if not dentro_funcion or palabras != 1:
+                    return False
+                fin_funcion = True
+                dentro_funcion = False
+            desplazamiento += palabras * 4
+        return memoria and entrada and funcion and fin_funcion \
+            and not dentro_funcion \
+            and entrada_id in funciones
+    except OSError:
+        return False
+
+
+def _res_valido(ruta, clave=None, etapa=None):
+    """La reflexión del traductor con sus campos y de ESTE shader:
+    un {} contaba como par válido, y una reflexión de otra clave
+    (lote cruzado) dejaba al host con los bindings de otro shader."""
+    try:
+        datos_ruta = os.lstat(ruta)
+        if not stat.S_ISREG(datos_ruta.st_mode) \
+                or datos_ruta.st_size > (16 << 20):
+            return False
+        # JSON estricto: claves duplicadas (Python se queda con la
+        # última, el host puede leer la primera) y NaN/Infinity
+        # (que json.loads acepta y un lector estricto rechaza)
+        # contaban como par válido.
+        def sin_duplicadas(pares):
+            objeto = {}
+            for clave_j, valor in pares:
+                if clave_j in objeto:
+                    raise ValueError("clave duplicada")
+                objeto[clave_j] = valor
+            return objeto
+        crudo = _leer_bytes_acotado(ruta, 16 << 20)
+        if crudo is None:
+            return False
+        datos = json.loads(
+            crudo.decode("utf-8"),
+            object_pairs_hook=sin_duplicadas,
+            parse_constant=lambda c: (_ for _ in ()).throw(
+                ValueError(c)))
+    except (OSError, ValueError, RecursionError):
+        # JSON anidado 100k veces: RecursionError, no
+        # ValueError, y salía como traceback crudo.
+        return False
+    if not isinstance(datos, dict) \
+            or not isinstance(datos.get("key"), str) or not datos["key"] \
+            or (clave is not None and datos["key"] != clave) \
+            or not isinstance(datos.get("stage"), str) \
+            or not datos["stage"] \
+            or (etapa is not None and datos["stage"] != etapa):
+        return False
+    # La forma que escribe el traductor (Program.cs): listas de
+    # objetos con binding entero y sus campos; una lista con
+    # números/nulos contaba como par y el host moría al leerla.
+    # Enteros no negativos: un binding/slot -1 contaba como par
+    # válido y el host moría al montar los bindings.
+    # Con cota uint32: un binding de 2**40 contaba como par
+    # válido y el host lo truncaba a otro binding al montar.
+    entero = lambda v: type(v) is int and 0 <= v <= 0xFFFFFFFF
+    formas = {
+        "cbufs": lambda o: entero(o.get("binding"))
+        and entero(o.get("slot")) and entero(o.get("fixed")),
+        "sbufs": lambda o: entero(o.get("binding"))
+        and entero(o.get("slot")) and entero(o.get("cb_slot"))
+        and entero(o.get("cb_offset")) and entero(o.get("flags")),
+        "textures": lambda o: entero(o.get("binding"))
+        and entero(o.get("type")) and isinstance(o.get("format"), str)
+        and entero(o.get("cbuf_slot")) and entero(o.get("handle"))
+        and entero(o.get("array"))
+        and isinstance(o.get("separate"), bool)
+        and entero(o.get("flags")),
+        "images": None,
+    }
+    formas["images"] = formas["textures"]
+    for campo, forma in formas.items():
+        lista = datos.get(campo)
+        # Tope por lista: miles de recursos en el JSON de
+        # 16 MiB retenían cada reuse ordenando intervalos.
+        if not isinstance(lista, list) or len(lista) > 4096 \
+                or not all(isinstance(o, dict) and forma(o)
+                           for o in lista):
+            return False
+    # Todos los recursos van en set 0 con binding distinto (el
+    # traductor los reparte en orden, y una textura array ocupa
+    # binding..binding+array): dos recursos con el mismo
+    # binding contaban como par y el host montaba uno sobre otro.
+    # Intervalos ordenados, no un set por binding: miles de
+    # texturas array de span 4096 eran millones de inserciones
+    # por .res.json (segundos por shader en el reuse).
+    intervalos = []
+    for campo in formas:
+        for o in datos[campo]:
+            span = max(o.get("array", 1), 1) \
+                if campo in ("textures", "images") else 1
+            # binding+span también cabe en uint32: binding en el
+            # máximo con array 2 pasaba y el host truncaba el
+            # segundo binding a 0, sobre otro recurso.
+            if span > 4096 or o["binding"] + span - 1 > 0xFFFFFFFF:
+                return False
+            intervalos.append((o["binding"], o["binding"] + span))
+    intervalos.sort()
+    for (a1, b1), (a2, _b2) in zip(intervalos, intervalos[1:]):
+        if a2 < b1:
+            return False
+    if any(not o["format"] or len(o["format"]) > 128
+           or not _sin_controles(o["format"])
+           for campo in ("textures", "images")
+           for o in datos[campo]):
+        return False
+    return entero(datos.get("geometry_stride")) \
+        and isinstance(datos.get("uses_frag_coord"), bool) \
+        and entero(datos.get("frag_out_map")) \
+        and isinstance(datos.get("notes"), list) \
+        and len(datos["notes"]) <= 256 \
+        and all(isinstance(n, str) and len(n) <= 4096
+                for n in datos["notes"])
+
+
+MAX_TABLA = 256 << 20
+MAX_LINEA_TABLA = 4 << 20
+
+
+def _lineas_archivo(ruta, *, admitir_gzip=False, estricto=False):
+    """Líneas de una tabla grande sin leerla entera: el mapa de
+    un kit firmado puede pasar de 16 MiB legítimamente y
+    read_text()+splitlines() lo duplicaba en RAM dos veces.
+    Con tope total y por línea, leído en trozos: una tabla o
+    una línea de gigabytes se comía la RAM antes de rechazarla."""
+    # Solo regular sin enlace: open() seguía un mapa/pares enlazado
+    # fuera del perfil/trabajo y colgaba en un FIFO plantado.
+    try:
+        datos_ruta = os.lstat(ruta)
+        if not stat.S_ISREG(datos_ruta.st_mode):
+            raise Error(f"la tabla {ruta.name} no es un archivo: "
+                        "no se usa")
+        fd = os.open(ruta, os.O_RDONLY
+                     | getattr(os, "O_NONBLOCK", 0)
+                     | getattr(os, "O_NOFOLLOW", 0))
+    except OSError:
+        raise Error(f"la tabla {ruta.name} no se puede leer: "
+                    "no se usa") from None
+    with os.fdopen(fd, "rb") as f:
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            raise Error(f"la tabla {ruta.name} no es un archivo: "
+                        "no se usa")
+        flujo = f
+        if admitir_gzip and f.peek(2).startswith(b"\x1f\x8b"):
+            flujo = gzip.GzipFile(fileobj=f, mode="rb")
+        try:
+            yield from _lineas_flujo(flujo, ruta, estricto)
+        except (OSError, EOFError, zlib.error, UnicodeDecodeError):
+            raise Error(f"la tabla {ruta.name} está dañada o incompleta: "
+                        "no se usa") from None
+        finally:
+            if flujo is not f:
+                flujo.close()
+
+
+def _lineas_flujo(f, ruta, estricto=False):
+    total = 0
+    # El resto de línea se acumula por trozos y solo se junta
+    # al llegar su salto: concatenar resto+trozo en cada
+    # lectura copiaba la línea parcial entera por trozo de
+    # 64 KiB (cuadrático con líneas largas: 63 líneas de
+    # 4 MiB, 252 MiB desde un gzip de 257 KB, eran 5,9 s en
+    # la VM y más en el iPhone, en cada etapa que lee la
+    # tabla; r53, gemelo de la clase de r52).
+    resto = []
+    resto_len = 0
+    while trozo := f.read(1 << 16):
+        total += len(trozo)
+        if total > MAX_TABLA:
+            raise Error(f"la tabla {ruta.name} pasa de 256 MB: "
+                        "no se usa")
+        if b"\n" not in trozo:
+            resto.append(trozo)
+            resto_len += len(trozo)
+            if resto_len > MAX_LINEA_TABLA:
+                raise Error(f"la tabla {ruta.name} trae una "
+                            "línea imposible: no se usa")
+            continue
+        partes = trozo.split(b"\n")
+        primera = b"".join(resto) + partes[0] if resto \
+            else partes[0]
+        resto = []
+        resto_len = 0
+        for linea in [primera, *partes[1:-1]]:
+            if len(linea) > MAX_LINEA_TABLA:
+                raise Error(f"la tabla {ruta.name} trae una "
+                            "línea imposible: no se usa")
+            yield linea.decode(
+                "utf-8", "strict" if estricto else "replace") + "\n"
+        if partes[-1]:
+            resto = [partes[-1]]
+            resto_len = len(partes[-1])
+    if resto_len:
+        yield b"".join(resto).decode(
+            "utf-8", "strict" if estricto else "replace")
+
+
+def _claves_ausentes(ruta, conocidas):
+    """Claves de _absent.tsv que el mapa conoce, en streaming y
+    solo las que casan: el archivo entero a un set era otra
+    tabla gigante en RAM."""
+    ausentes = set()
+    # Por enlace o de un tamaño imposible no vale: se lee como
+    # si no hubiera ausentes y el split se rehace / el shader
+    # que falta se pide, nunca se salta en silencio.
+    try:
+        datos = os.lstat(ruta)
+    except OSError:
+        return ausentes
+    if not stat.S_ISREG(datos.st_mode) or datos.st_size > (16 << 20):
+        return ausentes
+    try:
+        lineas = _lineas_archivo(ruta)
+        for linea in lineas:
+            if len(linea) > 4096:
+                continue
+            for clave in linea.split():
+                if clave in conocidas:
+                    ausentes.add(clave)
+    except Error:
+        return set()
+    return ausentes
+
+
+def _claves_seleccionadas(ctx, pa, conocidas):
+    """El conjunto seleccionado del perfil (shader_seen.tsv) con
+    sus pixel shaders emparejados, como el paso de shaders del
+    teléfono en el original; None sin selección (todo el mapa).
+    Sin esto se traducía el mapa entero de un perfil seleccionado
+    (horas y cientos de MB que el original no hace)."""
+    seleccionadas = pa.selected_keys(ctx.g.dir)
+    if seleccionadas is None:
+        return None
+    if not seleccionadas:
+        raise Error("el shader_seen.tsv del perfil no nombra "
+                    "ningún shader de su shader_map.tsv")
+    pares = {}
+    for tabla in ("shader_pairs.tsv", "pso_pairs.tsv"):
+        ruta = ctx.game.table_path(ctx.g.dir, tabla)
+        if not ruta.is_file() or ruta.is_symlink() \
+                or ruta.stat().st_size == 0:
+            # Vacía también cae al split: una tabla de pares de
+            # 0 bytes en el perfil tapaba la copia del split y
+            # los pixel emparejados se perdían en silencio.
+            # La copia del split para ambas tablas: solo pso
+            # caía a ella y un perfil sin shader_pairs propio
+            # (el split lo genera en trabajo/shaders) perdía
+            # los pixel emparejados en silencio, con terminar
+            # esperando el mismo conjunto recortado. Enlazada
+            # también cae, como en _pares_msl: aquí moría en
+            # _lineas_archivo sin mirar la copia buena del
+            # split que la otra lectora sí usaba.
+            ruta = ctx.trabajo / "shaders" / tabla
+        if ruta.is_symlink() or (ruta.exists()
+                                 and not ruta.is_file()):
+            raise Error(f"la tabla de pares {tabla} del split "
+                        "no es un archivo válido: no se usa")
+        if not ruta.is_file():
+            if tabla == "shader_pairs.tsv":
+                raise Error("el perfil selecciona shaders "
+                            "(shader_seen.tsv) pero no hay "
+                            "shader_pairs.tsv ni en el perfil ni "
+                            "en el split: no se sabe qué pixel "
+                            "shaders emparejar")
+            continue
+        for linea in _lineas_archivo(ruta):
+            if not linea.strip() or linea.startswith("#"):
+                continue
+            c = linea.split()
+            if len(c) != 2 or c[0] == c[1] or not all(
+                    re.fullmatch(r"[0-9a-f]{16}", k) for k in c):
+                # Una fila con claves que no son claves se
+                # ignoraba al filtrar por el mapa y el pixel
+                # emparejado se perdía en silencio.
+                raise Error(f"la tabla de pares {tabla} del perfil "
+                            "trae una fila que no es un par")
+            pares.setdefault(c[0], set()).add(c[1])
+    conjunto = {k for k in seleccionadas if k in conocidas} | {
+        p for k in seleccionadas for p in pares.get(k, ())
+        if p in conocidas}
+    if not conjunto:
+        # Selección que no casa con el mapa que se va a hacer:
+        # librería de 0 shaders dada por terminada en terminar.
+        raise Error("el shader_seen.tsv del perfil no nombra "
+                    "ningún shader de su shader_map.tsv")
+    return conjunto
+
+
+def _etapa_fila_mapa(c):
+    """La etapa de una fila del shader_map: la columna stage
+    tiene que ser el prefijo del paquete. Sin mirarla, una
+    fila ps en un paquete vs_ se traducía como vertex y
+    terminar lo daba por bueno con la etapa del paquete."""
+    return c[0][:2] if len(c) > 4 and c[2] == c[0][:2] else None
+
+
+def _sello_extra_shaders(ctx):
+    """Tablas del perfil que cambian la traducción y no entran
+    en dmsh_chain.inputs (facts manual, optional, seen, captura):
+    cambiarlas reutilizaba la librería anterior porque el sello
+    game/inputs/chain casaba igual."""
+    # Todas las tablas, no una lista: shader_facts/shader_pairs/
+    # bf_want/vk_delta… también cambian la traducción o la
+    # selección y no entraban en el sello.
+    return _huella_tablas_perfil(ctx)[:16]
+
+
+def _sello_codigo_shaders(ctx):
+    """Código que traduce (dmsh_build/abi/facts/chain y sus
+    imports) y binario del traductor NativeAOT: el sello
+    game/inputs/chain/extra casaba igual tras actualizar la app
+    con otro traductor o otro job_for si la cadena no subía de
+    versión, y la librería anterior se reutilizaba entera."""
+    marca_binario = _marca_binario_app()
+    return _digest_codigo_herramientas(
+        ctx.herramientas, (marca_binario,))[:16]
+
+
+# ------------------------------------------------- eslabón SPIR-V -> Metal
+# El host Metal (nvn_mtl.m shmap_read/shader_load_z) solo carga de
+# <DM_MSL_DIR>/b-<DMSH_CHAIN>/ los <clave>_b.metallib +
+# <clave>_b.json cuyo json nombra esa cadena, y valida
+# c1_full/cb_extent contra el sello inputs.tsv de esa carpeta. La
+# cadena del packer (packer/dmsh_chain.py, la de la librería SPIR-V)
+# NO es la del host (engine/apple/gfx/nvn/dmsh_chain.h): con una
+# sola, el sello y las tablas nunca casaban. Aquí se deja el
+# eslabón exacto en el alcance del packer: carpeta b-<host> sellada
+# con el digest de inputs Apple, poda de cadenas viejas, tablas
+# hermanas solo si su cabecera casa y conversión SPIR-V -> MSL en
+# proceso (_convertir_msl, r23). El fallback .runtime.metal del
+# host (nvn_mtl.m) queda fuera de estos archivos.
+
+# Orden y conjunto de INPUT_TABLES de apple-tools/dmsh_chain.py:
+# sin pso_pairs.tsv el sello no era el digest Apple y las tablas
+# hermanas de un build Mac nunca casaban (r23).
+TABLAS_INPUTS_MSL = ("shader_facts.tsv", "shader_map.tsv",
+                     "shader_map.tsv.conflicts.tsv",
+                     "shader_pairs.tsv", "pso_pairs.tsv",
+                     "bf_want.tsv", "geo_mesh.tsv",
+                     "geo_pairs.tsv")
+
+
+def _cadena_host(ctx):
+    """DMSH_CHAIN del host Metal, de la cabecera que tools.zip
+    lleva (engine/apple/gfx/nvn/dmsh_chain.h). Sin ella no se
+    inventa la cadena del packer: serían dos librerías distintas
+    con el mismo nombre y el host rechazaría todo en silencio."""
+    ruta = (ctx.herramientas / "engine" / "apple" / "gfx" / "nvn"
+            / "dmsh_chain.h")
+    texto = _leer_fuente(ruta)
+    m = re.search(r'#define\s+DMSH_CHAIN\s+"([0-9a-f]{12})"', texto)
+    if not m:
+        raise Error("dmsh_chain.h de las herramientas no trae "
+                    "DMSH_CHAIN: packer incompleto")
+    return m.group(1)
+
+
+def _hash_tabla_msl(huella, nombre, ruta):
+    """Una tabla del digest Apple: nombre + bytes, o «missing».
+    Regular sin enlace y con tope: una tabla enlazada/FIFO del
+    perfil colgaba o sellaba contenido de fuera del kit."""
+    huella.update(f"game/{nombre}".encode() + b"\0")
+    try:
+        fd = os.open(ruta, os.O_RDONLY
+                     | getattr(os, "O_NONBLOCK", 0)
+                     | getattr(os, "O_NOFOLLOW", 0))
+    except FileNotFoundError:
+        huella.update(b"missing\0")
+        return
+    except OSError:
+        raise Error(f"la tabla {nombre} del perfil no es un "
+                    "archivo válido: no se sella la librería "
+                    "Metal") from None
+    total = 0
+    # fstat antes de fdopen: fdopen sobre una carpeta muere
+    # con IsADirectoryError crudo y la guarda de regular de
+    # dentro nunca llegaba (como el desempaquetar_zip de C).
+    datos = os.fstat(fd)
+    if not stat.S_ISREG(datos.st_mode) \
+            or datos.st_size > (256 << 20):
+        os.close(fd)
+        raise Error(f"la tabla {nombre} del perfil no es un "
+                    "archivo válido: no se sella la librería "
+                    "Metal")
+    with os.fdopen(fd, "rb") as f:
+        while trozo := f.read(1 << 20):
+            total += len(trozo)
+            if total > (256 << 20):
+                raise Error(f"la tabla {nombre} del perfil pasa "
+                            "de 256 MB: no se sella la librería")
+            huella.update(trozo)
+    huella.update(b"\0")
+
+
+def _inputs_msl(ctx):
+    """Digest de inputs de la librería Metal, réplica de
+    dmsh_chain.inputs de Apple (tablas TABLAS_INPUTS_MSL, filas G
+    del manifiesto PSO si las hay, filas nvn_*/shader_* del
+    perfil). El de packer/dmsh_chain.py mete otras tablas
+    (pso_pairs/dual_want) y saca geo_pairs: sellar con él hacía
+    que c1_full/cb_extent de un build Mac nunca casaran."""
+    huella = hashlib.sha256()
+    for nombre in TABLAS_INPUTS_MSL:
+        _hash_tabla_msl(
+            huella, nombre,
+            ctx.game.table_path(ctx.g.dir, nombre))
+    manifiesto = ctx.game.table_path(ctx.g.dir,
+                                     "pso_manifest.tsv.gz")
+    if not os.path.lexists(manifiesto):
+        manifiesto = ctx.game.table_path(ctx.g.dir,
+                                         "pso_manifest.tsv")
+    pares_g = set()
+    if os.path.lexists(manifiesto):
+        # Presente pero por enlace/no regular no cae al plano
+        # en silencio: el original (manifest_path) elige el .gz
+        # si existe, y sellar con el plano o sin manifiesto
+        # daba un digest que ninguna librería de Mac casa.
+        if manifiesto.is_symlink() or not manifiesto.is_file():
+            raise Error("el pso_manifest del perfil no es un "
+                        "archivo válido: no se sella la librería "
+                        "Metal")
+        # Acotar durante la descompresión. gzip.decompress seguido
+        # de splitlines duplicaba el manifiesto entero en memoria
+        # antes de poder comprobar el límite del teléfono.
+        if manifiesto.stat().st_size > MAX_TABLA:
+            raise Error("el pso_manifest supera el límite de la tabla")
+        # UTF-8 estricto y splitlines como table_pairs del
+        # original: con replace un manifiesto dañado sellaba
+        # un digest inventado, y con solo \n un manifiesto
+        # con \r contaba una sola fila G en vez de todas.
+        for cruda in _lineas_archivo(manifiesto, admitir_gzip=True,
+                                     estricto=True):
+            for linea in cruda.splitlines():
+                if not linea.startswith("G\t"):
+                    continue
+                c = linea.split("\t", 3)
+                if len(c) >= 3 and c[1] and c[2]:
+                    pares_g.add((c[1][:16], c[2][:16]))
+    if pares_g:
+        huella.update(b"game/pso_manifest.tsv G\0")
+        for v, k in sorted(pares_g):
+            huella.update(f"{v}\t{k}\n".encode())
+        huella.update(b"\0")
+    for clave, valores in getattr(ctx.g, "rows", ()):
+        if clave.startswith(("nvn_", "shader_")):
+            huella.update(
+                f"{clave}\t{chr(9).join(valores)}\n".encode())
+    return huella.hexdigest()[:12]
+
+
+def _dir_msl(ctx, cadena=None):
+    return ctx.pack / "msl" / f"b-{cadena or _cadena_host(ctx)}"
+
+
+def _podar_msl(ctx, vigente):
+    """Fuera las librerías Metal de cadenas que no son la vigente
+    (carpeta b-<vieja> y su imagen b-<vieja>.img): el host solo
+    mira b-<su cadena>, pero una b-<host> de otro juego/perfil en
+    un pack reusado se cargaba por clave sin que nadie la
+    comparara. gl/ y vk/ (capas GL/Vulkan) no se tocan."""
+    carpeta = ctx.pack / "msl"
+    if carpeta.is_symlink() or (carpeta.exists()
+                                and not carpeta.is_dir()):
+        _limpiar_dir(carpeta, "la carpeta Metal anterior")
+        return
+    if not carpeta.is_dir():
+        return
+    # APFS no distingue mayúsculas: un B-<host>.IMG plantado es el
+    # b-<host>.img que el host abriría, y glob("b-*") no lo veía
+    # (en Linux sí son archivos distintos y la poda no lo tocaba
+    # por nombre exacto, pero el host solo corre en APFS).
+    for vieja in sorted(carpeta.iterdir()):
+        nombre = vieja.name
+        bajo = nombre.casefold()
+        if not bajo.startswith("b-"):
+            continue
+        base = bajo[:-4] if bajo.endswith(".img") else bajo
+        # La .img de la cadena vigente se conserva aquí;
+        # _sellar_msl la borra si el sello no coincide.
+        if vigente is not None and base == f"b-{vigente}" \
+                and nombre in (f"b-{vigente}",
+                               f"b-{vigente}.img"):
+            continue
+        # También un archivo/FIFO b-<vieja> sin .img: solo se
+        # podaban carpeta/enlace/.img y el resto de otra cadena
+        # quedaba en el pack para siempre.
+        try:
+            _limpiar_dir(vieja,
+                         "la librería Metal de otra cadena")
+        except Error:
+            pass
+
+
+def _sellar_msl(ctx, *, cadena=None, inputs=None):
+    """Deja pack/msl/b-<host>/inputs.tsv con el sello que el host
+    lee (game + inputs Apple) y poda las demás cadenas. Si la
+    carpeta vigente traía un sello de otro juego/inputs, sus
+    metallibs son de otro perfil: fuera enteros antes de sellar,
+    o el host los cargaba por clave con el sello nuevo encima.
+    Sin sello previo se conservan los archivos (librería copiada
+    sin sello, como pack_android) y se sella encima.
+    Devuelve (cadena, inputs, carpeta)."""
+    cadena = cadena or _cadena_host(ctx)
+    inputs = inputs or _inputs_msl(ctx)
+    _podar_msl(ctx, cadena)
+    carpeta = _dir_msl(ctx, cadena)
+    if carpeta.is_symlink() or (carpeta.exists()
+                                and not carpeta.is_dir()):
+        _limpiar_dir(carpeta, "la librería Metal anterior")
+    sello = carpeta / "inputs.tsv"
+    imagen = carpeta.with_suffix(".img")
+    # Una .img válida comparte la cadena de la carpeta. La poda
+    # anterior la borraba incluso al repetir el mismo build.
+    coincide = False
+    if sello.exists() or sello.is_symlink():
+        previo = {}
+        try:
+            for linea in _lineas_registro(sello):
+                if not linea or linea.startswith("#"):
+                    continue
+                clave, sep, valor = linea.partition("\t")
+                # Forma exacta del sello que se escribe abajo:
+                # con game/inputs repetidos ganaba la última fila
+                # y un sello plantado conservaba los metallibs de
+                # otro perfil bajo el sello nuevo; una clave ajena
+                # o una fila sin tabulador tampoco es este sello.
+                if not sep or clave not in ("game", "inputs") \
+                        or clave in previo:
+                    previo = {"game": None}
+                    break
+                previo[clave] = valor
+        except Error:
+            previo = {"game": None}
+        coincide = (previo.get("game") == ctx.g.id
+                    and previo.get("inputs") == inputs)
+        if not coincide:
+            _limpiar_dir(carpeta,
+                         "la librería Metal de otro perfil")
+    if imagen.is_symlink() or (imagen.exists() and
+                               (not coincide or not imagen.is_file())):
+        _limpiar_dir(imagen, "la imagen Metal de otro perfil")
+    carpeta.mkdir(parents=True, exist_ok=True)
+    escribir_lf(sello,
+                "# the game and the profile inputs this library "
+                "was built from (dm/gfx/tools/dmsh_chain.py "
+                f"inputs)\ngame\t{ctx.g.id}\ninputs\t{inputs}\n")
+    return cadena, inputs, carpeta
+
+
+
+# --- conversión SPIR-V -> MSL en proceso (r23) -------------------
+# La mitad Python es la de apple-tools/dmsh_*.py tal cual viaja en
+# tools.zip: finish() y sus ayudantes se toman de
+# apple-tools/dmsh_build.py por AST (como job_for del packer), sin
+# ejecutar su nivel de módulo (corre un build al importarse, pide
+# módulos que no viajan y llama a xcrun). Sus dos salidas a
+# subproceso se sustituyen en proceso: spirv-cross por la entrada
+# nativa pn_spv_msl_main (ABI en PackerBackend.c) y dmsh_xlate por
+# dmsh_xlate_main, ambos por ctypes sobre el binario de la app.
+# MTL es SourceOutputs del propio dmsh_build: cada .metallib que
+# finish() compilaría en un Mac queda como .runtime.metal (MSL en
+# fuente) junto a su .json, que es lo que el host puede compilar
+# con newLibraryWithSource cuando tenga ese fallback (r22/39).
+# Sin hilos ni procesos: un shader cada vez, para que cancelar
+# (excepción asíncrona al volver a bytecode) y la presión de
+# memoria de CPython+NativeAOT no dependan de un lote gigante.
+
+def _cross_nativo():
+    """pn_spv_msl_main enlazado en la app, o None si aún no está.
+
+    ABI exacta (PackerBackend.c la declara débil):
+      int pn_spv_msl_main(const char *job_json, const char *out_dir,
+                          const char *log_path);
+    job_json nombra un JSON (lista) de trabajos
+    {"key","spv","output","mode","options"}: mode "msl" convierte
+    con CompilerMSL y las options de spirv-cross dadas
+    (--msl --msl-version 30200 --msl-argument-buffers
+    --msl-texture-buffer-native --msl-pad-fragment-output) y
+    "glsl" con CompilerGLSL (--version 450, solo gs_slice).
+    Escribe cada output y el log; 0 solo si todos salieron. Sin
+    subprocesos ni xcrun, sin callbacks a Python, sin retener
+    punteros y llamable repetida desde cualquier hilo (el packer
+    serializa): la inicialización de SPIRV-Cross, si la hay, es
+    perezosa, idempotente y sin estado TLS entre llamadas."""
+    import ctypes
+    binario = os.environ.get("PN_BINARIO_APP")
+    try:
+        lib = ctypes.CDLL(binario) if binario else ctypes.CDLL(None)
+        fn = lib.pn_spv_msl_main
+    except (OSError, AttributeError):
+        return None
+    fn.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p]
+    fn.restype = ctypes.c_int
+    return fn
+
+
+def _c1_guard_conservador():
+    """c1_guard no viaja en apple-tools (solo está en el árbol
+    Mac) y dmsh_rewrite lo importa al cargarse: sin él, importar
+    las reescrituras en el iPhone moría antes de convertir nada.
+    Este sustituto no prueba ningún intervalo: bounded_uniform_
+    reads conserva sus tests de cota y compute_loops pone
+    contención a todo bucle. Es la opción segura (más lenta),
+    nunca una cota inventada."""
+    import types
+    modulo = types.ModuleType("c1_guard")
+
+    class Definitions(dict):
+        def __init__(self, src=""):
+            super().__init__()
+
+    class Interval:
+        def __init__(self, defs=None):
+            pass
+
+        def expression(self, expr):
+            return (None, None)
+
+    modulo.Definitions = Definitions
+    modulo.Interval = Interval
+    return modulo
+
+
+_MODULOS_APPLE = (
+    "dmsh_abi", "dmsh_alpha", "dmsh_ampere", "dmsh_atomic",
+    "dmsh_chain", "dmsh_entry", "dmsh_fetch", "dmsh_geometry",
+    "dmsh_logic", "dmsh_mesh", "dmsh_meshstage", "dmsh_metalwa",
+    "dmsh_pull", "dmsh_pvm", "dmsh_reflect", "dmsh_rewrite",
+    "dmsh_side", "dmsh_tess", "dmsh_vin", "dmsh_wide",
+    "dmsh_wrap")
+
+
+def _cerrojo_imports():
+    """Cerrojo de proceso para la ventana en que sys.modules/
+    sys.path llevan los dmsh_* de apple-tools (import + dmsh_wrap
+    durante la conversión): CPython vive entre etapas y el
+    runner re-ejecuta pack_ios por runpy, así que el cerrojo no
+    puede vivir en un global del módulo — vive en un módulo
+    centinela de sys.modules, que dura todo el proceso. Sin
+    él, otro hilo que importara un dmsh_* en esa ventana
+    recibía la mezcla apple/packer o se quedaba en el import
+    lock por módulo de un import a medias. RLock: la misma
+    etapa reentra (_convertir_msl lo toma y _modulos_apple
+    también)."""
+    import threading
+    import types
+    # No en el dict de threading (r25): la foto de módulos del
+    # runner de PackerBackend borra al acabar la etapa todo
+    # atributo nuevo de un módulo ya cargado, así que el
+    # cerrojo se recreaba en cada etapa y un hilo que
+    # sobreviviera a la anterior retenía otro cerrojo. Un
+    # módulo centinela sin __file__ sí sobrevive a esa
+    # limpieza (solo expulsa .py/.pyc nuevos). setdefault es
+    # atómico: con get+set dos hilos en la primera llamada
+    # creaban cada uno su RLock y la primera ventana Apple
+    # corría con dos cerrojos distintos y sin exclusión.
+    centinela = sys.modules.get("_pn_cerrojo_imports")
+    if centinela is None:
+        nuevo = types.ModuleType("_pn_cerrojo_imports")
+        nuevo.cerrojo = threading.RLock()
+        centinela = sys.modules.setdefault(
+            "_pn_cerrojo_imports", nuevo)
+    return centinela.cerrojo
+
+
+def _modulos_apple(ctx):
+    """Importa apple-tools/dmsh_*.py sin pisar los dmsh_* del
+    packer que la etapa ya usa (dmsh_chain/abi/facts son otros):
+    se apartan de sys.modules, se importa con apple-tools delante
+    y se restaura todo al salir, también si cancelar cae en mitad
+    de un import. dmsh_facts/dmsh_build de Apple no se importan:
+    el primero carga el perfil por una ruta que en tools.zip no
+    existe y el segundo corre un build al importarse."""
+    import importlib
+    carpeta = ctx.herramientas / "apple-tools"
+    if carpeta.is_symlink() or not carpeta.is_dir():
+        raise Error("faltan las herramientas Apple dmsh_* en "
+                    "tools.zip: packer incompleto")
+    with _cerrojo_imports():
+        # Apartar también dentro del try: cancelar cayendo en
+        # el pop/insert (antes del try en r24) dejaba
+        # sys.modules sin los dmsh_* del packer y sys.path con
+        # apple-tools delante para la etapa siguiente.
+        apartados = {nombre: sys.modules[nombre]
+                     for nombre in list(sys.modules)
+                     if nombre.startswith("dmsh_")
+                     or nombre == "c1_guard"}
+        ruta_previa = list(sys.path)
+        try:
+            for nombre in apartados:
+                sys.modules.pop(nombre, None)
+            sys.path.insert(0, str(carpeta))
+            sys.modules["c1_guard"] = _c1_guard_conservador()
+            modulos = {}
+            for nombre in _MODULOS_APPLE:
+                modulo = importlib.import_module(nombre)
+                # Origen verificado: si a apple-tools le falta
+                # una pieza, el import caía al dmsh_* del packer
+                # (otra cadena) y la conversión mezclaba las dos
+                # sin decirlo. Cada módulo tiene que salir de
+                # apple-tools o no hay conversión.
+                origen = getattr(modulo, "__file__", None)
+                if not origen or Path(origen).resolve().parent \
+                        != carpeta.resolve():
+                    raise Error(
+                        f"las herramientas Apple dmsh_* no "
+                        f"traen {nombre}.py: packer incompleto")
+                modulos[nombre] = modulo
+            return modulos
+        except (ImportError, SyntaxError, RecursionError) as e:
+            raise Error("las herramientas Apple dmsh_* no se pueden "
+                        f"importar ({_sanear_motivo(str(e), 160)}): "
+                        "packer incompleto") from None
+        finally:
+            # Restauración a prueba de cancelación: la excepción
+            # asíncrona puede caer dentro de este finally y una
+            # restauración a medias dejaba los dmsh_* de Apple
+            # como si fueran los del packer en la etapa
+            # siguiente. Cada paso en su finally: la excepción
+            # solo se entrega una vez y el resto se completa.
+            try:
+                for nombre in list(sys.modules):
+                    if nombre.startswith("dmsh_") \
+                            or nombre == "c1_guard":
+                        del sys.modules[nombre]
+            finally:
+                try:
+                    sys.modules.update(apartados)
+                finally:
+                    sys.path[:] = ruta_previa
+
+
+def _pares_msl(ctx):
+    """shader_pairs + pso_pairs del perfil (o la copia del split):
+    los pixel emparejados a cada vertex, para vs_pad."""
+    pares = {}
+    for tabla in ("shader_pairs.tsv", "pso_pairs.tsv"):
+        ruta = ctx.game.table_path(ctx.g.dir, tabla)
+        # Presente pero no usable (enlace/no regular) no es
+        # «no hay tabla»: saltarla perdía los pixel
+        # emparejados y el vertex salía sin vs_pad fingiendo
+        # que el par no existía, mientras _claves_seleccionadas
+        # moría con la misma tabla. Ausente o vacía sí vale
+        # como sin pares de esa tabla.
+        inutilizable = (ruta.exists() or ruta.is_symlink()) \
+            and (ruta.is_symlink() or not ruta.is_file())
+        if not ruta.is_file() or ruta.is_symlink() \
+                or ruta.stat().st_size == 0:
+            ruta = ctx.trabajo / "shaders" / tabla
+            inutilizable = inutilizable or (
+                (ruta.exists() or ruta.is_symlink())
+                and (ruta.is_symlink() or not ruta.is_file()))
+        if not ruta.is_file() or ruta.is_symlink():
+            if inutilizable:
+                raise Error(f"la tabla {tabla} no es un archivo "
+                            "válido: no se usa")
+            continue
+        for linea in _lineas_archivo(ruta):
+            c = linea.split()
+            if not c or linea.lstrip().startswith("#"):
+                continue
+            # Fila dañada = error, no salto: saltarla perdía el
+            # pixel emparejado y el vertex salía sin vs_pad
+            # fingiendo que el par no existía.
+            if len(c) != 2 or not all(
+                    re.fullmatch(r"[0-9a-f]{16}", k) for k in c):
+                raise Error(f"la tabla {tabla} trae una fila "
+                            "dañada: no se usa")
+            pares.setdefault(c[0], set()).add(c[1])
+    return pares
+
+
+def _pc_paired(ctx):
+    """Columna source del mapa por clave (+ conflictos), como
+    pc_of de dmsh_build: va en la reflexión de cada shader."""
+    mapa = ctx.game.table_path(ctx.g.dir, "shader_map.tsv")
+    pc = {}
+    if mapa.is_file() and not mapa.is_symlink():
+        for linea in _lineas_archivo(mapa):
+            c = linea.rstrip("\n").split("\t")
+            if len(c) > 4 and re.fullmatch(r"[0-9a-f]{16}", c[3]):
+                pc.setdefault(c[3], c[4])
+        conflictos = Path(str(mapa) + ".conflicts.tsv")
+        if conflictos.is_file() and not conflictos.is_symlink():
+            for linea in _lineas_archivo(conflictos):
+                c = linea.rstrip("\n").split("\t")
+                if len(c) > 1 and not linea.startswith("#") \
+                        and not linea.startswith("dm_") \
+                        and c[0] in pc:
+                    pc[c[0]] = c[1]
+    return pc
+
+
+def _bf_want(ctx):
+    ruta = ctx.game.table_path(ctx.g.dir, "bf_want.tsv")
+    if not ruta.is_file() or ruta.is_symlink():
+        return set()
+    return {linea.strip() for linea in _lineas_archivo(ruta)
+            if linea.strip()
+            and not linea.lstrip().startswith("#")}
+
+
+def _json_estricto(ruta, maximo=16 << 20):
+    try:
+        # Descriptor manda: lstat+read_text seguía un enlace
+        # puesto entre medias y leía sin tope si crecía.
+        fd = os.open(ruta, os.O_RDONLY
+                     | getattr(os, "O_NONBLOCK", 0)
+                     | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(fd, "rb") as f:
+            datos = os.fstat(f.fileno())
+            if not stat.S_ISREG(datos.st_mode) \
+                    or datos.st_size > maximo:
+                return None
+            crudo = f.read(maximo + 1)
+        if len(crudo) > maximo:
+            return None
+        def sin_duplicadas(pares):
+            objeto = {}
+            for clave, valor in pares:
+                if clave in objeto:
+                    raise ValueError("clave duplicada")
+                objeto[clave] = valor
+            return objeto
+        valor = json.loads(
+            crudo.decode("utf-8"),
+            object_pairs_hook=sin_duplicadas,
+            parse_constant=lambda c: (_ for _ in ()).throw(
+                ValueError(c)))
+    except (OSError, ValueError, RecursionError):
+        return None
+    return valor if isinstance(valor, dict) else None
+
+
+def _runtime_valido(ruta, entrada=None):
+    """MSL en fuente entero y regular, con su entry point: un
+    .runtime.metal truncado o de otro shader contaba como
+    convertido y el host moría al compilarlo en runtime."""
+    try:
+        fd = os.open(ruta, os.O_RDONLY
+                     | getattr(os, "O_NONBLOCK", 0)
+                     | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(fd, "rb") as f:
+            datos = os.fstat(f.fileno())
+            if not stat.S_ISREG(datos.st_mode) \
+                    or not 0 < datos.st_size <= (64 << 20):
+                return False
+            texto = f.read((64 << 20) + 1).decode(
+                "utf-8", "replace")
+    except OSError:
+        return False
+    if len(texto) > (64 << 20):
+        return False
+    if "using namespace metal;" not in texto[:4096]:
+        return False
+    if entrada is None:
+        return True
+    # Identificador MSL corto antes de buscar: una entrada de
+    # MiB del JSON construía una regex de MiB en cada reuse.
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,127}", entrada):
+        return False
+    return re.search(
+        rf"\b{re.escape(entrada)}\s*\(", texto) is not None
+
+
+def _msl_clave_valida(carpeta, clave, cadena, etapa):
+    """La salida MSL de una clave tal como el host la leerá:
+    <clave>_b.json de esta cadena/clave/etapa y su
+    <clave>_b.runtime.metal (o gs_slice sin librería), más los
+    laterales que la reflexión declara."""
+    refl = _json_estricto(carpeta / f"{clave}_b.json")
+    if refl is None or refl.get("chain") != cadena \
+            or refl.get("key") != f"{clave}_b" \
+            or refl.get("stage") != etapa:
+        return False
+    # Tipos laterales también con gs_slice: volver antes
+    # dejaba un pull="x" contando como convertido.
+    for campo in ("pull", "vin", "bias_depth", "alpha",
+                  "logic", "fetch"):
+        if campo in refl and not isinstance(refl[campo], dict):
+            return False
+    for campo in ("entry_u_side", "per_vertex_lib"):
+        if campo in refl and not isinstance(refl[campo], bool):
+            return False
+    # entry_* presente vacío/nulo también manda en el host
+    # (entry_z="" sustituye la entrada y no carga): r79.
+    for campo in ("entry_z", "entry_layer", "entry_layer_z",
+                  "entry_geometry_capture", "entry_discard",
+                  "entry_tf", "entry_early", "entry_u",
+                  "entry_object"):
+        if campo in refl and not (isinstance(refl[campo], str)
+                                  and refl[campo]):
+            return False
+    if "gs_slice" in refl:
+        # Presente manda, también vacío/nulo (r78): con get()
+        # un gs_slice {} validaba como ausente si había runtime.
+        # Tal como lo lee el host: solo gs, dict con loc
+        # entero uint32 (un loc astronómico no es una
+        # location GLSL y contaba como convertido) y comp
+        # xyzw. Un gs_slice plantado en un ps
+        # (o un texto) contaba como convertido sin librería
+        # y el host, que solo lo honra en stage gs, dibujaba
+        # sin shader.
+        corte = refl["gs_slice"]
+        return etapa == "gs" and isinstance(corte, dict) \
+            and type(corte.get("loc")) is int \
+            and 0 <= corte["loc"] <= 0xFFFFFFFF \
+            and corte.get("comp") in ("x", "y", "z", "w")
+    # Ausente ≠ vacío también en la base (r80): el host exige
+    # route B y bindings lista ([] vale, ausente muere en
+    # nvn_refl_from_json), y lee layer_from/mesh_stage/
+    # geometry por ser dict: un {} dejaba comp ausente
+    # desreferenciado (layer_from) o kind/vertices a 0
+    # (mesh/geometry) sellado como convertido. El productor
+    # solo emite estos dicts enteros, y geometry en gs y
+    # mesh_stage en ts/ms siempre.
+    def geometria_valida(geo):
+        return isinstance(geo, dict) and all(
+            type(geo.get(c)) is int and 0 < geo[c] <= 0xFFFFFFFF
+            for c in ("vertices", "invocations",
+                      "index_stride")) \
+            and type(geo.get("output")) is int \
+            and geo["output"] in (1, 6, 7) \
+            and type(geo.get("stride")) is int \
+            and 0 <= geo["stride"] <= 0xFFFFFFFF
+    def base_valida(r):
+        return r.get("route") == "B" \
+            and isinstance(r.get("bindings"), list) \
+            and len(r["bindings"]) <= 255 \
+            and all(isinstance(b, dict) for b in r["bindings"])
+    if not base_valida(refl):
+        return False
+    if "layer_from" in refl or "entry_layer" in refl:
+        corte = refl.get("layer_from")
+        if etapa != "vs" or not isinstance(corte, dict) \
+                or type(corte.get("loc")) is not int \
+                or not 0 <= corte["loc"] <= 0xFFFFFFFF \
+                or corte.get("comp") not in ("x", "y", "z", "w") \
+                or "entry_layer" not in refl \
+                or "entry_layer_z" not in refl:
+            return False
+    if "mesh_stage" in refl or etapa in ("ts", "ms"):
+        mesh = refl.get("mesh_stage")
+        if not isinstance(mesh, dict) \
+                or mesh.get("kind") != etapa \
+                or type(mesh.get("threads")) is not int \
+                or not 1 <= mesh["threads"] <= 0xFFFF \
+                or type(mesh.get("payload")) is not int \
+                or not 0 <= mesh["payload"] <= 0xFFFF \
+                or not isinstance(mesh.get("task"), bool):
+            return False
+    if ("geometry" in refl or etapa == "gs") \
+            and not geometria_valida(refl.get("geometry")):
+        return False
+    entrada = refl.get("entry")
+    if not isinstance(entrada, str) or not entrada:
+        return False
+    if not _runtime_valido(carpeta / f"{clave}_b.runtime.metal",
+                           entrada):
+        return False
+    # (Tipos laterales comprobados arriba, antes de gs_slice;
+    # bool exacto también en false, como los honra el host.)
+    # Presente manda también vacío (r79, gemelo de gs_slice):
+    # el host lee pull/alpha/logic por ser dict, no por traer
+    # filas; un {} sin su lateral sellaba como convertido.
+    laterales = [s for c, s in (("pull", "_bp"), ("vin", "_bv"),
+                 ("bias_depth", "_bd"), ("fetch", "_bf"))
+                 if isinstance(refl.get(c), dict)]
+    if isinstance(refl.get("alpha"), dict) \
+            or isinstance(refl.get("logic"), dict) \
+            or refl.get("entry_u_side") is True:
+        laterales.append("_bx")
+    if refl.get("per_vertex_lib") is True:
+        laterales.append("_bpv")
+    if any(not _runtime_valido(
+            carpeta / f"{clave}{sufijo}.runtime.metal")
+            for sufijo in laterales):
+        return False
+    if etapa == "gs":
+        # Las cinco variantes de topología y el lector: sin una,
+        # el host dibuja esa topología con la librería de otra.
+        for sufijo in ("_bg0", "_bg1", "_bg2", "_bg3", "_bg4",
+                       "_bgv"):
+            lado = _json_estricto(carpeta / f"{clave}{sufijo}.json")
+            # Etapa del lateral: _bg* kernel gs, _bgv lector
+            # vs; un json de otra etapa con la clave buena
+            # contaba como variante y el host lo rechazaba.
+            # Y su base como la principal (r80): sin route/
+            # bindings/entry o con geometry {} el host muere
+            # o dibuja a 0; el lector exige su marca/output.
+            if lado is None or lado.get("chain") != cadena \
+                    or lado.get("key") != f"{clave}{sufijo}" \
+                    or lado.get("stage") != (
+                        "vs" if sufijo == "_bgv" else "gs") \
+                    or not base_valida(lado) \
+                    or not isinstance(lado.get("entry"), str) \
+                    or not lado["entry"] \
+                    or not _runtime_valido(
+                        carpeta / f"{clave}{sufijo}.runtime.metal",
+                        lado["entry"]) \
+                    or (sufijo == "_bgv" and (
+                        lado.get("geometry_reader") is not True
+                        or type(lado.get("geometry_output"))
+                        is not int
+                        or lado["geometry_output"]
+                        not in (1, 6, 7))) \
+                    or (sufijo != "_bgv" and not geometria_valida(
+                        lado.get("geometry"))):
+                return False
+        # Lean (_bl0/1/3): solo existe si el geometry es
+        # passthrough, así que su ausencia vale; un lean a
+        # medias (json sin runtime o al revés, corte a mitad de
+        # save()) contaba como convertido y el host dibujaba
+        # esa topología sin su librería lean.
+        for sufijo in ("_bl0", "_bl1", "_bl3"):
+            hay_json = (carpeta / f"{clave}{sufijo}.json").exists()
+            hay_metal = (carpeta
+                         / f"{clave}{sufijo}.runtime.metal").exists()
+            if hay_json != hay_metal:
+                return False
+            if hay_json:
+                lado = _json_estricto(
+                    carpeta / f"{clave}{sufijo}.json")
+                # Lean entero (r80): geometry.lean/capture_reads
+                # presentes vacíos no son el lean del productor
+                # y el host lo tomaba por presencia.
+                geo = lado.get("geometry") \
+                    if lado is not None else None
+                if lado is None or lado.get("chain") != cadena \
+                        or lado.get("key") != f"{clave}{sufijo}" \
+                        or lado.get("stage") != "gs" \
+                        or not base_valida(lado) \
+                        or not isinstance(lado.get("entry"), str) \
+                        or not lado["entry"] \
+                        or not geometria_valida(geo) \
+                        or geo.get("lean") is not True \
+                        or not isinstance(
+                            geo.get("capture_reads"), list) \
+                        or len(geo["capture_reads"]) > 144 \
+                        or not all(type(n) is int
+                                   and 0 <= n < 144
+                                   for n in geo["capture_reads"]) \
+                        or not _runtime_valido(
+                            carpeta
+                            / f"{clave}{sufijo}.runtime.metal",
+                            lado["entry"]):
+                    return False
+    return True
+
+
+def _borrar_salidas_msl(carpeta, claves=None):
+    """Fuera salidas MSL: todas (claves=None, sello que no casa)
+    o las de claves que el mapa ya no pide. Por casefold: en
+    APFS un <CLAVE>_B.JSON es el <clave>_b.json que el host
+    abriría, y un glob exacto no lo veía. inputs.tsv y
+    sello-msl.tsv no son salidas y se quedan."""
+    if not carpeta.is_dir() or carpeta.is_symlink():
+        return
+    # Laterales que la reflexión vigente declara, por clave:
+    # un _bp/_bl viejo (pull/lean que ya no se declara) se
+    # quedaba por ser .json/.runtime.metal de una clave
+    # pedida y viajaba en el pack, con el host pudiendo
+    # cargar el lean por presencia. Sin reflexión legible
+    # solo se queda _b (la clave se reconvierte y finish
+    # repone sus laterales).
+    permitidos = {}
+    def salidas_permitidas(clave):
+        # Parejas (sufijo, extensión) exactas que la conversión
+        # escribe y _msl_clave_valida exige: _b y los _bg/_bl de
+        # gs llevan json+runtime, pero _bp/_bv/_bd/_bx/_bf/_bpv
+        # solo runtime. Permitir el sufijo con cualquier
+        # extensión dejaba un <clave>_bp.json plantado (que
+        # ninguna conversión produce) y la poda previa al
+        # sellado de r43 lo firmaba en el digest como legítimo.
+        if clave not in permitidos:
+            salidas = {("_b", ".json"),
+                       ("_b", ".runtime.metal")}
+            refl = _json_estricto(carpeta / f"{clave}_b.json")
+            if refl is not None:
+                for campo, sufijo in (
+                        ("pull", "_bp"), ("vin", "_bv"),
+                        ("bias_depth", "_bd"), ("fetch", "_bf")):
+                    if isinstance(refl.get(campo), dict):
+                        salidas.add((sufijo, ".runtime.metal"))
+                if isinstance(refl.get("alpha"), dict) \
+                        or isinstance(refl.get("logic"), dict) \
+                        or refl.get("entry_u_side") is True:
+                    salidas.add(("_bx", ".runtime.metal"))
+                if refl.get("per_vertex_lib") is True:
+                    salidas.add(("_bpv", ".runtime.metal"))
+                # Solo si la clave ES gs en el mapa: un ps con
+                # reflexión stage=gs conservaba sus _bg/_bl
+                # viejos y el host podía cargar el lean.
+                etapa_clave = claves.get(clave) \
+                    if isinstance(claves, dict) else None
+                if etapa_clave == "gs" or (etapa_clave is None
+                                           and refl.get("stage")
+                                           == "gs"):
+                    salidas |= {(sufijo, extension)
+                                for sufijo in (
+                                    "_bg0", "_bg1", "_bg2",
+                                    "_bg3", "_bg4", "_bgv",
+                                    "_bl0", "_bl1", "_bl3")
+                                for extension in (
+                                    ".json", ".runtime.metal")}
+            permitidos[clave] = salidas
+        return permitidos[clave]
+    for f in list(carpeta.iterdir()):
+        m = re.fullmatch(r"([0-9a-f]{16})_b.*", f.name.casefold())
+        if not m:
+            continue
+        bajo = f.name.casefold()
+        extension = ".runtime.metal" \
+            if bajo.endswith(".runtime.metal") else ".json" \
+            if bajo.endswith(".json") else ""
+        sufijo = bajo[len(m.group(1)):-len(extension)] \
+            if extension else ""
+        if claves is not None and m.group(1) in claves \
+                and f.name == bajo and extension \
+                and (sufijo, extension) in \
+                salidas_permitidas(m.group(1)) \
+                and f.is_file() and not f.is_symlink():
+            # Se queda solo la salida de verdad de la clave
+            # pedida: .json/.runtime.metal regulares. Un
+            # .metallib/.metal plano viejo ganaba a la fuente
+            # sellada (el host carga el metallib antes), y un
+            # enlace/carpeta/FIFO con el nombre exacto, un
+            # .json.tmp-* de atomic_json o una extensión ajena
+            # se quedaban y viajaban en el pack si la
+            # conversión quedaba pendiente.
+            continue
+        try:
+            _limpiar_dir(f, "la salida Metal anterior")
+        except Error:
+            pass
+
+
+def _borrar_clave_msl(carpeta, clave):
+    """Salidas de una clave por nombre, sin recorrer la carpeta:
+    recorrerla por shader era cuadrático en packs de miles. En
+    APFS el nombre exacto también abre/borra su variante de
+    mayúsculas, así que no hace falta buscarla."""
+    for sufijo in ("_b", "_bp", "_bv", "_bd", "_bx", "_bf",
+                   "_bpv", "_bg0", "_bg1", "_bg2", "_bg3",
+                   "_bg4", "_bl0", "_bl1", "_bl3", "_bgv"):
+        for ext in (".json", ".metal", ".runtime.metal",
+                    ".metallib"):
+            f = carpeta / f"{clave}{sufijo}{ext}"
+            if f.is_symlink() or f.exists():
+                try:
+                    _limpiar_dir(f, "la salida Metal anterior")
+                except Error:
+                    pass
+
+
+def _retirar_imagen_msl(carpeta):
+    """Fuera la b-<host>.img y su variante de caso al sellar:
+    retirar solo el nombre exacto dejaba una B-<host>.IMG
+    aparecida durante la conversión (en APFS es la imagen que
+    el host abre; en un sistema que distingue caso es un
+    archivo distinto que viaja al pack) y el digest, que la
+    rechaza con None, hacía morir el sellado tras la ventana
+    larga en vez de retirarla como al resto de extras."""
+    imagen = Path(str(carpeta) + ".img")
+    try:
+        hermanas = list(carpeta.parent.iterdir())
+    except OSError:
+        hermanas = [imagen]
+    for f in hermanas:
+        if f.name.casefold() == imagen.name.casefold() \
+                and (f.is_symlink() or f.exists()):
+            _limpiar_dir(f, "la imagen Metal anterior")
+
+
+def _finish_apple(ctx, modulos, cadena, carpeta, trabajo_msl,
+                  pares, pc_of, bf_want, facts, loc, localizar,
+                  fn_cross):
+    """Namespace con finish()/job_for() de apple-tools/
+    dmsh_build.py tomados por AST y sus globales puestos a mano:
+    un solo destino (pack/msl/b-<host>), SOURCE_ONLY (MSL en
+    fuente, sin xcrun) y spawn_run en proceso. Nada de su nivel
+    de módulo se ejecuta: ni el build, ni tool_lock, ni la caché
+    de Mac, ni los pools de procesos/hilos."""
+    import ast
+    import collections
+    import mmap
+    import subprocess
+    import tempfile
+    import threading
+    import time
+    import types
+    xl_token = "__pn_dmsh_xlate__"
+    cross_token = "__pn_pn_spv_msl__"
+
+    def cola_log(ruta):
+        """Cola del log de esta llamada, acotada y sin seguir
+        enlaces: read_text() entero de un log desbocado (el
+        motivo de SPIRV-Cross puede volcar el shader) retenía
+        todo en RAM por shader para quedarse con 2000."""
+        try:
+            fd = os.open(ruta, os.O_RDONLY
+                         | getattr(os, "O_NONBLOCK", 0)
+                         | getattr(os, "O_NOFOLLOW", 0))
+            with os.fdopen(fd, "rb") as f:
+                datos = os.fstat(f.fileno())
+                if not stat.S_ISREG(datos.st_mode):
+                    return ""
+                f.seek(max(0, datos.st_size - 8192))
+                return f.read(8192).decode(
+                    "utf-8", "replace")[-2000:]
+        except OSError:
+            return ""
+
+    def retirar(ruta):
+        # unlink de una carpeta plantada (la limpieza inicial
+        # perdona lo que no puede limpiar) moría con
+        # IsADirectoryError crudo dentro de finish(), en vez
+        # de un 127 con motivo como el resto de malformados.
+        try:
+            Path(ruta).unlink(missing_ok=True)
+            return True
+        except OSError:
+            return False
+
+    def spawn_run(argv, capture_output=True, text=True,
+                  check=False, **_kw):
+        resultado = types.SimpleNamespace(
+            returncode=127, stdout="", stderr="")
+        # Nada se traga en silencio: un input=/timeout=/cwd=
+        # futuro de dmsh_build ignorado convertía sin su
+        # entrada o sin su límite fingiendo la forma pedida,
+        # y un argv en bytes se volvía "b'...'" con str().
+        # argv lista/tupla de texto: una cadena se recorría por
+        # letras y un PathLike de bytes pasaba el isinstance y
+        # moría después en el join/json con TypeError crudo.
+        if _kw or capture_output is not True or text is not True \
+                or not isinstance(argv, (list, tuple)) \
+                or not argv or not all(
+                    isinstance(x, str)
+                    or (isinstance(x, os.PathLike)
+                        and isinstance(os.fspath(x), str))
+                    for x in argv):
+            resultado.stderr = (
+                "spawn_run en proceso solo acepta argv de "
+                "texto con capture_output/text: "
+                + ", ".join(sorted(_kw)) if _kw else
+                "spawn_run en proceso solo acepta argv de "
+                "texto con capture_output/text")
+            if check:
+                raise subprocess.CalledProcessError(
+                    resultado.returncode,
+                    list(argv) if isinstance(argv, (list, tuple))
+                    else [argv],
+                    output="", stderr=resultado.stderr)
+            return resultado
+        argv = [os.fspath(x) for x in argv]
+        if any("\x00" in x for x in argv):
+            # Con NUL, fsencode/ctypes truncan en silencio y
+            # se convertía otro archivo del nombrado.
+            resultado.stderr = "argv con un carácter NUL"
+            if check:
+                raise subprocess.CalledProcessError(
+                    resultado.returncode, argv,
+                    output="", stderr=resultado.stderr)
+            return resultado
+        if argv and argv[0] == xl_token and len(argv) == 3:
+            try:
+                fn = _traductor()
+            except Error as e:
+                resultado.returncode = 1
+                resultado.stderr = str(e)
+            else:
+                import ctypes
+                log = trabajo_msl / "msl-xlate.log"
+                # Log de esta llamada, no acumulado: el motivo de
+                # un shader anterior tapaba el de este y el archivo
+                # crecía sin tope en packs de miles. Y salida sin
+                # la anterior: un traductor que devuelve 0 sin
+                # escribir entregaba el .spv del shader anterior
+                # como si fuera este (la forma stdout de cross ya
+                # retiraba la suya; --output y xl no).
+                if not argv[1] or not argv[2] or _clave_ruta(
+                        str(Path(argv[1]).resolve())) == _clave_ruta(
+                        str(Path(argv[2]).resolve())):
+                    resultado.stderr = (
+                        "argv de dmsh_xlate con entrada o salida "
+                        "vacías, o salida igual a la entrada")
+                elif not retirar(log) or not retirar(argv[2]):
+                    resultado.stderr = (
+                        "no se pudo retirar el log o la salida "
+                        "anterior de la conversión")
+                else:
+                    args = (ctypes.c_char_p * 2)(
+                        os.fsencode(argv[1]), os.fsencode(argv[2]))
+                    resultado.returncode = fn(
+                        2, args, os.fsencode(log))
+                    resultado.stderr = cola_log(log)
+                    if resultado.returncode == 0 and not (
+                            Path(argv[2]).is_file()
+                            and not Path(argv[2]).is_symlink()
+                            and Path(argv[2]).stat().st_size > 0):
+                        resultado.returncode = 1
+                        resultado.stderr = (
+                            "el traductor de shaders no escribió "
+                            "su salida")
+        elif argv and argv[0] == cross_token and len(argv) >= 2:
+            # Las tres formas reales de dmsh_build: cross_msl
+            # [*XC, spv, --output, msl], geometría [*XC, spv] a
+            # stdout y gs_slice [spv, --version, 450] con el spv
+            # PRIMERO. Tomar args[-1] como spv convertía el
+            # «450» de gs_slice en entrada y todo geometry
+            # slice moría contra el motor real. El spv es el
+            # único posicional; --msl-version/--version llevan
+            # valor y --output nombra la salida.
+            spv = salida = None
+            opciones = []
+            args = argv[1:]
+            i = 0
+            while i < len(args):
+                arg = args[i]
+                if arg in ("--output", "--msl-version",
+                           "--version") and i + 1 >= len(args):
+                    spv = None
+                    break
+                elif arg == "--output":
+                    salida = args[i + 1]
+                    i += 2
+                elif arg in ("--msl-version", "--version"):
+                    opciones += [arg, args[i + 1]]
+                    i += 2
+                elif arg == "--":
+                    # Terminador de la CLI: lo siguiente es el
+                    # posicional aunque empiece por guiones.
+                    if spv is None and i + 1 < len(args) \
+                            and i + 2 == len(args):
+                        spv = args[i + 1]
+                        i += 2
+                    else:
+                        spv = None
+                        break
+                elif arg.startswith("--"):
+                    opciones.append(arg)
+                    i += 1
+                elif arg.startswith("-") and arg != "-":
+                    # Opción corta (-o…) no es el .spv: tomarla
+                    # como posicional convertía el archivo
+                    # equivocado o moría con motivo falso.
+                    spv = None
+                    break
+                elif spv is None:
+                    spv = arg
+                    i += 1
+                else:
+                    spv = None
+                    break
+            if spv is None:
+                resultado.stderr = (
+                    "argv de spirv-cross sin un único .spv: "
+                    + " ".join(argv[:4]))
+                if check:
+                    raise subprocess.CalledProcessError(
+                        resultado.returncode, argv,
+                        output="", stderr=resultado.stderr)
+                return resultado
+            if not spv or salida == "" or (
+                    salida is not None and _clave_ruta(
+                        str(Path(salida).resolve()))
+                    == _clave_ruta(str(Path(spv).resolve()))):
+                # Vacío no es una ruta, y salida = entrada (otra
+                # grafía/caso en APFS) destruía el .spv al
+                # publicar: el nativo solo compara el texto.
+                resultado.stderr = (
+                    "argv de spirv-cross con .spv o salida "
+                    "vacíos, o salida igual a la entrada")
+                if check:
+                    raise subprocess.CalledProcessError(
+                        resultado.returncode, argv,
+                        output="", stderr=resultado.stderr)
+                return resultado
+            destino = salida or str(
+                trabajo_msl / "cross-stdout.metal")
+            # También con --output (r46): retirar solo la de
+            # stdout dejaba que un cross que devuelve 0 sin
+            # escribir entregara el MSL del shader anterior
+            # como salida de este.
+            if not retirar(destino):
+                resultado.stderr = (
+                    "no se pudo retirar la salida anterior "
+                    "de spirv-cross")
+                if check:
+                    raise subprocess.CalledProcessError(
+                        resultado.returncode, argv,
+                        output="", stderr=resultado.stderr)
+                return resultado
+            # Sin la salida anterior (retirada arriba): un cross
+            # que devuelve 0 sin escribir no debe entregar el
+            # MSL del shader anterior como stdout de este.
+            trabajo = [{
+                "key": Path(spv).stem, "spv": spv,
+                "output": destino,
+                "mode": "glsl" if "--version" in opciones
+                        else "msl",
+                "options": opciones}]
+            job_ruta = trabajo_msl / "cross-job.json"
+            log = trabajo_msl / "cross.log"
+            if not retirar(log) or not retirar(job_ruta):
+                resultado.stderr = (
+                    "no se pudo retirar el job/log anterior "
+                    "de spirv-cross")
+                if check:
+                    raise subprocess.CalledProcessError(
+                        resultado.returncode, argv,
+                        output="", stderr=resultado.stderr)
+                return resultado
+            # ensure_ascii=False: el lector JSON del motor
+            # rechaza escapes \uXXXX y una ruta con ñ/acentos
+            # (carpeta del jugador) mataba todos los trabajos.
+            # Sin seguir enlaces: write_text sobre un
+            # cross-job.json enlazado (la limpieza inicial
+            # perdona lo que no puede limpiar) escribía el
+            # job fuera de la carpeta de trabajo.
+            try:
+                fd = os.open(job_ruta, os.O_WRONLY | os.O_CREAT
+                             | os.O_EXCL
+                             | getattr(os, "O_NONBLOCK", 0)
+                             | getattr(os, "O_NOFOLLOW", 0), 0o644)
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    f.write(json.dumps(trabajo, ensure_ascii=False))
+            except OSError:
+                resultado.stderr = (
+                    "no se pudo escribir el job de spirv-cross")
+                if check:
+                    raise subprocess.CalledProcessError(
+                        resultado.returncode, argv,
+                        output="", stderr=resultado.stderr)
+                return resultado
+            resultado.returncode = fn_cross(
+                os.fsencode(job_ruta),
+                os.fsencode(trabajo_msl), os.fsencode(log))
+            resultado.stderr = cola_log(log)
+            if salida is not None and resultado.returncode == 0 \
+                    and not (Path(destino).is_file()
+                             and not Path(destino).is_symlink()
+                             and Path(destino).stat().st_size > 0):
+                # 0 sin escribir ya no entrega la salida vieja
+                # (retirada arriba), pero tampoco es un éxito:
+                # dmsh_build leería un archivo ausente/vacío.
+                resultado.returncode = 1
+                resultado.stderr = (
+                    "la entrada nativa SPIRV-Cross no "
+                    "escribió su salida")
+            if salida is None and resultado.returncode == 0:
+                try:
+                    fd = os.open(destino, os.O_RDONLY
+                                 | getattr(os, "O_NONBLOCK", 0)
+                                 | getattr(os, "O_NOFOLLOW", 0))
+                    with os.fdopen(fd, "rb") as f:
+                        datos = os.fstat(f.fileno())
+                        if not stat.S_ISREG(datos.st_mode) \
+                                or datos.st_size > (64 << 20):
+                            raise OSError("salida no regular")
+                        resultado.stdout = f.read(
+                            (64 << 20) + 1).decode(
+                                "utf-8", "replace")
+                    if len(resultado.stdout) > (64 << 20):
+                        raise OSError("salida enorme")
+                except OSError:
+                    resultado.returncode = 1
+                    resultado.stdout = ""
+                    resultado.stderr = (
+                        "la entrada nativa SPIRV-Cross no "
+                        "escribió su salida")
+        else:
+            resultado.stderr = (
+                "sin subprocesos en el packer: "
+                + " ".join(argv[:2]))
+        if check and resultado.returncode:
+            raise subprocess.CalledProcessError(
+                resultado.returncode, argv,
+                output=resultado.stdout,
+                stderr=resultado.stderr)
+        return resultado
+
+    def salida_host(label, nombre):
+        # partner_inputs/partner_reads piden <ps>_b.metal: aquí el
+        # MSL del pixel ya convertido es su .runtime.metal.
+        if label != "mac":
+            return None
+        if nombre.endswith("_b.metal"):
+            nombre = nombre[:-len(".metal")] + ".runtime.metal"
+        # Solo basename con forma de salida MSL: un ../ o una
+        # ruta absoluta leía fuera de la carpeta del host.
+        if not re.fullmatch(
+                r"[0-9a-f]{16}_b[a-z0-9]*\.runtime\.metal",
+                nombre):
+            return None
+        return _leer_bytes_acotado(carpeta / nombre, 64 << 20)
+
+    def clone_seguro(src, dst):
+        # copyfile seguía enlaces en los dos lados y colgaba
+        # en un FIFO: origen acotado por descriptor y destino
+        # limpio antes de escribir.
+        datos = _leer_bytes_acotado(Path(src), 64 << 20)
+        if datos is None:
+            raise OSError("clone: el origen no se puede leer")
+        _escribir_bytes_seguro(Path(dst), datos)
+
+    def rec_of(clave):
+        archivo, rec = localizar(clave)
+        if rec is None:
+            raise Error(f"el paquete no trae el shader {clave}")
+        return archivo, rec
+
+    cadena_mod = modulos["dmsh_chain"]
+    ns = {
+        "os": os, "re": re, "sys": sys, "json": json,
+        "struct": struct, "hashlib": hashlib, "shutil": shutil,
+        "subprocess": subprocess, "collections": collections,
+        "mmap": mmap, "tempfile": tempfile,
+        "threading": threading, "time": time,
+        "abi": modulos["dmsh_abi"],
+        "c1_guard": _c1_guard_conservador(),
+        "dmsh_pch": types.SimpleNamespace(
+            spawn_run=spawn_run,
+            compile=lambda *a, **k: (_ for _ in ()).throw(
+                OSError("sin xcrun en el packer"))),
+        "CHAIN": cadena, "SOURCE_ONLY": True,
+        "TARGETS": {"mac"}, "IOSOUT": None, "IOS_PULL": False,
+        "XLATE": xl_token, "SPIRV_CROSS": cross_token,
+        "XC": [*cadena_mod.CROSS_MSL, "--msl-pad-fragment-output"],
+        "FACTS": facts, "BF_WANT": bf_want, "PAIRS": pares,
+        # Sin RT en esta etapa (las claves rt no entran en
+        # claves): owned_output prestado los nombra y un
+        # NameError ahí mataría el shader, no la etapa entera.
+        "BUILD_RT": False, "RT_KEYS": set(), "INPUTS": "",
+        "STAMP_BEFORE": {"mac": ""},
+        "loc": loc, "pc_of": pc_of, "w": str(trabajo_msl),
+        "output": salida_host, "rec_of": rec_of,
+        "stage_dir": lambda label: str(carpeta)
+                     if label == "mac" else "",
+        "label_dir": lambda label: str(carpeta)
+                     if label == "mac" else "",
+        "clone": clone_seguro,
+    }
+    for nombre, modulo in modulos.items():
+        ns[nombre] = modulo
+    fuente = _leer_fuente(
+        ctx.herramientas / "apple-tools" / "dmsh_build.py")
+    try:
+        arbol = ast.parse(fuente)
+    except (SyntaxError, RecursionError, ValueError):
+        raise Error("dmsh_build.py no se puede leer: "
+                    "packer incompleto") from None
+    queridos = {"SG_OPS", "SG_BUILTINS", "TF_SLOT", "RULES",
+                "VIN_STATS", "PULL_STATS", "BC_STATS",
+                "SIDE_STATS", "BF_STATS", "PV_STATS"}
+    for nodo in arbol.body:
+        if isinstance(nodo, (ast.FunctionDef, ast.ClassDef)):
+            exec(compile(ast.Module(body=[nodo],
+                                    type_ignores=[]),
+                         "apple-tools/dmsh_build.py", "exec"), ns)
+        elif isinstance(nodo, ast.Assign) \
+                and len(nodo.targets) == 1 \
+                and isinstance(nodo.targets[0], ast.Name) \
+                and nodo.targets[0].id in queridos:
+            exec(compile(ast.Module(body=[nodo],
+                                    type_ignores=[]),
+                         "apple-tools/dmsh_build.py", "exec"), ns)
+    # Los overrides van despues del exec: las funciones prestadas
+    # stage_dir/output/clone/rec_of pisan los de arriba y usan la
+    # cache/STAGE_DIR de Mac, que aqui no existen.
+    ns["stage_dir"] = lambda label: str(carpeta) \
+        if label == "mac" else ""
+    ns["label_dir"] = ns["stage_dir"]
+    ns["output"] = salida_host
+    ns["rec_of"] = rec_of
+    ns["clone"] = clone_seguro
+    ns["MTL"] = ns["SourceOutputs"]()
+    # Las salidas de finish() van a la carpeta del host, no a un
+    # stage de Mac: stage_dir ya lo dice; write_refl heredado
+    # escribe ahí el .json con chain = cadena del host.
+    return ns
+
+
+def _convertir_msl(ctx, claves, loc, destino_spv, sello_spv,
+                   localizar, facts):
+    """Etapa SPV -> MSL: de shaders/spv-<cadena packer>/ a
+    pack/msl/b-<cadena host>/, en el orden pixel -> vertex (vs_pad
+    lee el MSL de sus pixel). Reuse solo con sello-msl que casa
+    (juego, inputs Apple, cadena host y sello SPIR-V entero, que
+    ya lleva extra/codigo/binario: actualizar la app o las
+    reescrituras reconvierte en vez de reusar MSL de otra cadena)
+    y salida válida por clave. Sin pn_spv_msl_main no se finge:
+    marca pendiente con el motivo y la librería SPIR-V sellada
+    sigue valiendo para cuando la entrada exista."""
+    import gc
+    cadena, inputs, carpeta = _sellar_msl(ctx)
+    sello = (f"game\t{ctx.g.id}\ninputs\t{inputs}\n"
+             f"chain\t{cadena}\nspv\t"
+             f"{hashlib.sha256(sello_spv.encode()).hexdigest()[:16]}\n"
+             f"shaders\t{len(claves)}\n")
+    sello_ruta = carpeta / "sello-msl.tsv"
+    try:
+        previo = "\n".join(
+            linea for linea in _lineas_registro(sello_ruta)
+            if linea) + "\n"
+    except Error:
+        previo = ""
+    salidas_ruta = carpeta / "salidas-msl.tsv"
+    if previo != sello:
+        # Salidas de otro sello (otro perfil/código/binario): el
+        # host las cargaría por clave con el sello nuevo encima.
+        _borrar_salidas_msl(carpeta)
+        _limpiar_dir(salidas_ruta, "el sello de salidas Metal anterior")
+    else:
+        _borrar_salidas_msl(
+            carpeta, {k: loc[k][0][:2] for k in claves})
+    # Sello antes de convertir, como la marca SPIR-V: cancelar a
+    # mitad no obliga a reconvertir lo ya hecho al reintentar. La
+    # completitud se mira por clave, no por el sello.
+    escribir_lf(sello_ruta, sello)
+    pendientes = [k for k in claves
+                  if not _msl_clave_valida(
+                      carpeta, k, cadena, loc[k][0][:2])]
+    # Digest de contenido de la conversión completa anterior:
+    # la forma por clave no ve un .runtime.metal cortado tras
+    # el entry point ni un json sin un lateral, así que con
+    # digest que no casa se reconvierte el conjunto entero (no
+    # se sabe qué clave es la cortada y sellar el resto a
+    # ciegas dejaría la degradada dentro). Sin digest
+    # (conversión de antes del sello) manda la forma una vez y
+    # abajo se deja sellado; el digest viejo se queda durante
+    # la reconversión, así cancelar a mitad no lo sustituye
+    # por uno de salidas a medias.
+    digest_previo = _leer_digest_salidas(salidas_ruta) \
+        if previo == sello else None
+    marca = ctx.trabajo / "shaders" / "msl-pendiente.tsv"
+    if not pendientes:
+        # Forma completa: poda e imagen fuera antes de
+        # comparar/sellar. El digest incluye todo lo presente
+        # (r42) y ahora también la .img, así que un extra o
+        # una imagen aparecidos tras el sello anterior —o
+        # durante una conversión anterior— quedaban sellados
+        # como legítimos; retirarlos aquí recupera el reuse
+        # si las salidas legítimas no cambiaron y no firma
+        # nada ajeno. Con pendientes no se toca la imagen:
+        # puede ser la única librería hasta que la
+        # conversión termine y selle la carpeta.
+        _borrar_salidas_msl(
+            carpeta, {k: loc[k][0][:2] for k in claves})
+        _retirar_imagen_msl(carpeta)
+        digest = _digest_salidas_msl(carpeta, claves)
+        if digest is None:
+            raise Error("las salidas Metal no se pudieron sellar: "
+                        "vuelve a construir")
+        if digest_previo is None or digest_previo == digest:
+            escribir_lf(salidas_ruta, f"salidas\t{digest}\n")
+            _limpiar_dir(marca, "la marca Metal pendiente")
+            progreso(len(claves), len(claves),
+                     "shaders Metal ya convertidos")
+            return len(claves), 0
+        # Digest que no casa tras podar: una salida legítima
+        # está cortada/cambiada y la forma no lo ve; se
+        # reconvierte el conjunto entero.
+        pendientes = list(claves)
+    fn_cross = _cross_nativo()
+    if fn_cross is None:
+        escribir_lf(
+            marca,
+            "motivo\tpn_spv_msl_main no está enlazado en la app\n"
+            f"pendientes\t{len(pendientes)}\n"
+            f"shaders\t{len(claves)}\n")
+        progreso(len(claves) - len(pendientes), len(claves),
+                 "shaders a SPIR-V; falta la entrada nativa "
+                 "SPIRV-Cross para el Metal")
+        return len(claves) - len(pendientes), len(pendientes)
+    trabajo_msl = ctx.trabajo / "shaders" / "msl"
+    if trabajo_msl.is_symlink() or (trabajo_msl.exists()
+                                    and not trabajo_msl.is_dir()):
+        raise Error("la carpeta de conversión Metal no es una "
+                    "carpeta de trabajo: vuelve a construir")
+    trabajo_msl.mkdir(parents=True, exist_ok=True)
+    for resto in list(trabajo_msl.iterdir()):
+        try:
+            _limpiar_dir(resto, "la conversión Metal anterior")
+        except Error:
+            pass
+    # Cerrojo de imports durante toda la ventana Apple
+    # (import + dmsh_wrap en sys.modules mientras finish()
+    # convierte): otro hilo Python no debe importar un dmsh_*
+    # a mitad del intercambio.
+    # with, no acquire/try/release a mano: cancelar entre el
+    # acquire y el try (o dentro del finally antes del
+    # release) dejaba el cerrojo tomado para siempre y la
+    # siguiente conversión moría contra sí misma.
+    with _cerrojo_imports():
+        modulos = _modulos_apple(ctx)
+        # cross_msl importa dmsh_wrap al llamar: se le deja el de
+        # apple-tools en sys.modules solo durante la conversión y se
+        # restaura al salir, también cancelando.
+        wrap_previo = sys.modules.get("dmsh_wrap")
+        sys.modules["dmsh_wrap"] = modulos["dmsh_wrap"]
+        hechos = len(claves) - len(pendientes)
+        fallos = 0
+        try:
+            ns = _finish_apple(
+                ctx, modulos, cadena, carpeta, trabajo_msl,
+                _pares_msl(ctx), _pc_paired(ctx), _bf_want(ctx),
+                facts, loc, localizar, fn_cross)
+            orden = sorted(
+                pendientes,
+                key=lambda k: 0 if loc[k][0].startswith("ps") else 1)
+            for clave in orden:
+                etapa = loc[clave][0][:2]
+                if fallos and etapa != "ps":
+                    # vs_pad lee el MSL de sus pixel: convertir
+                    # el vertex con un pixel fallido lo dejaba
+                    # «válido» y al reintentar solo se
+                    # reconvertía el pixel, reusando un vs_pad
+                    # hecho sin él (o con el anterior).
+                    continue
+                try:
+                    archivo, rec = localizar(clave)
+                    if rec is None:
+                        raise Error("el paquete no trae el shader")
+                    for sufijo in (".spv", ".res.json"):
+                        origen = destino_spv / f"{clave}{sufijo}"
+                        destino = trabajo_msl / f"{clave}{sufijo}"
+                        _limpiar_dir(destino,
+                                     "el shader Metal anterior")
+                        # Acotado por descriptor: copyfile
+                        # seguía un enlace y colgaba en un
+                        # FIFO sustituido tras la traducción.
+                        datos = _leer_bytes_acotado(
+                            origen, 64 << 20)
+                        if datos is None:
+                            raise Error(
+                                "el par SPIR-V no se puede leer")
+                        _escribir_bytes_seguro(destino, datos)
+                    job, c1 = ns["job_for"](
+                        clave, archivo, rec, str(trabajo_msl))
+                    # Fuera la salida anterior de esta clave antes de
+                    # finish(): un .metallib/.runtime.metal viejo con
+                    # el .json nuevo es la mezcla que el host carga.
+                    _borrar_clave_msl(carpeta, clave)
+                    estado, motivo, _refl = ns["finish"](
+                        clave, str(trabajo_msl), job, c1)
+                    if estado != "ok":
+                        raise Error(motivo or estado)
+                    if not _msl_clave_valida(carpeta, clave, cadena,
+                                             etapa):
+                        raise Error("la salida Metal no verifica")
+                except KeyboardInterrupt:
+                    raise
+                except BaseException as e:
+                    fallos += 1
+                    _borrar_clave_msl(carpeta, clave)
+                    escribir_lf(
+                        trabajo_msl / f"{clave}.log",
+                        _sanear_motivo(
+                            f"{type(e).__name__}: {e}", 600) + "\n")
+                else:
+                    hechos += 1
+                    # La copia .metal plana de finish() no viaja: el
+                    # host lee .runtime.metal y duplicarla por shader
+                    # inflaba el pack sin lector.
+                    # Todos, laterales incluidos: _bp/_bv/_bd/
+                    # _bx/_bf/_bpv planos viajaban en el pack
+                    # duplicando su .runtime.metal sin lector.
+                    for sufijo in ("_b", "_bp", "_bv", "_bd",
+                                   "_bx", "_bf", "_bpv", "_bg0",
+                                   "_bg1", "_bg2", "_bg3", "_bg4",
+                                   "_bl0", "_bl1", "_bl3", "_bgv"):
+                        f = carpeta / f"{clave}{sufijo}.metal"
+                        if f.is_symlink() or f.exists():
+                            try:
+                                _limpiar_dir(f, "la copia MSL plana")
+                            except Error:
+                                pass
+                if (hechos + fallos) % 64 == 0:
+                    progreso(hechos, len(claves),
+                             "convirtiendo shaders a Metal")
+                if (hechos + fallos) % 256 == 0:
+                    # Las reescrituras crean cadenas de MB por shader
+                    # y los ciclos de excepciones/módulos prestados
+                    # retienen memoria entre shaders si el GC de
+                    # CPython no pasa en un pack de miles.
+                    gc.collect()
+        finally:
+            # Si cancelar cae aquí, el with de fuera suelta
+            # el cerrojo igualmente al salir.
+            if wrap_previo is None:
+                sys.modules.pop("dmsh_wrap", None)
+            else:
+                sys.modules["dmsh_wrap"] = wrap_previo
+    if fallos:
+        # Pendientes de verdad: los vertex saltados por un
+        # pixel fallido también quedan sin convertir y la
+        # marca contaba solo los fallos directos.
+        pendientes_marca = sum(
+            1 for k in claves
+            if not _msl_clave_valida(carpeta, k, cadena,
+                                     loc[k][0][:2]))
+        escribir_lf(
+            marca,
+            "motivo\tshaders que no convirtieron a Metal\n"
+            f"pendientes\t{pendientes_marca}\n"
+            f"shaders\t{len(claves)}\n")
+        raise Error(f"{fallos} shaders no se pudieron convertir "
+                    "a Metal; ver shaders/msl/*.log")
+    # Sello de contenido solo con el conjunto entero válido:
+    # escribirlo con fallos/pendientes sellaría salidas a
+    # medias como la conversión buena. Poda e imagen fuera
+    # justo antes de sellar, como en el reuse: un extra o
+    # una .img aparecidos durante la conversión —la ventana
+    # larga— entraban en el digest y quedaban firmados como
+    # legítimos, con el host cargando por clave/imagen un
+    # shader que ninguna conversión produjo.
+    _borrar_salidas_msl(carpeta,
+                        {k: loc[k][0][:2] for k in claves})
+    _retirar_imagen_msl(carpeta)
+    digest = _digest_salidas_msl(carpeta, claves)
+    if digest is None:
+        raise Error("las salidas Metal no se pudieron sellar: "
+                    "vuelve a construir")
+    escribir_lf(salidas_ruta, f"salidas\t{digest}\n")
+    _limpiar_dir(marca, "la marca Metal pendiente")
+    progreso(len(claves), len(claves),
+             "shaders convertidos a Metal")
+    return hechos, 0
+
+
+def _version_cadena(dmsh_chain):
+    """Versión de la cadena SPIR-V como componente de ruta
+    (spv-<versión>) y fila de sello: una versión con / o ..
+    escribía/limpiaba fuera del pack y una con salto
+    inyectaba filas en el sello."""
+    version = dmsh_chain.version()
+    if not isinstance(version, str) or not re.fullmatch(
+            r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", version) \
+            or ".." in version:
+        raise Error("la versión de la cadena de shaders no es "
+                    "válida: packer incompleto")
+    return version
+
+
+def _inputs_cadena(dmsh_chain, g):
+    """Inputs de la cadena como fila de sello: texto corto sin
+    controles, o el sello se partía en filas ajenas."""
+    inputs = dmsh_chain.inputs(g)
+    if not isinstance(inputs, str) or len(inputs) > 4096 \
+            or not _sin_controles(inputs) or "\t" in inputs:
+        raise Error("los inputs de la cadena de shaders no "
+                    "son válidos: packer incompleto")
+    return inputs
+
+
+def _podar_extras_spv(destino, claves):
+    """Fuera de la librería SPIR-V toda salida que no sea el
+    par exacto pedido: pares de claves que el mapa ya no
+    pide (un .spv de un kit anterior quedaba y el host podía
+    cargar por clave un shader con los bindings de otra
+    versión), la variante de caso de un par pedido y el
+    .metal/.metallib/.json junto al SPIR-V (la carga
+    alternativa del motor lee Metal de esta carpeta y la
+    conversión iOS nunca lo escribe aquí). Se poda al
+    empezar y otra vez justo antes de sellar el digest: el
+    digest incluye todo lo presente (r42), así que un extra
+    aparecido durante la propia traducción —la ventana
+    larga— quedaba sellado como legítimo y terminar lo
+    aceptaba; podar antes de sellar lo retira en vez de
+    firmarlo."""
+    exactos = {f"{k}{s}" for k in claves
+               for s in (".spv", ".res.json")}
+    for viejo in list(destino.iterdir()):
+        bajo = viejo.name.casefold()
+        if not bajo.endswith((".spv", ".res.json", ".metal",
+                              ".metallib", ".json")):
+            continue
+        if viejo.name not in exactos:
+            _limpiar_dir(viejo,
+                         "los shaders que ya no pide el perfil")
+
+
 def etapa_shaders(a):
     ctx = Contexto(a)
+    _exigir_entradas_estables(ctx.trabajo)
     pa = ctx.pack_android
     sys.path.insert(0, str(ctx.herramientas / "packer"))
     import dmsh_abi as abi
     import dmsh_ampere
     import dmsh_chain
     import dmsh_facts
+    # shaders/ o pkg por enlace: sin-shaders se escribía/borraba
+    # fuera y el paquete leído era el de fuera de trabajo.
+    if (ctx.trabajo / "shaders").is_symlink() or (
+            (ctx.trabajo / "shaders").exists()
+            and not (ctx.trabajo / "shaders").is_dir()):
+        raise Error("la carpeta de shaders no es una carpeta de "
+                    "trabajo: vuelve a construir")
     pkg = ctx.trabajo / "shaders" / "pkg"
-    if not pkg.is_dir():
+    if pkg.is_symlink() or not pkg.is_dir():
         raise Error("falta el paquete de shaders: la etapa de encontrar no terminó")
     mapa = ctx.game.table_path(ctx.g.dir, "shader_map.tsv")
-    if not mapa.is_file() or not pa.map_keys(mapa):
+    # map_keys lee el mapa entero: llamarlo dos veces seguidas
+    # (y otra vez al construir loc) era leer decenas de MB de
+    # más en cada etapa de shaders.
+    hay_mapa = mapa.is_file() and bool(pa.map_keys(mapa))
+    if hay_mapa:
+        # Hay shaders: una marca sin-shaders de un kit anterior no
+        # debe hacer que terminar omita la librería del pack.
+        _limpiar_dir(ctx.trabajo / "shaders" / "sin-shaders.tsv",
+                     "la marca sin-shaders anterior")
+    if not hay_mapa:
         if pa.no_nvn_shaders(ctx.g):
             escribir_lf(ctx.trabajo / "shaders" / "sin-shaders.tsv", "sin_nvn\t1\n")
+            # Sin NVN no hay librería Metal que valga: una
+            # b-<cadena> de un kit anterior quedaba en el pack y
+            # el host la cargaba para un juego que no la pide.
+            _podar_msl(ctx, None)
+            _limpiar_dir(ctx.trabajo / "shaders"
+                         / "msl-pendiente.tsv",
+                         "la marca Metal pendiente")
             progreso(1, 1, "este juego no usa shaders NVN")
             return 0
         raise Error("el perfil no trae shader_map.tsv: no se sabe qué shaders hacer")
@@ -1408,14 +8606,18 @@ def etapa_shaders(a):
     import collections
     import mmap
     import re
-    fuente = (ctx.herramientas / "packer" / "dmsh_build.py").read_text(encoding="utf-8")
+    fuente = _leer_fuente(ctx.herramientas / "packer" / "dmsh_build.py")
     ns = {"os": os, "re": re, "mmap": mmap, "sys": sys, "struct": struct,
           "collections": collections, "abi": abi, "dmsh_ampere": dmsh_ampere,
           "FACTS": dmsh_facts.load(),
           "TEX_BASE": abi.C2_TEX, "IMG_BASE": abi.C2_IMG,
           "IMG_SLOTS": abi.C2_IMG_SLOTS, "SEPTEX_BASE": abi.C2_SEPTEX,
           "SEPTEX_SLOT0": abi.SEPTEX_SLOT0, "SAMP_BASE": abi.C2_SAMP}
-    arbol = ast.parse(fuente)
+    try:
+        arbol = ast.parse(fuente)
+    except (SyntaxError, RecursionError, ValueError):
+        raise Error("dmsh_build.py no se puede leer: "
+                    "packer incompleto") from None
     for nodo in arbol.body:
         if isinstance(nodo, ast.FunctionDef):
             exec(compile(ast.Module(body=[nodo], type_ignores=[]),
@@ -1426,15 +8628,26 @@ def etapa_shaders(a):
     # job_for name[:2]); antes se pasaba c[4] (la ruta fuente) y todo
     # job nacía con etapa «/g»/«ro»…: ningún shader traducía bien.
     loc = {}
-    for linea in mapa.read_text(encoding="utf-8", errors="replace").splitlines():
+    for linea in _lineas_archivo(mapa):
         c = linea.rstrip("\n").split("\t")
-        if len(c) > 4 and c[0].endswith(".bin"):
+        if c and c[0].lower().endswith(".bin") and len(c) <= 4:
+            raise Error("el shader_map.tsv del perfil trae una fila "
+                        f"incompleta ({c[0]!r}): no se omite un shader "
+                        "en silencio")
+        # .BIN en mayúsculas también es fila de paquete: se
+        # ignoraba y el shader salía del pack en silencio; la
+        # validación de abajo la rechaza con motivo.
+        if len(c) > 4 and c[0].lower().endswith(".bin"):
             # La clave es un nombre de archivo de salida y el
             # paquete una ruta de entrada: una clave con ../ o un
             # paquete fuera de pkg/ escribía/leía fuera del pack.
             if not re.fullmatch(r"[0-9a-f]{16}", c[3]) \
-                    or not re.fullmatch(r"[A-Za-z0-9_.-]+\.bin", c[0]) \
-                    or ".." in c[0] or not c[1].isdigit():
+                    or not re.fullmatch(
+                        r"(vs|ps|cs|gs|ds|hs|ts|ms)_[A-Za-z0-9_.-]+\.bin",
+                        c[0]) \
+                    or ".." in c[0] \
+                    or not re.fullmatch(r"[0-9]{1,10}", c[1]) \
+                    or _etapa_fila_mapa(c) is None:
                 raise Error("el shader_map.tsv del perfil trae una fila "
                             f"que no se puede usar ({c[0]!r} #{c[1]!r} "
                             f"{c[3]!r}): no se traduce a ciegas")
@@ -1442,26 +8655,66 @@ def etapa_shaders(a):
                 raise Error(f"el shader_map.tsv repite la clave {c[3]} "
                             "en dos sitios: no se sabe cuál vale")
             loc[c[3]] = (c[0], int(c[1]))
-    ausentes = set()
-    if (pkg / "_absent.tsv").is_file():
-        ausentes = set((pkg / "_absent.tsv").read_text().split())
-    destino = ctx.pack / "shaders" / f"spv-{dmsh_chain.version()}"
+    ausentes = _claves_ausentes(pkg / "_absent.tsv", set(loc))
+    if ausentes:
+        # Solo pueden faltar los que el perfil permite que falten
+        # en esta versión: un _absent.tsv viejo/plantado saltaba
+        # shaders obligatorios y la librería se daba por terminada.
+        permitidos = pa.may_lack(ctx.g, ctx.ver,
+                                 pa.other_version_keys(ctx.g, ctx.ver))
+        if duros := sorted(ausentes - permitidos):
+            raise Error(f"el paquete marca ausentes {len(duros)} "
+                        "shaders que esta versión sí trae (primero "
+                        f"{duros[0]}): vuelve a construir")
+    cadena_packer = _version_cadena(dmsh_chain)
+    inputs_packer = _inputs_cadena(dmsh_chain, ctx.g)
+    destino = ctx.pack / "shaders" / f"spv-{cadena_packer}"
+    # pack/shaders o el destino por enlace: el sello y los pares
+    # se escribían/borraban fuera del pack.
+    if (ctx.pack / "shaders").is_symlink() or destino.is_symlink() or (
+            (ctx.pack / "shaders").exists()
+            and not (ctx.pack / "shaders").is_dir()):
+        raise Error("la carpeta de shaders del pack no es una "
+                    "carpeta del pack: vuelve a construir")
     destino.mkdir(parents=True, exist_ok=True)
     # Reuse de .spv solo con los mismos inputs de cadena/perfil: si
     # el kit o la cadena cambiaron, lo traducido antes no vale.
-    sello = (f"game\t{ctx.g.id}\ninputs\t{dmsh_chain.inputs(ctx.g)}\n"
-             f"chain\t{dmsh_chain.version()}\n")
+    sello = (f"game\t{ctx.g.id}\ninputs\t{inputs_packer}\n"
+             f"chain\t{cadena_packer}\n"
+             f"extra\t{_sello_extra_shaders(ctx)}\n"
+             f"codigo\t{_sello_codigo_shaders(ctx)}\n")
     sello_ruta = destino / "inputs.tsv"
+    marca_ruta = destino / "sello.tsv"
     previo = None
-    if sello_ruta.is_file():
-        previo = "\n".join(sello_ruta.read_text(
-            encoding="utf-8", errors="replace").splitlines()[:3]) + "\n"
+    for candidata in (marca_ruta, sello_ruta):
+        # (5 líneas: con codigo; un sello viejo de 4 no casa y
+        # la librería se retraduce una vez)
+        # Sin tope ni regular: un sello FIFO colgaba la etapa y
+        # uno de gigabytes se leía entero en RAM. Si no vale,
+        # no hay reuse (se limpia y se retraduce).
+        try:
+            previo = "\n".join(
+                _lineas_registro(candidata)[:5]) + "\n"
+            break
+        except Error:
+            continue
     if previo != sello:
         # Sin sello tampoco vale el reuse: un lote cancelado tras
         # mover .spv pero antes de escribir inputs.tsv dejaba
         # shaders de otro perfil/cadena contando como traducidos.
-        for viejo in list(destino.glob("*.spv")) + list(destino.glob("*.res.json")):
-            viejo.unlink(missing_ok=True)
+        # La carga alternativa del motor también lee las fuentes
+        # y reflexiones Metal junto al SPIR-V de esta versión.
+        # Una clave puede repetirse con otros bindings en otro perfil.
+        for viejo in destino.iterdir():
+            # Sin caso: un .SPV/.JSON/.METAL viejo en APFS se
+            # abre por el nombre en minúsculas y sobrevivía.
+            if viejo.name.casefold().endswith(
+                    (".spv", ".json", ".metal")):
+                _limpiar_dir(viejo, "los shaders de la cadena anterior")
+    # Sello antes de traducir: cancelar el primer build ya no borra
+    # todo lo traducido en el siguiente (inputs.tsv sigue siendo la
+    # marca de librería terminada que terminar exige).
+    escribir_lf(marca_ruta, sello)
     # Locate por hash (vk_android_build.locate): el índice del mapa
     # es del split que hizo el perfil; otro split numera distinto y
     # leer por índice daría el código de otro shader. Se verifica
@@ -1472,14 +8725,33 @@ def etapa_shaders(a):
     def registro(archivo, indice):
         if archivo not in paquetes:
             ruta = pkg / archivo
-            if not ruta.is_file():
+            if ruta.is_symlink() or not ruta.is_file():
                 return None
-            fd, offsets = ns["record_index"](str(ruta))
+            try:
+                fd, offsets = ns["record_index"](str(ruta))
+                if not isinstance(offsets, (list, tuple)) \
+                        or not offsets or not all(
+                            type(o) is int and o >= 0
+                            for o in offsets):
+                    os.close(fd)
+                    return None
+            except Exception:
+                # Paquete dañado: record_index moría con
+                # traceback crudo (y fd abierto) en vez de
+                # «el paquete no trae el shader» con motivo.
+                return None
             paquetes[archivo] = (fd, offsets, ruta)
         fd, offsets, ruta = paquetes[archivo]
         if not 0 <= indice < len(offsets) - 1:
             return None
-        return os.pread(fd, offsets[indice + 1] - offsets[indice], offsets[indice])
+        if offsets[indice + 1] - offsets[indice] > (64 << 20) \
+                or offsets[indice + 1] < offsets[indice]:
+            return None   # un registro así no es un shader: no a RAM
+        try:
+            return os.pread(fd, offsets[indice + 1]
+                            - offsets[indice], offsets[indice])
+        except OSError:
+            return None
     indice_claves = None
     def localizar(clave):
         nonlocal indice_claves
@@ -1490,30 +8762,104 @@ def etapa_shaders(a):
         if indice_claves is None:
             indice_claves = {}
             for f in sorted(pkg.glob("*.bin")):
+                if f.is_symlink() or not f.is_file():
+                    continue
                 if f.name in paquetes:
                     fd, offsets, _ruta = paquetes[f.name]
                 else:
-                    fd, offsets = ns["record_index"](str(f))
+                    try:
+                        fd, offsets = ns["record_index"](str(f))
+                        if not isinstance(offsets, (list, tuple)) \
+                                or not offsets or not all(
+                                    type(o) is int and o >= 0
+                                    for o in offsets):
+                            os.close(fd)
+                            continue
+                    except Exception:
+                        continue
                     paquetes[f.name] = (fd, offsets, f)
                 for j in range(len(offsets) - 1):
-                    r = os.pread(fd, offsets[j + 1] - offsets[j], offsets[j])
+                    if offsets[j + 1] - offsets[j] > (64 << 20) \
+                            or offsets[j + 1] < offsets[j]:
+                        continue
+                    try:
+                        r = os.pread(fd, offsets[j + 1]
+                                     - offsets[j], offsets[j])
+                    except OSError:
+                        continue
                     k = _clave_registro(r, skey)
                     if k:
-                        indice_claves.setdefault((f.name[:2], k), (f.name, r))
-        return indice_claves.get((archivo[:2], clave), (archivo, None))
+                        # Solo el sitio, no los bytes: retener cada
+                        # registro del paquete entero en RAM mataba
+                        # el proceso en juegos con muchos shaders.
+                        indice_claves.setdefault((f.name[:2], k),
+                                                 (f.name, j))
+        sitio = indice_claves.get((archivo[:2], clave))
+        if sitio is None:
+            return archivo, None
+        return sitio[0], registro(sitio[0], sitio[1])
     trabajo = ctx.trabajo / "shaders" / "xlate"
+    if trabajo.is_symlink() or (trabajo.exists()
+                                 and not trabajo.is_dir()):
+        raise Error("la carpeta de traducción no es una carpeta "
+                    "de trabajo: vuelve a construir")
     trabajo.mkdir(parents=True, exist_ok=True)
-    fn = _traductor()
-    claves = [k for k in loc if k not in ausentes]
+    fn = None        # perezoso: todo reuse no necesita NativeAOT
+    seleccionadas = _claves_seleccionadas(ctx, pa, set(loc))
+    claves = [k for k in loc if k not in ausentes
+              and (seleccionadas is None or k in seleccionadas)]
+    _podar_extras_spv(destino, claves)
+    # Digest de contenido de los pares de la librería completa
+    # anterior (fila pares de inputs.tsv, solo si ese inputs es
+    # de este sello): la forma por par no ve un .spv cortado en
+    # frontera de instrucción ni un .res.json sin un recurso,
+    # y reusarlos convertía a Metal el shader degradado. Si no
+    # casa, fuera los pares pedidos y se retraduce el conjunto
+    # (no se sabe cuál es el cortado). Sin fila (librería de
+    # antes del sello) manda la forma una vez y abajo se deja
+    # sellada; inputs.tsv solo se escribe al completar, así
+    # cancelar a mitad no pierde el reuse de lo traducido.
+    if previo == sello:
+        pares_previo = None
+        try:
+            filas_inputs = [linea for linea in
+                            _lineas_registro(sello_ruta) if linea]
+        except Error:
+            filas_inputs = []
+        if "\n".join(filas_inputs[:5]) + "\n" == sello:
+            for linea in filas_inputs[5:]:
+                clave_f, sep, valor = linea.partition("\t")
+                if sep and clave_f == "pares":
+                    pares_previo = valor if pares_previo is None \
+                        else ""
+        if pares_previo is not None and pares_previo != \
+                _digest_pares_spv(destino, claves):
+            for k in claves:
+                for sufijo in (".spv", ".res.json"):
+                    _limpiar_dir(destino / f"{k}{sufijo}",
+                                 "los pares SPIR-V que no casan "
+                                 "con su sello")
+    # xlate es scratch: logs/.spv/.res de claves de kits
+    # anteriores se acumulaban para siempre (un log por lote).
+    # Se poda al empezar a traducir, no al terminar: el log
+    # del fallo anterior sigue ahí hasta este momento.
+    for resto in list(trabajo.iterdir()):
+        try:
+            _limpiar_dir(resto, "la traducción anterior")
+        except Error:
+            pass
     hechos = fallos = 0
     lote = []
     try:
         for clave in claves:
             spv = destino / f"{clave}.spv"
             res = destino / f"{clave}.res.json"
-            if spv.is_file() and spv.stat().st_size > 0 \
-                    and res.is_file() and res.stat().st_size > 0:
+            if _spv_valido(spv, loc[clave][0][:2]) and _res_valido(
+                    res, clave, loc[clave][0][:2]):
                 hechos += 1
+                if hechos % 256 == 0:
+                    progreso(hechos, len(claves),
+                             "comprobando los shaders ya traducidos")
                 continue
             archivo, rec = localizar(clave)
             if rec is None:
@@ -1522,12 +8868,16 @@ def etapa_shaders(a):
                             "otro split u otra versión")
             job, _c1 = ns["job_for"](clave, archivo, rec, str(trabajo))
             lote.append(job)
+            if fn is None:
+                fn = _traductor()
             if len(lote) >= 64:
                 fallos += _traducir_lote(fn, lote, trabajo, destino)
                 hechos += len(lote)
                 lote = []
                 progreso(hechos, len(claves), "traduciendo shaders a SPIR-V")
         if lote:
+            if fn is None:
+                fn = _traductor()
             fallos += _traducir_lote(fn, lote, trabajo, destino)
             hechos += len(lote)
     finally:
@@ -1543,34 +8893,98 @@ def etapa_shaders(a):
     progreso(len(claves), len(claves), "shaders traducidos a SPIR-V")
     if fallos:
         raise Error(f"{fallos} shaders no se pudieron traducir; ver shaders/xlate/*.log")
+    # Poda otra vez antes de sellar: un extra aparecido
+    # durante la traducción entraba en el digest y quedaba
+    # firmado como legítimo (ver _podar_extras_spv).
+    _podar_extras_spv(destino, claves)
+    digest_pares = _digest_pares_spv(destino, claves)
+    if digest_pares is None:
+        raise Error("los pares SPIR-V no se pudieron sellar: "
+                    "vuelve a construir")
     escribir_lf(destino / "inputs.tsv",
-                f"game\t{ctx.g.id}\ninputs\t{dmsh_chain.inputs(ctx.g)}\n"
-                f"chain\t{dmsh_chain.version()}\nshaders\t{len(claves)}\n")
+                f"game\t{ctx.g.id}\ninputs\t{inputs_packer}\n"
+                f"chain\t{cadena_packer}\n"
+                f"extra\t{_sello_extra_shaders(ctx)}\n"
+                f"codigo\t{_sello_codigo_shaders(ctx)}\n"
+                f"shaders\t{len(claves)}\n"
+                f"pares\t{digest_pares}\n")
+    # Conversión a Metal: de la librería SPIR-V sellada a
+    # pack/msl/b-<cadena host>/ (la carpeta que DM_MSL_DIR +
+    # b-<DMSH_CHAIN> nombran al jugar), con las reescrituras
+    # dmsh_* de apple-tools en proceso. Sin la entrada nativa
+    # SPIRV-Cross deja marca pendiente y no finge la librería.
+    _convertir_msl(ctx, claves, loc, destino, sello, localizar,
+                   ns["FACTS"])
     return 0
 
 
 def _traducir_lote(fn, lote, trabajo, destino):
     import ctypes
+    # Forma de cada job antes de escribirlo: un job sin
+    # key/stage moría con KeyError crudo perdiendo la cuenta
+    # del lote, y una clave con ../ escribía fuera de trabajo.
+    if not lote or not all(
+            isinstance(job, dict)
+            and isinstance(job.get("key"), str)
+            and re.fullmatch(r"[0-9a-f]{16}", job["key"])
+            and job.get("stage") in (
+                "vs", "ps", "cs", "gs", "ds", "hs", "ts", "ms")
+            for job in lote):
+        return len(lote)
+    if len({job["key"] for job in lote}) != len(lote):
+        # Duplicada: el segundo contaba como fallo tras mover
+        # el par del primero, o pisaba su salida.
+        return len(lote)
     job_ruta = trabajo / "job.json"
-    job_ruta.write_text(json.dumps(lote), encoding="utf-8")
+    # job.json por enlace/FIFO: write_text escribía fuera o
+    # colgaba; escribir_lf pone el parcial seguro y reemplaza.
+    try:
+        texto_lote = json.dumps(lote)
+    except (TypeError, ValueError, RecursionError):
+        return len(lote)
+    escribir_lf(job_ruta, texto_lote)
     # Sin restos de lotes anteriores: un .spv viejo contaba como
     # traducido aunque este lote fallara para esa clave. Log por
     # lote: el traductor lo trunca y solo quedaba el último.
+    # Una carpeta con ese nombre hacía morir unlink con traceback.
     for job in lote:
-        (trabajo / f"{job['key']}.spv").unlink(missing_ok=True)
-        (trabajo / f"{job['key']}.res.json").unlink(missing_ok=True)
+        _limpiar_dir(trabajo / f"{job['key']}.spv",
+                     "el shader del lote anterior")
+        _limpiar_dir(trabajo / f"{job['key']}.res.json",
+                     "la reflexión del lote anterior")
     log = trabajo / f"xlate-{lote[0]['key']}.log"
-    argv = (ctypes.c_char_p * 2)(str(job_ruta).encode(), str(trabajo).encode())
-    rc = fn(2, argv, str(log).encode())
+    _limpiar_dir(log, "el log del lote anterior")
+    argv = (ctypes.c_char_p * 2)(os.fsencode(job_ruta),
+                                 os.fsencode(trabajo))
+    rc = fn(2, argv, os.fsencode(log))
     fallos = 0
     for job in lote:
         clave = job["key"]
+        if not re.fullmatch(r"[0-9a-f]{16}", clave):
+            fallos += 1
+            continue
         spv = trabajo / f"{clave}.spv"
         res = trabajo / f"{clave}.res.json"
-        if spv.is_file() and spv.stat().st_size > 0 \
-                and res.is_file() and res.stat().st_size > 0:
-            os.replace(spv, destino / spv.name)
-            os.replace(res, destino / res.name)
+        if _spv_valido(spv, job.get("stage")) and _res_valido(res, clave, job.get("stage")):
+            # El par se pone entero o no se pone: borrar el destino y
+            # mover res antes que spv deja, si se corta entre medias,
+            # un par incompleto que se retraduce, no spv nuevo con
+            # la reflexión del anterior contando como reuse. Un
+            # fallo al mover (disco lleno) es un fallo del lote con
+            # su log, no un traceback que pierde la cuenta.
+            try:
+                _limpiar_dir(destino / spv.name, "el shader anterior")
+                _limpiar_dir(destino / res.name, "la reflexión anterior")
+                os.replace(res, destino / res.name)
+                os.replace(spv, destino / spv.name)
+            except (Error, OSError):
+                fallos += 1
+                for parcial in (destino / spv.name,
+                                destino / res.name):
+                    try:
+                        _limpiar_dir(parcial, "el par a medias")
+                    except Error:
+                        pass
         else:
             fallos += 1
     if rc != 0 and not fallos:
@@ -1579,6 +8993,111 @@ def _traducir_lote(fn, lote, trabajo, destino):
 
 
 # -------------------------------------------------------------- terminar
+
+# profile_rt.c: el host exige tamaño exacto de dm_game_profile_t,
+# magia y schema de schema_stamp.h; un profile.bin truncado o de
+# otro juego pasaba con solo mirar 4 bytes de magia y el pack
+# «listo» moría al jugar. Si el candidato no casa, se genera.
+PROFILE_BIN_TAMANO = 8872       # DM_PROFILE_LAYOUT_SIZE
+PROFILE_BIN_SCHEMA = 2564921149  # DM_PROFILE_SCHEMA_VERSION
+
+
+def _profile_bin_valido(ruta, title):
+    # Por descriptor y tamaño exacto: stat+open seguía un
+    # enlace sustituido entre medias.
+    crudo = _leer_bytes_acotado(ruta, PROFILE_BIN_TAMANO)
+    if crudo is None or len(crudo) != PROFILE_BIN_TAMANO:
+        return False
+    cabecera = crudo[:368]
+    if len(cabecera) != 368 or cabecera[:4] != b"RPNP":
+        return False
+    schema, = struct.unpack_from("<I", cabecera, 4)
+    programa, = struct.unpack_from("<Q", cabecera, 360)
+    return schema == PROFILE_BIN_SCHEMA \
+        and programa == int(title, 16)
+
+
+def _programs_valido(ruta):
+    """Formato programs que el arranque acepta (r89):
+    PNTPGRP3 cabecera 16 + registros de 144 (cabecera
+    sola vale, como en ArranqueHost) o legacy múltiplo
+    de 64 sin magic. Sin mirarlo, un programs de 1 byte
+    del kit tapaba el bueno de la app en completar_play
+    y en _terminar_kit y el pack salía sin programas."""
+    try:
+        fd = os.open(ruta, os.O_RDONLY
+                     | getattr(os, "O_NONBLOCK", 0)
+                     | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(fd, "rb") as f:
+            datos = os.fstat(f.fileno())
+            if not stat.S_ISREG(datos.st_mode) \
+                    or not 0 < datos.st_size <= MAX_HELD:
+                return False
+            cab = f.read(16)
+            tamano = datos.st_size
+    except OSError:
+        return False
+    if cab[:8] == b"PNTPGRP3":
+        return tamano >= 16 and len(cab) == 16 \
+            and int.from_bytes(cab[8:16], "little") == 144 \
+            and (tamano - 16) % 144 == 0
+    return tamano % 64 == 0
+
+
+def _codigo_kit(ctx):
+    """codeKey de Kits.java sobre el perfil ya puesto: filas
+    build/fps_decouple/variant/variant_romfs de game.tsv con las
+    celdas recortadas, más el SHA de patches.tsv o «none». Sin
+    la fila code en el registro, un kit nuevo que solo cambia
+    esas filas no se distingue del construido."""
+    juego = ctx.g.dir / "game.tsv"
+    # Acotado por descriptor: read_text()/read_bytes() sin
+    # tope de un game/patches plantado de gigabytes se lo
+    # comía en RAM en cada terminar.
+    crudo_juego = _leer_bytes_acotado(juego, MAX_HELD)
+    if crudo_juego is None:
+        return ""
+    try:
+        lineas = crudo_juego.decode("utf-8").split("\n")
+    except UnicodeDecodeError:
+        return ""
+    claveadas = []
+    for linea in lineas:
+        celdas = [c.strip(" \r\x0b\x0c")
+                  for c in linea.split("\t")]
+        if celdas and celdas[0] in ("build", "fps_decouple",
+                                    "variant", "variant_romfs"):
+            claveadas.append("\t".join(celdas))
+    parches = ctx.g.dir / "patches.tsv"
+    crudo_parches = _leer_bytes_acotado(parches, MAX_HELD)
+    if crudo_parches is not None:
+        huella = hashlib.sha256(crudo_parches).hexdigest()
+    elif parches.is_symlink() or parches.exists():
+        return ""
+    else:
+        huella = "none"
+    texto = "\n".join(claveadas) + ("\n" if claveadas else "") \
+        + "\0" + huella
+    return hashlib.sha256(texto.encode("utf-8")).hexdigest()
+
+
+def _shader_inputs_kit(ctx):
+    """shader_inputs como kits.py: candado guest o inputs de la
+    cadena. El registro solo lo traía si la cabecera del kit lo
+    decía; el perfil incluido no tiene cabecera y salía sin él."""
+    for clave, forma in (("guest_spirv", "spirv"),
+                         ("guest_vulkan", "vulkan")):
+        filas = [r for r in ctx.g.values(clave) if r]
+        if filas:
+            return f"{forma}:" + (":".join(filas[0])
+                                   if forma == "spirv"
+                                   else filas[0][0])
+    try:
+        import dmsh_chain
+        return _inputs_cadena(dmsh_chain, ctx.g)
+    except Exception:
+        return ""
+
 
 def _terminar_kit(ctx, title):
     """Los archivos de juego del kit en el pack, como Kits.keep del
@@ -1596,6 +9115,12 @@ def _terminar_kit(ctx, title):
     un kit sin firmar del original: no se inventan resúmenes."""
     kit = ctx.trabajo / "kit"
     destino_kit = ctx.pack / "kit"
+    # pack/kit por enlace: profile/seed/registro se escribían
+    # fuera del pack y el pack quedaba sin ellos.
+    if destino_kit.is_symlink() or (destino_kit.exists()
+                                     and not destino_kit.is_dir()):
+        raise Error("la carpeta kit del pack no es una carpeta "
+                    "del pack: vuelve a construir")
     destino_kit.mkdir(parents=True, exist_ok=True)
     fuentes = [
         ("profile.bin", [kit / "profiles" / f"{title}.profile.bin",
@@ -1606,8 +9131,16 @@ def _terminar_kit(ctx, title):
                           ctx.g.dir / "vk_programs.bin"]),
     ]
     for nombre, candidatos in fuentes:
+        # Sin enlaces ni tamaños imposibles: un seed/programs
+        # enlazado a un archivo enorme se copiaba entero al pack.
         origen = next((c for c in candidatos if c.is_file()
-                       and c.stat().st_size > 0), None)
+                       and not c.is_symlink()
+                       and not c.parent.is_symlink()
+                       and 0 < c.stat().st_size <= MAX_HELD
+                       and (nombre != "profile.bin"
+                            or _profile_bin_valido(c, title))
+                       and (nombre != "programs.bin"
+                            or _programs_valido(c))), None)
         if nombre == "profile.bin" and origen is None:
             # Sin profile.bin el pack no arranca (ArranqueHost lo
             # exige) y tools.zip no trae profiles/: en el APK bundled
@@ -1620,61 +9153,556 @@ def _terminar_kit(ctx, title):
                 raise Error("falta profile.bin y tools.zip no trae "
                             "gen_runtime_profile.py para generarlo")
             generado = ctx.trabajo / "profile-generado.bin"
-            generado.unlink(missing_ok=True)
+            _limpiar_dir(generado, "el profile.bin generado anterior")
             rc = ctx.pack_android.run_in_process(
                 generador, ["profile", title, str(generado)],
                 {"DM_GAME": title}, ctx.trabajo / "profile.log")
-            if rc != 0 or not generado.is_file() or generado.stat().st_size == 0:
-                raise Error(f"no se pudo generar profile.bin (código {rc}); "
-                            "ver profile.log")
+            # El generado también entero: con solo la magia, un
+            # profile de 4 bytes o de otro schema/juego dejaba
+            # el pack «listo» y el host lo rechazaba al jugar.
+            if rc != 0 or not _profile_bin_valido(generado, title):
+                motivo = _motivo_herramienta(
+                    ctx.trabajo / "profile.log")
+                raise Error(f"no se pudo generar profile.bin (código {rc})"
+                            + (f": {motivo}" if motivo
+                               else "; ver profile.log"))
             origen = generado
-        if nombre == "profile.bin" and \
-                origen.read_bytes()[:4] not in (b"PNPR", b"RPNP"):
-            raise Error("profile.bin no es un perfil PNPR del host genérico: "
-                        "no se deja un pack que no arrancaría")
+        if nombre == "profile.bin":
+            magia = (_leer_bytes_acotado(origen, MAX_HELD)
+                     or b"")[:4]
+            if magia != b"RPNP":
+                raise Error("profile.bin no es un perfil PNPR del host genérico: "
+                            "no se deja un pack que no arrancaría")
         for destino in (ctx.pack / nombre, destino_kit / nombre):
             if origen is None:
-                destino.unlink(missing_ok=True)
-            elif origen.resolve() != destino.resolve():
-                shutil.copyfile(origen, destino)
+                _limpiar_dir(destino, f"el {nombre} del kit anterior")
+            else:
+                # Siempre por copia segura: saltarla si el
+                # destino resolvía al origen dejaba un enlace
+                # plantado en el pack apuntando al kit, y el
+                # pack dejaba de ser autocontenido.
+                _copiar_seguro(origen, destino, MAX_HELD)
+    # El registro del pack es el de Kits.keep del original
+    # (title/version/sha/build/play), no el kit.tsv del kit
+    # copiado tal cual: ese trae las filas file y ningún
+    # version/sha256, y quien lee el registro para saber qué
+    # kit se construyó (y si hay uno más nuevo) leía vacío.
+    # build/play/shader_inputs salen de la cabecera del kit.tsv
+    # si son huellas de verdad; version/sha/origen, del fijado.
+    cabecera = {}
     manifiesto = kit / "kit.tsv"
-    if manifiesto.is_file():
-        shutil.copyfile(manifiesto, destino_kit / "kit.tsv")
-        return
+    if manifiesto.is_file() and not manifiesto.is_symlink() \
+            and manifiesto.stat().st_size <= MAX_HELD:
+        for linea in _lineas_archivo(manifiesto):
+            clave, _, valor = linea.rstrip("\n").partition("\t")
+            if clave in ("build", "play", "shader_inputs"):
+                # Repetida es ambigua: ganaba la primera y el
+                # registro declaraba el build/play de una fila
+                # que otro lector podía leer como la segunda.
+                if clave in cabecera:
+                    cabecera[clave] = ""
+                else:
+                    cabecera[clave] = valor.strip()
     fijado = {}
     registro = ctx.trabajo / "kit-fijado.tsv"
-    if registro.is_file():
-        for linea in registro.read_text(encoding="utf-8").splitlines():
-            clave, _, valor = linea.partition("\t")
-            if clave:
-                fijado[clave] = valor
+    if registro.is_file() and not registro.is_symlink() \
+            and registro.stat().st_size <= 4096:
+        try:
+            lineas_fijado = _lineas_registro(registro)
+        except Error:
+            lineas_fijado = []
+        filas_fijado = {}
+        for linea in lineas_fijado:
+            if not linea:
+                continue
+            clave, sep, valor = linea.partition("\t")
+            if not sep or clave in filas_fijado:
+                filas_fijado = {}
+                break
+            filas_fijado[clave] = valor
+        # La misma forma exacta que exige el reuse sin permiso:
+        # con origen repetido ganaba el primero y un fijado
+        # plantado (pnk-firmado + local) escribía fila code en
+        # el registro sin que el reuse lo hubiera aceptado, y
+        # sin title_id/completa/sello de este juego tampoco
+        # prueba origen ninguno: queda unsigned.
+        if set(filas_fijado) in (
+                {"title_id", "origen", "version",
+                 "sha256", "sello", "completa"},
+                {"title_id", "origen", "version",
+                 "sha256", "sello", "ruta_kit", "completa"}) \
+                and filas_fijado["title_id"] == title \
+                and filas_fijado["completa"] == "1" \
+                and re.fullmatch(r"[0-9a-f]{64}",
+                                 filas_fijado["sello"]):
+            fijado = filas_fijado
+    # Sin validar, un fijado plantado inyectaba columnas/filas
+    # en el registro del pack (versión con tabulador/control).
+    if not re.fullmatch(r"([0-9A-Za-z][0-9A-Za-z.+-]{0,79})?",
+                        fijado.get("version", "")):
+        fijado["version"] = ""
+    if fijado.get("origen") not in ("local", "incluido",
+                                    "descargado", "pnk",
+                                    "pnk-firmado", "restaurado"):
+        fijado["origen"] = ""
+    huella = lambda v: v if re.fullmatch(r"[0-9a-f]{64}", v or "") else ""
     filas = [("title_id", title), ("version", fijado.get("version", "")),
-             ("sha256", fijado.get("sha256", "")), ("build", ""),
-             ("play", ""), ("origen", fijado.get("origen", ""))]
+             ("sha256", huella(fijado.get("sha256"))),
+             ("build", huella(cabecera.get("build"))),
+             ("play", huella(cabecera.get("play"))),
+             ("origen", fijado.get("origen", ""))]
+    # code/unsigned como Kits.keep: kit firmado o incluido lleva
+    # la clave de código del perfil puesto; el local sin firmar
+    # se marca unsigned para no compararlo como si lo fuera.
+    # «restaurado» tampoco prueba firma: unsigned, no code.
+    # Origen ausente/desconocido también unsigned: antes
+    # caía en la rama code y un fijado sin origen probaba
+    # firma que nadie comprobó.
+    if fijado.get("origen") not in ("descargado", "pnk-firmado",
+                                    "incluido"):
+        filas.append(("unsigned", "1"))
+    elif _codigo_kit(ctx):
+        filas.append(("code", _codigo_kit(ctx)))
+    entradas = cabecera.get("shader_inputs") \
+        or _shader_inputs_kit(ctx)
+    if entradas and len(entradas) > 4096:
+        entradas = entradas[:4096]
+    if entradas:
+        filas.append(("shader_inputs",
+                      re.sub(r"[\x00-\x1f\x7f\x80-\x9f\u00ad\u180e"
+                             r"\u2028\u2029\u202a-\u202e\u2060"
+                             r"\u2066-\u2069\u200b-\u200f\ufeff\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180d\u2061-\u2064\u206a-\u206f\u3164\uffa0\ufff9-\ufffb\U000e0001\U000e0020-\U000e007f]+",
+                             " ", entradas)))
     escribir_lf(destino_kit / "kit.tsv",
                 "".join(f"{k}\t{v}\n" for k, v in filas))
 
 
+def _overlays_variante_ios(ctx, pa, variantes, completas, ids):
+    """variant_overlays del original, con la completitud apple.
+
+    El original cuenta un módulo de variante completo solo si
+    lleva <m>.android.key (missing_files/MODULE_FILES), que el
+    pack iOS nunca escribe: la única variante real del catálogo
+    (Animal Crossing 60) salía siempre incompleta, se le borraba
+    el overlay y pack.tsv nunca llevaba su fila. Aquí manda el
+    conjunto completas (clave apple + digest de tools, calculado
+    en terminar); el resto es el original: builds con cortes
+    (variant_cut_builds), filas variant_romfs con romfs_rows, y
+    sin fila si algo no aplica, con el overlay retirado."""
+    filas_var = {r[0]: r[1] for r in ctx.g.values("variant_romfs")
+                 if len(r) > 1}
+    try:
+        cortes = pa.variant_cut_builds(ctx.g)
+    except Exception:
+        cortes = set()
+    salida = []
+    for nombre_var, mods_var in variantes:
+        carpeta_var = ctx.pack / nombre_var
+        if carpeta_var.is_symlink() or not carpeta_var.is_dir():
+            continue
+        sin_cortes = [m for m in mods_var
+                      if m in ids and (nombre_var, ids[m]) not in cortes]
+        if nombre_var not in completas or sin_cortes:
+            for sub in ("romfs", "romfs-orig"):
+                resto = carpeta_var / sub
+                if resto.is_symlink() or resto.exists():
+                    _limpiar_dir(resto,
+                                 f"el overlay de la variante "
+                                 f"{nombre_var}")
+            continue
+        if nombre_var not in filas_var:
+            salida.append((nombre_var, "-"))
+            continue
+        ruta_filas = ctx.g.dir / filas_var[nombre_var]
+        # La fila del perfil no puede leer filas fuera de él.
+        if ruta_filas.is_symlink() or not ruta_filas.is_file() \
+                or not ruta_filas.resolve().is_relative_to(
+                    ctx.g.dir.resolve()):
+            for sub in ("romfs", "romfs-orig"):
+                resto = carpeta_var / sub
+                if resto.is_symlink() or resto.exists():
+                    _limpiar_dir(resto,
+                                 f"el overlay de la variante "
+                                 f"{nombre_var}")
+            continue
+        import romfs_rows
+        try:
+            romfs_rows.make(ruta_filas, str(ctx.romfs),
+                            carpeta_var / "romfs",
+                            carpeta_var / "romfs-orig")
+        except (romfs_rows.Error, OSError):
+            for sub in ("romfs", "romfs-orig"):
+                resto = carpeta_var / sub
+                if resto.is_symlink() or resto.exists():
+                    _limpiar_dir(resto,
+                                 f"el overlay de la variante "
+                                 f"{nombre_var}")
+            continue
+        salida.append((nombre_var, f"{nombre_var}/romfs"))
+    return salida
+
+
+def _copiar_tabla_pack(ctx, nombre, origen):
+    """Una tabla del perfil a la raíz del pack, o fuera la vieja.
+
+    El arranque busca shader_map.tsv en el pack (DM_NVN_SHMAP) y
+    el host muere si no lo lee: terminar copiaba game.tsv pero
+    nunca el mapa, así que todo juego NVN salía sin él. Las
+    hermanas c1_full/cb_extent van junto al mapa (el host las
+    busca a su lado y valida su cabecera); sin tabla en el
+    perfil, la de un kit anterior no resucita."""
+    destino = ctx.pack / nombre
+    if origen is not None and origen.is_file() \
+            and not origen.is_symlink() \
+            and 0 < origen.stat().st_size <= MAX_TABLA:
+        _copiar_seguro(origen, destino, MAX_TABLA)
+    elif destino.is_symlink() or destino.exists():
+        _limpiar_dir(destino, f"la tabla {nombre} anterior")
+
+
+def _filas_programa(title, romfs_rel):
+    """program/application/romfs_program de un programa N≠0,
+    como el original; [] para la aplicación (byte bajo 0)."""
+    programa = int(title, 16) & 0xFF
+    if not programa:
+        return []
+    return [("program", str(programa)),
+            ("application", f"{int(title, 16) & ~0xFF:016X}"),
+            ("romfs_program", f"{programa}\t{romfs_rel}")]
+
+
 def etapa_terminar(a):
     ctx = Contexto(a)
+    _exigir_entradas_estables(ctx.trabajo)
     pa = ctx.pack_android
     mods = pa.dump_modules(ctx.g, ctx.exe)
     _revisar_modulos(mods)
+    if not mods:
+        raise Error("el perfil no nombra ningún módulo: no hay pack "
+                    "que terminar")
+    # pack.tsv deja de describir el pack en cuanto terminar lo
+    # toca: morir a mitad (game/profile nuevos, pack.tsv viejo)
+    # dejaba un pack «listo» mezclado que se podía jugar.
+    _limpiar_dir(ctx.pack / "pack.tsv", "la marca del pack anterior")
+    # Residual .rewrite-* de una conversión cortada por muerte
+    # del proceso (el fallo normal ya lo limpia): no viaja en
+    # el pack ni en las carpetas de variante.
+    # Sin glob "*/.rewrite-*": una carpeta de variante por
+    # enlace hacía borrar el .rewrite-* de fuera del pack.
+    # Sin caso: un .REWRITE-* en APFS es el mismo residual.
+    restos = [f for f in ctx.pack.iterdir()
+              if f.name.lower().startswith(".rewrite-")] \
+        if ctx.pack.is_dir() and not ctx.pack.is_symlink() else []
+    if ctx.pack.is_dir() and not ctx.pack.is_symlink():
+        for sub in ctx.pack.iterdir():
+            if sub.is_dir() and not sub.is_symlink():
+                restos += [f for f in sub.iterdir()
+                           if f.name.lower().startswith(
+                               ".rewrite-")]
+    for resto in restos:
+        try:
+            _limpiar_dir(resto, "la conversión a medias anterior")
+        except Error:
+            pass
+    # El digest recorre y hashea el código de tools: pedirlo por
+    # módulo/NRO/variante era recorrer el árbol entero por cada
+    # uno en terminar.
+    digest_tools = _digest_tools_reescribir(ctx)
     faltan = [m for m in mods
-              if not (ctx.pack / f"{m}.patched.bin").is_file()
-              or not (ctx.pack / f"{m}.apple.key").is_file()]
+              if not _modulo_completo(ctx.pack, m)
+              or _clave_modulo(ctx.pack / f"{m}.apple.tools")
+              != digest_tools
+              or _clave_modulo(ctx.pack / f"{m}.apple.key")
+              != _clave_apple(pa, ctx.exe / m, ctx.g)]
     if faltan:
-        raise Error(f"la conversión no terminó para: {' '.join(faltan)}")
-    shutil.copyfile(ctx.g.dir / "game.tsv", ctx.pack / "game.tsv")
+        raise Error("la conversión no terminó o no es de este perfil "
+                    f"para: {' '.join(faltan)}")
+    # Los NRO también: terminar solo miraba los módulos del perfil
+    # y un NRO borrado/corrupto tras reescribir (o un nro.tsv que
+    # promete uno que no está) dejaba el pack «listo» y el host
+    # moría al cargar ese código en runtime.
+    for carpeta_nro in (ctx.pack, pa.collected_nros(ctx.trabajo)):
+        if carpeta_nro is None:
+            continue
+        manifiesto_nro = carpeta_nro / "nro.tsv"
+        if manifiesto_nro.is_symlink() or (
+                manifiesto_nro.exists()
+                and (not manifiesto_nro.is_file()
+                     or manifiesto_nro.stat().st_size > (1 << 20))):
+            raise Error("el manifiesto de NRO no es un archivo "
+                        "válido: la conversión no terminó")
+    coll_nro = pa.collected_nros(ctx.trabajo)
+    if coll_nro:
+        # El manifiesto se repone desde la colección, como el
+        # paso de pack del original: terminar solo comparaba
+        # nombres y un sha/size/refused dañado tras reescribir
+        # salía «listo» con el host sin cargar ese NRO.
+        parcial = ctx.pack / "nro.tsv.partial"
+        if parcial.is_symlink() or (parcial.exists()
+                                    and not parcial.is_file()):
+            _limpiar_dir(parcial, "el manifiesto de NRO a medias")
+        pa.place_nros(coll_nro, ctx.pack)
+    nros_esperados = pa.pack_nros(coll_nro) if coll_nro else []
+    nros_en_pack = pa.pack_nros(ctx.pack)
+    if set(nros_en_pack) != set(nros_esperados) \
+            or len(nros_en_pack) != len(set(nros_en_pack)):
+        raise Error("la conversión de NRO no terminó o no es de "
+                    "este juego: vuelve a construir")
+    if coll_nro and pa.refused_nros(coll_nro) \
+            and not (ctx.pack / "nro.tsv").is_file():
+        raise Error("falta el manifiesto de NRO del pack: "
+                    "vuelve a construir")
+    _revisar_modulos(nros_en_pack)
+    if {_clave_ruta(m) for m in nros_en_pack} \
+            & {_clave_ruta(m) for m in mods}:
+        raise Error("un NRO se llama como un módulo del juego: "
+                    "vuelve a construir")
+    # La clave del NRO tiene que ser la de Apple: bastaba que
+    # existiera y una plantada con target=android (o controles)
+    # dejaba el pack «listo» con la conversión de otro destino.
+    def _clave_nro_apple(m):
+        clave = _clave_modulo(ctx.pack / f"{m}.apple.key")
+        return bool(clave) and "target=apple" in clave.split() \
+            and not any(ord(ch) < 0x20 or ord(ch) == 0x7F
+                        for ch in clave)
+    faltan_nro = [m for m in nros_en_pack
+                  if not _modulo_completo(ctx.pack, m)
+                  or not _clave_nro_apple(m)
+                  or _clave_modulo(ctx.pack / f"{m}.apple.tools")
+                  != digest_tools]
+    if faltan_nro:
+        raise Error("la conversión no terminó para los NRO: "
+                    f"{' '.join(faltan_nro)}")
+    # Destino plantado: copyfile seguía el enlace (escribía
+    # fuera) o colgaba en un FIFO.
+    _limpiar_dir(ctx.pack / "game.tsv", "el game.tsv anterior")
+    # Acotado: copyfile sin tope de un game.tsv plantado de
+    # gigabytes lo copiaba entero al pack.
+    datos_game = _leer_bytes_acotado(ctx.g.dir / "game.tsv",
+                                     MAX_HELD)
+    if datos_game is None:
+        raise Error("el game.tsv del perfil no se puede leer: "
+                    "vuelve a construir")
+    _escribir_bytes_seguro(ctx.pack / "game.tsv", datos_game)
+    # pack/cheats por enlace: place_cheats copiaba dentro y
+    # borraba los archivos que no son de este perfil fuera del pack.
+    if (ctx.pack / "cheats").is_symlink() or (
+            (ctx.pack / "cheats").exists()
+            and not (ctx.pack / "cheats").is_dir()):
+        _limpiar_dir(ctx.pack / "cheats", "los cheats anteriores")
     pa.place_cheats(ctx.g, ctx.pack)
+    _exigir_kit_estable(ctx.trabajo)
     _terminar_kit(ctx, a.title)
+    # Guest Vulkan/SPIR-V (verified_guest_bank del original): el
+    # banco SPIR-V incrustado en main se verifica contra el perfil
+    # y un juego guest no lleva librería NVN; sin esto un main
+    # cambiado salía «listo» con los shaders de otro build.
+    try:
+        guest = pa.verified_guest_bank(
+            ctx.g, ctx.pack,
+            _build_id_fuente(ctx.exe / "main")
+            if "main" in mods else None)
+    except Exception as e:
+        detalle = _sanear_motivo(str(e))
+        raise Error("el banco de shaders Vulkan del juego no "
+                    f"verifica: {detalle}") from None
     sys.path.insert(0, str(ctx.herramientas / "packer"))
     import dmsh_chain
-    shaders = ctx.pack / "shaders" / f"spv-{dmsh_chain.version()}"
-    sin_shaders = (ctx.trabajo / "shaders" / "sin-shaders.tsv").is_file()
-    if not sin_shaders and not (shaders / "inputs.tsv").is_file():
-        raise Error("la librería de shaders no está terminada (inputs.tsv)")
-    ids = {m: pa.nso_build_id(ctx.exe / m) for m in mods}
+    cadena_packer = _version_cadena(dmsh_chain)
+    inputs_packer = _inputs_cadena(dmsh_chain, ctx.g)
+    shaders = ctx.pack / "shaders" / f"spv-{cadena_packer}"
+    marca_sin = ctx.trabajo / "shaders" / "sin-shaders.tsv"
+    # Marca vacía/plantada no basta: sin mapa y sin no-NVN, una
+    # marca cualquiera saltaba la librería y el pack salía listo
+    # sin shaders. Contenido exacto y perfil que lo dice.
+    sin_shaders = False
+    if marca_sin.is_file() and not marca_sin.is_symlink() \
+            and pa.no_nvn_shaders(ctx.g):
+        try:
+            sin_shaders = _lineas_registro(marca_sin)[:1] == \
+                ["sin_nvn\t1"]
+        except Error:
+            sin_shaders = False
+    mapa = ctx.game.table_path(ctx.g.dir, "shader_map.tsv")
+    if not sin_shaders and not guest and (
+            mapa.is_symlink() or not mapa.is_file()
+            or not 0 < mapa.stat().st_size <= MAX_TABLA):
+        raise Error("falta un shader_map.tsv válido: "
+                    "no se puede terminar el pack NVN")
+    _copiar_tabla_pack(ctx, "shader_map.tsv", mapa)
+    # Cadena/inputs del host Metal para validar las hermanas y
+    # sellar pack/msl/b-<host>: sin NVN (sin-shaders/guest) no hay
+    # librería Metal y la de un kit anterior se poda al sellar.
+    cadena_msl = inputs_msl = None
+    if not sin_shaders and not guest:
+        cadena_msl = _cadena_host(ctx)
+        inputs_msl = _inputs_msl(ctx)
+    for hermana in ("c1_full.tsv", "cb_extent.tsv"):
+        origen_h = ctx.g.dir / hermana
+        # El host solo toma la hermana si su cabecera nombra la
+        # cadena del host y el inputs del sello; copiar una vieja
+        # (otro build Mac) dejaba una tabla muerta en la raíz que
+        # parecía válida. Sin cabecera que case, fuera la vieja:
+        # sin tabla el host degrada (c1 dedicado / copia entera),
+        # no lee cotas de otro perfil.
+        cabecera_ok = False
+        if cadena_msl and origen_h.is_file() \
+                and not origen_h.is_symlink() \
+                and 0 < origen_h.stat().st_size <= (256 << 20):
+            try:
+                # Por descriptor sin enlace ni bloqueo: open()
+                # tras el is_file seguía un enlace/FIFO
+                # sustituido y colgaba terminar.
+                fd_h = os.open(origen_h, os.O_RDONLY
+                               | getattr(os, "O_NONBLOCK", 0)
+                               | getattr(os, "O_NOFOLLOW", 0))
+                with os.fdopen(fd_h, "rb") as f:
+                    if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                        raise OSError("hermana no regular")
+                    primera = f.readline(4096).decode(
+                        "utf-8", "replace").rstrip("\r\n")
+                quiere = (f"# chain b-{cadena_msl} "
+                          f"inputs {inputs_msl}")
+                cabecera_ok = primera == quiere or \
+                    primera.startswith(quiere + " ")
+            except OSError:
+                cabecera_ok = False
+        _copiar_tabla_pack(ctx, hermana,
+                           origen_h if cabecera_ok else None)
+    if sin_shaders and not guest and mapa.is_file() \
+            and pa.map_keys(mapa):
+        raise Error("marca sin-shaders de un kit anterior con mapa "
+                    "de shaders: la librería no está terminada")
+    if not sin_shaders and not guest:
+        # inputs.tsv solo no basta: que sea de este juego/cadena y
+        # que los pares .spv/.res.json que promete estén enteros.
+        registro = {}
+        if (shaders / "inputs.tsv").is_file():
+            try:
+                lineas_inputs = _lineas_registro(shaders / "inputs.tsv")
+            except Error:
+                raise Error("la librería de shaders no está terminada "
+                            "(inputs.tsv no se puede leer)") from None
+            for linea in lineas_inputs:
+                if not linea:
+                    continue
+                clave, sep, valor = linea.partition("\t")
+                if not sep or clave in registro:
+                    raise Error("la librería de shaders no está "
+                                "terminada (inputs.tsv repite o "
+                                "daña una fila)")
+                registro[clave] = valor
+        # Entero decimal exacto: int() acepta «1_0», «+5»,
+        # espacios y dígitos Unicode que el sello nunca
+        # escribe y un inputs plantado sí.
+        prometidos = int(registro["shaders"]) \
+            if re.fullmatch(r"[0-9]{1,9}",
+                            registro.get("shaders", "")) else -1
+        # Los pares que el mapa pide, no una cuenta: extras de un
+        # kit anterior llenaban la cuenta y un shader obligatorio
+        # ausente pasaba como librería terminada.
+        esperados = {}
+        sitios = {}
+        if mapa.is_file():
+            for linea in _lineas_archivo(mapa):
+                c = linea.rstrip("\n").split("\t")
+                if not c or not c[0].lower().endswith(".bin"):
+                    continue
+                # Como en la etapa de shaders: una fila .bin
+                # incompleta/inválida o una clave repetida en
+                # otro sitio se ignoraba aquí (la última ganaba)
+                # y una librería copiada/sellada de otro mapa
+                # salía «lista» sin el shader de la primera.
+                if len(c) <= 4 \
+                        or not re.fullmatch(r"[0-9a-f]{16}", c[3]) \
+                        or not re.fullmatch(
+                            r"(vs|ps|cs|gs|ds|hs|ts|ms)"
+                            r"_[A-Za-z0-9_.-]+\.bin", c[0]) \
+                        or ".." in c[0] \
+                        or not re.fullmatch(r"[0-9]{1,10}", c[1]) \
+                        or _etapa_fila_mapa(c) is None:
+                    raise Error("el shader_map.tsv del perfil "
+                                "trae una fila que no se puede "
+                                "usar: la librería no está "
+                                "terminada")
+                sitio = (c[0], int(c[1]))
+                if c[3] in sitios and sitios[c[3]] != sitio:
+                    raise Error("el shader_map.tsv repite una "
+                                "clave en dos sitios: la "
+                                "librería no está terminada")
+                sitios[c[3]] = sitio
+                esperados[c[3]] = c[0][:2]
+        seleccionadas = _claves_seleccionadas(
+            ctx, pa, set(esperados))
+        if seleccionadas is not None:
+            esperados = {k: e for k, e in esperados.items()
+                         if k in seleccionadas}
+        marca_ausentes = ctx.trabajo / "shaders" / "pkg" / "_absent.tsv"
+        ausentes = _claves_ausentes(marca_ausentes, set(esperados))
+        if ausentes:
+            permitidos = pa.may_lack(
+                ctx.g, ctx.ver, pa.other_version_keys(ctx.g, ctx.ver))
+            if ausentes - permitidos:
+                raise Error("el paquete marca ausentes shaders que "
+                            "esta versión sí trae: vuelve a construir")
+        esperados = {k: e for k, e in esperados.items()
+                     if k not in ausentes}
+        pares = sum(1 for clave, etapa in esperados.items()
+                    if _spv_valido(shaders / f"{clave}.spv", etapa)
+                    and _res_valido(shaders / f"{clave}.res.json",
+                                    clave, etapa))
+        if registro.get("game") != a.title \
+                or registro.get("chain") != cadena_packer \
+                or registro.get("extra") != _sello_extra_shaders(ctx) \
+                or registro.get("codigo") != _sello_codigo_shaders(ctx) \
+                or registro.get("inputs") != inputs_packer \
+                or registro.get("pares") != _digest_pares_spv(
+                    shaders, esperados) \
+                or prometidos != len(esperados) or pares != len(esperados):
+            raise Error("la librería de shaders no está terminada "
+                        "(inputs.tsv no casa con los shaders que hay)")
+    # Sello/poda Metal ya con la librería SPIR-V validada: un
+    # terminar que falla no poda metallibs de otro perfil ni
+    # sella encima. Guest/sin-shaders: ninguna b-<cadena> queda.
+    if cadena_msl:
+        _sellar_msl(ctx, cadena=cadena_msl, inputs=inputs_msl)
+        # Digest de contenido Metal si la conversión completa lo
+        # dejó: un .runtime.metal cortado tras el entry point
+        # pasaba la forma y el pack salía «listo» muriendo al
+        # compilar ese shader. Sin digest es conversión
+        # pendiente (sin entrada nativa) o de antes del sello,
+        # como hasta ahora; con digest que no casa, a
+        # reconstruir (la etapa de shaders reconvierte).
+        carpeta_msl = _dir_msl(ctx, cadena_msl)
+        digest_msl = _leer_digest_salidas(
+            carpeta_msl / "salidas-msl.tsv")
+        if digest_msl is not None and digest_msl != \
+                _digest_salidas_msl(carpeta_msl, esperados):
+            raise Error("la librería Metal no está terminada "
+                        "(sus salidas no casan con su sello): "
+                        "vuelve a construir")
+    else:
+        _podar_msl(ctx, None)
+    # Build ID leyendo solo la cabecera: pa.nso_build_id hace
+    # read_bytes() del módulo entero (main puede pesar cientos de
+    # MB) para quedarse con 0x60 bytes, en cada terminar.
+    def build_id(m):
+        try:
+            # Sin colgarse en un FIFO plantado como módulo.
+            fd = os.open(ctx.exe / m, os.O_RDONLY
+                         | getattr(os, "O_NONBLOCK", 0))
+            with os.fdopen(fd, "rb") as f:
+                if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                    raise Error(f"no se pudo leer el módulo {m} "
+                                "del dump")
+                cabecera = f.read(0x60)
+        except OSError:
+            raise Error(f"no se pudo leer el módulo {m} del dump") \
+                from None
+        if len(cabecera) < 0x50 or cabecera[:4] != b"NSO0":
+            raise Error(f"el módulo {m} del dump no es un NSO")
+        return cabecera[0x40:0x50].hex()
+    ids = {m: build_id(m) for m in mods}
     top = ctx.juego.parent if ctx.pack_dump.nup.is_nup(ctx.juego) else ctx.juego
     def rel(p):
         p = Path(p)
@@ -1686,43 +9714,114 @@ def etapa_terminar(a):
              *[("build", f"{m}={ids[m]}") for m in mods],
              ("romfs", rel(ctx.romfs)),
              *[("aoc", f"{i}\t{rel(p)}") for i, p in pa.indexed_aoc(ctx.dlc, ctx.app)]]
-    if not sin_shaders:
+    # Programa N≠0 (6 perfiles del catálogo: Kingdom Hearts,
+    # Hotline Miami, Sonic): el original escribe program/
+    # application/romfs_program y el host monta ese RomFS por
+    # índice (DM_ROMFS_PROGRAM_<n>); sin las filas, MountRom de
+    # índice N devuelve no-encontrado. Mismo orden que el
+    # original: tras aoc, antes de shaders.
+    filas += _filas_programa(a.title, rel(ctx.romfs))
+    if not sin_shaders and not guest:
         filas.append(("shaders", shaders.relative_to(ctx.pack).as_posix()))
-    # Filas variant del contrato (pack_android variant_overlays):
-    # solo variantes completas en el pack —cada módulo reescrito en
-    # pack/<variante>/ con su clave—, con su overlay de RomFS o «-».
-    # La etapa de reescribir aún no hace variantes: sin carpeta
-    # completa no se escribe la fila, no se promete una que no hay.
-    try:
-        variantes = pa.variants(ctx.g)
-    except Exception:
-        variantes = []
+        # La carpeta que el launcher pasa como DM_MSL_DIR y el
+        # host completa con b-<su cadena>: nombrada en pack.tsv
+        # para que ningún lector tenga que adivinarla.
+        filas.append(("msl", f"msl/b-{cadena_msl}"))
+    # Overlays del original que faltaban enteros (scene_overlays,
+    # variant_overlays, ui_overlay de pack_android): el pack salía
+    # sin resolución por escena, sin el RomFS de la variante y sin
+    # la UI a otra forma, y pack.tsv no llevaba sus filas.
+    for nombre_overlay in ("scene_res", "ue_ui"):
+        carpeta_overlay = ctx.pack / nombre_overlay
+        if carpeta_overlay.is_symlink() or (
+                carpeta_overlay.exists()
+                and not carpeta_overlay.is_dir()):
+            _limpiar_dir(carpeta_overlay,
+                         f"la carpeta {nombre_overlay} anterior")
+    escenas = pa.scene_overlays(ctx.g, ctx.romfs, ctx.pack)
+    for preset, carpeta in escenas:
+        filas.append(("scene_res", f"{preset}\t{carpeta}"))
+    # Variantes completas de verdad: módulos convertidos en
+    # reescribir con su clave apple y digest de tools, y el
+    # overlay de RomFS que variant_overlays hace desde los
+    # archivos del jugador (con su control de builds con cortes:
+    # una variante sin cortes para este build no se ofrece).
+    variantes = _variantes_perfil(pa, ctx.g)
+    completas_var = set()
     for nombre_var, mods_var in variantes:
         carpeta_var = ctx.pack / nombre_var
-        completa = nombre_var.isalnum() and all(
-            (carpeta_var / f"{m}.patched.bin").is_file()
-            and ((carpeta_var / f"{m}.apple.key").is_file()
-                 or (carpeta_var / f"{m}.android.key").is_file())
-            for m in mods_var)
-        if completa:
-            overlay = (f"{nombre_var}/romfs"
-                       if (carpeta_var / "romfs").is_dir() else "-")
-            filas.append(("variant", f"{nombre_var}\t{overlay}"))
+        if carpeta_var.is_symlink() or (
+                carpeta_var.exists() and not carpeta_var.is_dir()):
+            _limpiar_dir(carpeta_var,
+                         f"la carpeta de la variante {nombre_var}")
+            continue
+        for sub in ("romfs", "romfs-orig"):
+            if (carpeta_var / sub).is_symlink():
+                _limpiar_dir(carpeta_var / sub,
+                             f"el overlay de la variante {nombre_var}")
+        if mods_var and carpeta_var.is_dir() and all(
+                re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", m)
+                and ".." not in m and m in mods
+                and _modulo_completo(carpeta_var, m)
+                and _clave_modulo(carpeta_var / f"{m}.apple.tools")
+                == digest_tools
+                and _clave_modulo(carpeta_var / f"{m}.apple.key")
+                == f"{_clave_apple(pa, ctx.exe / m, ctx.g)} "
+                   f"variant={nombre_var}"
+                for m in mods_var):
+            completas_var.add(nombre_var)
+    for nombre_var, overlay in _overlays_variante_ios(
+            ctx, pa, variantes, completas_var, ids):
+        filas.append(("variant", f"{nombre_var}\t{overlay}"))
+    forma_ui = pa.ui_overlay(ctx.g, ctx.romfs, ctx.pack)
+    if forma_ui is not None:
+        filas.append(("ui_shape", forma_ui))
     # Sin pa.commit(): llama a git por subprocess y en el iPhone no
     # hay subprocesos que valgan (LiveContainer); la fila dice la
     # versión de esta app, o el commit si CI lo pasa por entorno.
     filas.append(("packer", os.environ.get("DM_PACKER_COMMIT")
                   or f"peanuts-ios-{VERSION_APP}"))
+    # made_by como el paso de teléfono del original (tras packer,
+    # antes del contrato): quién hizo el pack y con qué versión
+    # de app, para actualizar código sin preguntar cuando solo
+    # cambian las herramientas.
+    filas.append(("made_by", f"app {VERSION_APP}"))
     # Filas del contrato (pack_android contract_rows): la clave de
     # reescritura de cada módulo tal como quedó en su .apple.key y
     # la cadena de shaders de la librería que lleva el pack.
     for m in mods:
-        clave_f = ctx.pack / f"{m}.apple.key"
-        if clave_f.is_file():
-            filas.append(("rewrite_key",
-                          f"{m}\t{clave_f.read_text().strip()}"))
-    if not sin_shaders:
-        filas.append(("chain", dmsh_chain.version()))
+        clave = _clave_modulo(ctx.pack / f"{m}.apple.key")
+        if clave:
+            filas.append(("rewrite_key", f"{m}\t{clave}"))
+    if not sin_shaders and not guest:
+        # chain = cadena de la librería SPIR-V que lleva el pack
+        # (shaders/spv-<chain>); la del host Metal va en la fila
+        # msl (msl/b-<DMSH_CHAIN>) y en su sello inputs.tsv. Son
+        # dos cadenas distintas y mezclarlas era el frente r21/39.
+        filas.append(("chain", cadena_packer))
+    # Librerías de cadenas anteriores: cada actualización de
+    # la app con otra cadena dejaba su spv-<vieja> entera en
+    # el pack para siempre. Solo queda la de este build (o
+    # ninguna si este juego no lleva librería NVN).
+    carpeta_shaders = ctx.pack / "shaders"
+    if carpeta_shaders.is_dir() and not carpeta_shaders.is_symlink():
+        vigente = None if sin_shaders or guest else shaders
+        for vieja in carpeta_shaders.iterdir():
+            # También archivo/FIFO spv-<vieja> sin carpeta
+            # (quedaba para siempre, como b-<vieja> en r26) y
+            # variante de caso; la vigente con otra grafía de
+            # caso es la misma carpeta en APFS y se queda.
+            if not vieja.name.casefold().startswith("spv-"):
+                continue
+            if vigente is not None and _clave_ruta(vieja.name) \
+                    == _clave_ruta(vigente.name):
+                continue
+            try:
+                _limpiar_dir(vieja,
+                             "la librería de shaders anterior")
+            except Error:
+                pass
+    _exigir_entradas_estables(ctx.trabajo)
     # romfs.txt: la especificación DM_ROMFS exacta del RomFS usado
     # en este build (carpeta o «<.nup>:base/romfs»), que es lo que
     # RutasJuego.romfs lee al arrancar; pack.tsv lleva la relativa.
@@ -1736,24 +9835,134 @@ def etapa_terminar(a):
     # filas aoc de pack.tsv quedan como el contrato del original.
     escribir_lf(ctx.pack / "aoc.txt", "".join(
         f"{i}\t{p}\n" for i, p in pa.indexed_aoc(ctx.dlc, ctx.app)))
-    # Un salto en un valor (el nombre del juego viene del perfil)
-    # inyectaría filas en pack.tsv; el tabulador solo se aplana
-    # donde no es subcolumna del contrato (aoc/variant/rewrite_key).
-    filas = [(k, re.sub(r"[\r\n]+", " ", str(v))
-              if k in ("aoc", "variant", "rewrite_key")
-              else re.sub(r"[\t\r\n]+", " ", str(v)))
+    # Un control en un valor (el nombre viene del perfil) inyectaría
+    # filas en pack.tsv para cualquier lector splitlines; el
+    # tabulador solo se aplana donde no es subcolumna del contrato.
+    filas = [(k, re.sub(r"[\x00-\x08\x0a-\x1f\x7f\x85\u2028\u2029]+",
+                         " ", str(v))
+              if k in ("aoc", "variant", "rewrite_key", "scene_res",
+                       "romfs_program")
+              else re.sub(r"[\x00-\x1f\x7f\x85\u2028\u2029]+",
+                          " ", str(v)))
              for k, v in filas]
-    tmp = ctx.pack / "pack.tsv.partial"
-    escribir_lf(tmp, "".join(f"{k}\t{v}\n" for k, v in filas))
-    os.replace(tmp, ctx.pack / "pack.tsv")
+    escribir_lf(ctx.pack / "pack.tsv",
+                "".join(f"{k}\t{v}\n" for k, v in filas))
     progreso(1, 1, f"pack terminado (versión {ctx.ver}, "
                    f"{len(ctx.dlc)} DLC)")
     return 0
 
 
+def _cerrojo_build(ruta_lock, que):
+    """Cerrojo entre procesos (flock) sin esperar: la cola C solo
+    serializa dentro de un proceso; dos sesiones/procesos sobre
+    el mismo trabajo (o el mismo título en herramientas) se
+    pisaban kit, entradas, staging y pack entre etapas. El
+    segundo para con motivo en vez de mezclar los dos builds.
+    El fd vive en _CERROJOS_BUILD hasta que la etapa termina;
+    si el proceso muere, el sistema suelta el cerrojo solo."""
+    import fcntl
+    ruta_lock.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(ruta_lock, os.O_RDWR | os.O_CREAT
+                 | getattr(os, "O_NONBLOCK", 0)
+                 | getattr(os, "O_NOFOLLOW", 0), 0o644)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise Error(f"el cerrojo de construcción de {que} no "
+                        "es un archivo: vuelve a construir")
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        raise Error(f"ya hay una construcción en marcha para "
+                    f"{que}: espera a que termine o cancélala "
+                    "y vuelve a construir") from None
+    except BaseException:
+        os.close(fd)
+        raise
+    _CERROJOS_BUILD.append(fd)
+
+
+def _soltar_cerrojos_build():
+    """Cierra los fd de cerrojo de esta etapa. CPython vive entre
+    etapas dentro de la app y os.open devuelve un int sin
+    finalizador: sin cerrar, el flock de games/.pn-lock-<title>
+    quedaba retenido por el propio proceso y la etapa siguiente
+    moría contra sí misma («ya hay una construcción en marcha»)
+    en el primer pack largo, sin que nadie más construyera."""
+    while _CERROJOS_BUILD:
+        fd = _CERROJOS_BUILD.pop()
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _cerrojos_build(a):
+    trabajo = Path(a.trabajo)
+    # El backend C ya tiene el cerrojo del trabajo durante la
+    # etapa (importar incluido) y lo dice por entorno: pedirlo
+    # otra vez aquí fallaría contra el propio build.
+    if os.environ.get("PN_CERROJO_CONSTRUCCION") != "1":
+        _cerrojo_build(trabajo / ".construccion.lock",
+                       "este juego")
+    herramientas = Path(a.herramientas)
+    if herramientas.is_dir() and not herramientas.is_symlink() \
+            and not (herramientas / "games").is_symlink():
+        # _poner_kit pone el kit sobre games/<title> compartido:
+        # dos trabajos del mismo título se pisaban el perfil
+        # puesto aunque cada uno tuviera su trabajo.
+        _cerrojo_build(herramientas / "games"
+                       / f".pn-lock-{a.title}",
+                       "este juego")
+
+
 ETAPAS = {"kit": etapa_kit, "reescribir": etapa_reescribir,
           "encontrar": etapa_encontrar, "shaders": etapa_shaders,
           "terminar": etapa_terminar}
+
+
+def _tupla_version(v):
+    """Versión como tupla comparable semver; None si el núcleo
+    no es numérico. El prerelease/build y la v inicial que el
+    .pnk local admite (2.0.0-beta, v2.0.0) daban None y el
+    anti-rollback de la descarga se saltaba: un manifiesto
+    viejo rebajaba el kit fijado sin decir nada, mientras
+    Swift (versionMayor) sí compara prerelease."""
+    m = re.fullmatch(
+        r"[vV]?([0-9]+(?:\.[0-9]+)*)"
+        r"(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?", v or "")
+    if not m:
+        return None
+    # Sin truncar a 8 partes: 1.0.0.0.0.0.0.0.1 (9) salía
+    # igual que 1.0.0 y la descarga vieja no se bloqueaba.
+    # Ceros finales fuera (2.0 == 2.0.0), como compare_versions.
+    nucleo = [int(x) for x in m.group(1).split(".")]
+    while nucleo and nucleo[-1] == 0:
+        nucleo.pop()
+    if m.group(2) is None:
+        return (tuple(nucleo), 1, ())
+    # Prerelease < release; ids numéricos < alfanuméricos y
+    # por valor (alpha.10 > alpha.2), como en Swift.
+    pre = tuple((0, int(x), "") if x.isdigit() else (1, 0, x)
+                for x in m.group(2).split("."))
+    return (tuple(nucleo), 0, pre)
+
+
+def _ocultar_rutas_argv(argv):
+    """Tras parsear, sys.argv queda con basenames: el código de
+    herramientas que se importa después no necesita las rutas
+    del jugador (claves/firmware/kit/juego) y cualquier error
+    que ecoe argv no debe enseñar dónde están."""
+    con_ruta = {"--juego", "--pack", "--trabajo", "--herramientas",
+                "--claves", "--firmware", "--kit-local"}
+    # Entero, no argv[:-1]: un --kit-local=/ruta como último
+    # argumento quedaba sin ocultar y cualquier error que
+    # ecoara argv enseñaba la ruta del jugador.
+    for i, arg in enumerate(argv):
+        if arg in con_ruta and i + 1 < len(argv):
+            argv[i + 1] = Path(argv[i + 1]).name or "ruta"
+        elif "=" in arg and arg.split("=", 1)[0] in con_ruta:
+            clave, valor = arg.split("=", 1)
+            argv[i] = f"{clave}={Path(valor).name or 'ruta'}"
 
 
 def main():
@@ -1769,23 +9978,49 @@ def main():
     ap.add_argument("--permiso", type=int, default=0, choices=(0, 1, 2))
     ap.add_argument("--kit-local")
     a = ap.parse_args()
-    a.title = a.title.upper()
+    _ocultar_rutas_argv(sys.argv)
+    if not all((a.juego, a.pack, a.trabajo, a.herramientas)):
+        # Ruta vacía = cwd: la etapa escribía el pack/trabajo
+        # donde estuviera el proceso, no donde se le pidió.
+        print("[RED] faltan rutas de la etapa", file=sys.stderr)
+        return 1
+    a.title = _titulo_ascii(a.title) or ""
     if not re.fullmatch(r"[0-9A-F]{16}", a.title):
-        print(f"[RED] title ID no válido: {a.title}", file=sys.stderr)
+        # Sin el valor crudo: un salto en el argumento forjaba
+        # líneas progress/[RED] en el log que lee el vigilante.
+        print("[RED] title ID no válido (se esperan 16 hex)", file=sys.stderr)
         return 1
     try:
-        return ETAPAS[a.etapa](a)
+        try:
+            _cerrojos_build(a)
+            return ETAPAS[a.etapa](a)
+        finally:
+            _soltar_cerrojos_build()
     except Error as e:
-        print("[RED] " + " ".join(str(e).splitlines()), file=sys.stderr,
+        print("[RED] " + _sanear_motivo(str(e), 600), file=sys.stderr,
               flush=True)
         return 1
     except KeyboardInterrupt:
         print("[RED] cancelado", file=sys.stderr, flush=True)
         return 130
+    except OSError as e:
+        # Disco lleno en cualquier etapa: motivo en español y
+        # accionable, no un traceback con el errno en inglés.
+        if _es_sin_espacio(e):
+            print("[RED] no hay espacio libre en el iPhone para "
+                  "construir: libera espacio y vuelve a construir",
+                  file=sys.stderr, flush=True)
+            return 1
+        import traceback
+        traceback.print_exc()
+        detalle = _sanear_motivo(str(e))
+        print(f"[RED] la etapa paró ({type(e).__name__}): {detalle}",
+              file=sys.stderr, flush=True)
+        return 1
     except Exception as e:  # motivo veraz, nunca éxito fingido
         import traceback
         traceback.print_exc()
-        detalle = " ".join(str(e).splitlines())[:300]
+        detalle = _sanear_motivo(str(e))
         print(f"[RED] la etapa paró ({type(e).__name__}): {detalle}",
               file=sys.stderr, flush=True)
         return 1

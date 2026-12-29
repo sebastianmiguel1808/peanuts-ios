@@ -1,0 +1,1572 @@
+# Parche generado por tools/preparar_ci_repo.py (r95, recorte ci-repo); no editar a mano
+# base: nxnative dm/gfx/nvn/nvn_mtl.m sha256 3dbc6ce7b49becfbe57425bcdfbae04d5ebcc43703687fb5896307909f7d62be
+# destino: engine/apple/gfx/nvn/nvn_mtl.m (propio; sha256 final en tools/motor-origenes.tsv)
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/engine/apple/gfx/nvn/nvn_mtl.m
+@@ -56,0 +57 @@
++#include "../../host/profile_programs.h"   // DM_PROFILE_PROGRAMS records (r28 consumer below)
+@@ -363 +364,13 @@
+-__attribute__((weak)) void front_gpu_lost(void) { MDIE("GPU access revoked: macOS runs none of this process's GPU work any more"); }   // the Mac front end leaves full screen, says why and quits
++__attribute__((weak)) void front_gpu_lost(void) {
++#if TARGET_OS_IPHONE
++    // r23: on iOS the guest runs inside the host app (LiveContainer), so the
++    // Mac answer -- abort the process -- would take the host app and every
++    // other guest down with this game. Presents are already stopped
++    // (g_gpu_lost) and the fences are raised from the CPU, so the game idles
++    // on a frozen picture the player can close; a strong front_ios definition
++    // can still show the reason and offer that close.
++    MLOG("[RED] GPU access revoked: iOS runs none of this process's GPU work any more; presents stop, close the game");
++#else
++    MDIE("GPU access revoked: macOS runs none of this process's GPU work any more");   // the Mac front end leaves full screen, says why and quits
++#endif
++}
+@@ -365,0 +379 @@
++__attribute__((weak)) void peanuts_tick(void);   // engine/peanuts (peanuts.c): pn_ft_note + graph + audio pace + companion rt_tick, once per shown game frame, as vka_present.c calls it after present_one; generated frames are not counted
+@@ -370,0 +385,8 @@
++    // r25: the classic-Metal command buffers this layer also commits
++    // (upload/present/display copies) report revocation in
++    // MTLCommandBufferErrorDomain, which gpu_lost_check never matched:
++    // a revocation seen only there froze the picture with no alert.
++    if (code == MTL4CommandQueueErrorAccessRevoked &&
++        [e.domain isEqualToString:MTLCommandBufferErrorDomain] &&
++        (e.code == MTLCommandBufferErrorAccessRevoked ||
++         e.code == MTLCommandBufferErrorDeviceRemoved)) return 1;
+@@ -1712 +1734 @@
+-    atomic_store_explicit(&n->gen, 0, memory_order_relaxed); atomic_thread_fence(memory_order_release);
++    atomic_store_explicit(&n->gen, 0, memory_order_relaxed); atomic_thread_fence(memory_order_seq_cst);   /* r81: idem seqlock ARM */
+@@ -2393,0 +2416,2 @@
++            if (obj != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), obj);   /* referencia contada, como en plat_mem_region */
++            if (!rs) break;   /* región de tamaño 0: r no avanzaba y el bucle no salía */
+@@ -4097,0 +4122,4 @@
++    /* r56: guest NVN viewport/depth-range NaN/Inf reached setViewport raw (VK vp_fin and GL clamp01 already guard their twins); Metal validation aborts on it. Finite values pass unchanged, incl. negative height flips. */
++    if (!isfinite(v.originX)) v.originX = 0; if (!isfinite(v.originY)) v.originY = 0;
++    if (!isfinite(v.width)) v.width = 0; if (!isfinite(v.height)) v.height = 0;
++    if (!isfinite(v.znear)) v.znear = 0; if (!isfinite(v.zfar)) v.zfar = 1;
+@@ -5013 +5041 @@
+-    if (!t || !addr || !size || size > UBQ_MAX) return;
++    if (!t || !addr || !size || size > UBQ_MAX || addr > UINT64_MAX - size) return;   /* r51: addr+size envolvía y la caché de span lo daba por dentro del pool: memcpy desde addr sin mapear (como sbq_find) */
+@@ -5568 +5596 @@
+-    if (!t || !addr || !size || size > SBQ_MAX) return;
++    if (!t || !addr || !size || size > SBQ_MAX || addr > UINT64_MAX - size) return;   /* r51: gemelo de mtl_ubq_take, misma envoltura addr+size contra la caché plo/phi */
+@@ -6113 +6141,2 @@
+-    if (!pat_ok || pat_v != value) { uint32_t *tmp = malloc(PAT); for (unsigned i = 0; i < PAT / 4; i++) tmp[i] = value;
++    if (!pat_ok || pat_v != value) { uint32_t *tmp = malloc(PAT); if (!tmp) MDIE("buffer fill pattern allocation failed");   /* r49: sin comprobar, el bucle escribía en NULL si OOM */
++        for (unsigned i = 0; i < PAT / 4; i++) tmp[i] = value;
+@@ -6243 +6272 @@
+-static int bootprof(void) { static int v = -1; if (v < 0) v = getenv("DM_BOOTPROF") != NULL; return v; }
++static int bootprof(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_BOOTPROF"); v = e && *e && strcmp(e, "0"); } return v; }   /* r21: =0 apaga */
+@@ -6961 +6990 @@
+-static _Atomic int g_red_once[208];   // one past the highest key: a new key raises this, and the macro refuses to compile otherwise
++static _Atomic int g_red_once[215];   /* r47: r46 añadió claves 208-212 sin subir el array: el _Static_assert de RED_ONCE rompía la compilación */   // one past the highest key: a new key raises this, and the macro refuses to compile otherwise
+@@ -7330 +7359 @@
+-        while (lv + 1 < t->d.levels && nvn_tex_level_offset(&t->d, lv + 1) <= ol) lv++;
++        while (lv < 32 && lv + 1 < t->d.levels && nvn_tex_level_offset(&t->d, lv + 1) <= ol) lv++;   /* levels guest enorme: bucle diagnóstico sin fin (offset constante) */
+@@ -11201 +11230 @@
+-        while (lv + 1 < t->d.levels && nvn_tex_level_offset(&t->d, lv + 1) <= o) lv++; }
++        while (lv < 32 && lv + 1 < t->d.levels && nvn_tex_level_offset(&t->d, lv + 1) <= o) lv++; }   /* idem */
+@@ -12166 +12195 @@
+-        if (g_allocprof == 2 && g_cm_sub_n) { int top[6] = {-1, -1, -1, -1, -1, -1}; char cl[400]; int co = 0;
++        if (g_allocprof == 2 && g_cm_sub_n) { int top[6] = {-1, -1, -1, -1, -1, -1}; char cl[400] = ""; int co = 0;   // r50: sin ops con bytes, cl quedaba sin inicializar y MLOG lo leía como %s
+@@ -12381 +12410,2 @@
+-    NSUInteger w = MAX(t.width >> level, 1), h = MAX(t.height >> level, 1);
++    /* r49: level viene de la vista guest sin validar (attach); >> level con level >= 64 es UB. Mismo cap que mip_extent, definido justo debajo. */
++    NSUInteger w = level < sizeof(NSUInteger) * 8 ? MAX(t.width >> level, 1) : 1, h = level < sizeof(NSUInteger) * 8 ? MAX(t.height >> level, 1) : 1;
+@@ -12447 +12477 @@
+-static int flt_cmp(const void *a, const void *b) { float x = *(const float *)a, y = *(const float *)b; return x < y ? -1 : x > y; }
++static int flt_cmp(const void *a, const void *b) { uint32_t x, y; memcpy(&x, a, 4); memcpy(&y, b, 4); x ^= x >> 31 ? ~0u : 1u << 31; y ^= y >> 31 ? ~0u : 1u << 31; return (x > y) - (x < y); }   /* r83: orden total por bits; con NaN el comparador flotante no era transitivo (qsort sin orden) */
+@@ -12455 +12485,2 @@
+-    float *g = malloc(sizeof(float) * (size_t)m), *fr = malloc(sizeof(float) * (size_t)m); double gs = 0, fs = 0;
++    float *g = malloc(sizeof(float) * (size_t)m), *fr = malloc(sizeof(float) * (size_t)m); if (!g || !fr) { free(g); free(fr); return; }   /* r37 */
++    double gs = 0, fs = 0;
+@@ -13127,0 +13159,14 @@
++    /* r49: base_level/min_layer guest sin validar (nvnTextureViewSetLevels guarda el int en uint8_t: -1 -> 255) llegaban tal cual al
++     * descriptor: Metal aborta la validación del pass con level >= mipmapLevelCount o slice fuera de rango, y att_bytes desplazaba
++     * por ese level. Gemelos que sí comprueban: creación de vista (l0 >= n -> NULL), fsm (level >= mipmapLevelCount -> fuera).
++     * Vista inválida = attachment omitido, como bcrt_attach fallando; los draws a ese attachment se pierden, no el proceso. */
++    if (base) {
++        NSUInteger slices = base.textureType == MTLTextureType3D ? mip_extent(base.depth, a.level)
++                          : base.arrayLength * (base.textureType == MTLTextureTypeCube || base.textureType == MTLTextureTypeCubeArray ? 6 : 1);
++        NSUInteger plane = base.textureType == MTLTextureType3D ? a.depthPlane : a.slice;
++        if (a.level >= base.mipmapLevelCount || plane >= slices) {
++            RED_ONCE(214, "render target view level %lu slice %lu outside texture (%lu levels, %lu slices): not attached; draws to this attachment are lost",
++                     (unsigned long)a.level, (unsigned long)plane, (unsigned long)base.mipmapLevelCount, (unsigned long)slices);
++            a.texture = nil; return;
++        }
++    }
+@@ -13294 +13339 @@
+-            pd.depthAttachment.clearDepth = pf == MTLPixelFormatDepth16Unorm ? nvn_depth16_clear_value(R.cd) : R.cd; pd.depthAttachment.storeAction = MTLStoreActionStore;
++            pd.depthAttachment.clearDepth = pf == MTLPixelFormatDepth16Unorm ? nvn_depth16_clear_value(R.cd) : nvn_clear_depth_value(R.cd);   /* r57 */ pd.depthAttachment.storeAction = MTLStoreActionStore;
+@@ -13557,0 +13603,2 @@
++    /* r49: lv/sl guest sin validar: mt.width >> lv con lv >= 64 es UB y el blit recibía level/slice fuera de rango. Fuera = vía vieja. */
++    if (lv >= mt.mipmapLevelCount || sl >= mt.arrayLength * (tt == MTLTextureTypeCube || tt == MTLTextureTypeCubeArray ? 6 : 1)) return 0;
+@@ -13642,0 +13690,4 @@
++    /* r29: need/nc wrapped and the offset truncated to 32 bits: a
++     * shader map with gigabytes of keys (or one huge key) aliased
++     * keys onto each other instead of refusing the row. */
++    if (n > UINT32_MAX - 1 || g_shmap_arena_len > UINT32_MAX - n - 1) return 0;
+@@ -13645,2 +13696,5 @@
+-        size_t nc = g_shmap_arena_cap * 2;
+-        while (nc < need) nc *= 2;
++        size_t nc = g_shmap_arena_cap;
++        while (nc < need) {
++            if (nc > SIZE_MAX / 2) return 0;
++            nc *= 2;
++        }
+@@ -13680,3 +13734,4 @@
+-            if (lib_idx) return 0;
+-            e->stage_id = stage_id;
+-            return 1;
++            /* r28: a duplicated primary row was last-wins (the stage
++             * changed under the key); the first row stands, as for a
++             * sibling's. */
++            return 0;
+@@ -13716 +13771,5 @@
+-@interface MslSibLib : NSObject { @public
++// r23: own classes carry a Pn prefix. ObjC has no namespaces and this code runs inside
++// LiveContainer beside the host app and possibly another guest: a generic class name
++// (WarmTask, ArchEpoch, FnOff...) that collides is silently replaced by the other
++// definition. Dm/Nv/S2-prefixed classes were already specific; these were not.
++@interface PnMslSibLib : NSObject { @public
+@@ -13719 +13778 @@
+-    NSString *shmap_path, *msl_dir;
++    NSString *shmap_path, *msl_dir, *spv_dir;   // spv_dir: DM_SPV_DIR declared in its DM_PROGRAMS row (r27), nil = legacy scan
+@@ -13727 +13786 @@
+-@implementation MslSibLib
++@implementation PnMslSibLib
+@@ -13731 +13790 @@
+-static NSMutableArray<MslSibLib *> *g_sib_libs;   // sibling NVN libraries from DM_PROGRAMS (indices 1..g_sib_libs.count)
++static NSMutableArray<PnMslSibLib *> *g_sib_libs;   // sibling NVN libraries from DM_PROGRAMS (indices 1..g_sib_libs.count)
+@@ -13775 +13834 @@
+-            MslSibLib *s = g_sib_libs[i];
++            PnMslSibLib *s = g_sib_libs[i];
+@@ -13854,0 +13914,112 @@
++// r22, SPV->MSL contract, engine side: the iOS pack leaves its shader library as SPIR-V in
++// <pack>/shaders/spv-<chain>/ while this file looks in <DM_MSL_DIR>/b-<chain>/ (DM_MSL_DIR=<pack>/msl).
++// The packer converts SPIR-V to MSL in process (r23) into b-<chain>/, but the
++// pack folder stays accepted as a second library folder: a converter that writes
++// <key>_b.metal + <key>_b.json (+ inputs.tsv) there needs no xcrun/metallib step, the
++// source is compiled in process below. Reflection/tables fall back by basename here.
++// r23: the packer's SPIR-V chain is NOT the host chain. The packer writes
++// <pack>/shaders/spv-<packer-chain>/ (its own dmsh_chain version, pack.tsv row
++// "shaders") while the host library is <pack>/msl/b-<host-chain>/, so deriving
++// spv-<host-chain> from b-<host-chain> (r22) named a folder no real pack has and
++// the source fallback never fired. Scan the pack's shaders/ for spv-* folders
++// instead, the host-chain one first when it exists. Only the pack layout
++// (<pack>/msl/b-<chain>) qualifies: a custom library folder elsewhere (Mac
++// cache) must not invent a pack two levels up. A non-empty answer is cached per
++// library folder (msl_data misses ask often); an empty one is not, so a pack
++// converted while the game runs is still found.
++// The exact declared shape ArranqueHost emits: <pack>/shaders/spv-<12 lowercase hex>,
++// where <pack> is two levels above <pack>/msl/b-<chain>. Anything else is not
++// this pack's declared library (r26 primary, r27 sibling DM_SPV_DIR).
++static BOOL spv_declared_ok(NSString *msl_dir, NSString *spv) {
++    NSString *parent = msl_dir.stringByDeletingLastPathComponent;
++    NSString *prefix = [[parent.stringByDeletingLastPathComponent
++        stringByAppendingPathComponent:@"shaders"]
++        stringByAppendingString:@"/spv-"];
++    NSString *chain = [spv hasPrefix:prefix]
++        ? [spv substringFromIndex:prefix.length] : nil;
++    if (chain.length != 12) return NO;
++    for (NSUInteger i = 0; i < chain.length; i++) {
++        unichar c = [chain characterAtIndex:i];
++        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return NO;
++    }
++    return YES;
++}
++static NSArray<NSString *> *spv_library_dirs(NSString *msl_dir) {
++    NSString *base = msl_dir.lastPathComponent;                 // b-<chain>
++    NSString *parent = msl_dir.stringByDeletingLastPathComponent;
++    if (![base hasPrefix:@"b-"] || ![parent.lastPathComponent isEqualToString:@"msl"]) return @[];
++    // Primary library: ArranqueHost validated pack.tsv's shaders/chain
++    // rows and declared the exact folder in PN_SPV_DIR. Use only that
++    // one, never another (older/foreign) spv-* beside it. r27: a
++    // sibling row can declare its own folder the same way
++    // (DM_SPV_DIR in DM_PROGRAMS); only a sibling without one keeps
++    // the scan below -- of its own pack, never the primary game's.
++    if ([msl_dir isEqualToString:g_msl_dir]) {
++        const char *declared = getenv("PN_SPV_DIR");
++        if (declared && *declared) {
++            NSString *spv = @(declared);
++            // r26: the prefix test alone accepted spv- itself and
++            // spv-<chain>/subdir, and a declared folder that failed
++            // it fell through to the scan below -- exactly the
++            // older/foreign spv-* the declared folder exists to
++            // exclude. A declared value of any other shape is not
++            // this pack's library, and no scan replaces it.
++            if (spv_declared_ok(msl_dir, spv)) return @[spv];
++            static _Atomic int told;
++            if (!atomic_exchange_explicit(&told, 1, memory_order_relaxed))
++                MLOG("[RED] PN_SPV_DIR %s is not this pack's shaders/spv-<chain> folder: no SPIR-V library folder is used for the primary library", declared);
++            return @[];
++        }
++    }
++    for (PnMslSibLib *s in g_sib_libs)
++        if ([s->msl_dir isEqualToString:msl_dir] && s->spv_dir)
++            return spv_declared_ok(msl_dir, s->spv_dir) ? @[s->spv_dir] : @[];
++    static NSMutableDictionary<NSString *, NSArray<NSString *> *> *cache;
++    static os_unfair_lock cache_lock = OS_UNFAIR_LOCK_INIT;
++    os_unfair_lock_lock(&cache_lock);
++    NSArray<NSString *> *hit = cache[msl_dir];
++    os_unfair_lock_unlock(&cache_lock);
++    if (hit) return hit;
++    NSString *pack = parent.stringByDeletingLastPathComponent;
++    if (!pack.length) return @[];
++    NSString *shaders = [pack stringByAppendingPathComponent:@"shaders"];
++    NSFileManager *fm = NSFileManager.defaultManager;
++    NSMutableArray<NSString *> *dirs = [NSMutableArray array];
++    for (NSString *n in [fm contentsOfDirectoryAtPath:shaders error:nil]) {
++        if (![n hasPrefix:@"spv-"] || n.length <= 4) continue;
++        NSString *d = [shaders stringByAppendingPathComponent:n];
++        BOOL is_dir = NO;
++        if ([fm fileExistsAtPath:d isDirectory:&is_dir] && is_dir) [dirs addObject:d];
++    }
++    [dirs sortUsingSelector:@selector(compare:)];
++    NSString *own = [shaders stringByAppendingPathComponent:[@"spv-" stringByAppendingString:[base substringFromIndex:2]]];
++    if ([dirs containsObject:own]) { [dirs removeObject:own]; [dirs insertObject:own atIndex:0]; }
++    if (dirs.count) {
++        os_unfair_lock_lock(&cache_lock);
++        if (!cache) cache = [NSMutableDictionary dictionary];
++        if (!cache[msl_dir]) cache[msl_dir] = [dirs copy];
++        hit = cache[msl_dir];
++        os_unfair_lock_unlock(&cache_lock);
++        return hit;
++    }
++    return dirs;
++}
++// MSL source candidates for a missing <stem>.metallib, best first: the runtime
++// source the packer writes beside the reflection (<stem>.runtime.metal, r22
++// packer contract; laterals keep their stem, e.g. <key>_bp.runtime.metal), then
++// <stem>.metal, then the same two names in each of the pack's spv-* folders.
++static NSArray<NSString *> *lib_source_candidates(NSString *path) {
++    NSString *stem = [path stringByDeletingPathExtension];
++    NSMutableArray<NSString *> *cands = [NSMutableArray arrayWithObjects:
++        [stem stringByAppendingString:@".runtime.metal"],
++        [stem stringByAppendingString:@".metal"], nil];
++    for (NSString *spv in spv_library_dirs(path.stringByDeletingLastPathComponent)) {
++        [cands addObject:[spv stringByAppendingPathComponent:[stem.lastPathComponent stringByAppendingString:@".runtime.metal"]]];
++        [cands addObject:[spv stringByAppendingPathComponent:[stem.lastPathComponent stringByAppendingString:@".metal"]]];
++    }
++    return cands;
++}
++static int file_nonempty(NSString *path) {
++    struct stat st;
++    return !stat(path.fileSystemRepresentation, &st) && S_ISREG(st.st_mode) && st.st_size > 0;
++}
+@@ -13857 +14028,5 @@
+-    if (d) return d;
++    // r26: an empty file beside the library (a torn conversion)
++    // shadowed the image's and the spv folder's copy: empty NSData
++    // is not nil, so the reflection/stamp read as invalid instead
++    // of falling back to the copy that exists.
++    if (d.length) return d;
+@@ -13859,0 +14035,8 @@
++        // The SPIR-V inputs.tsv has a different digest. It must
++        // never validate Metal buffer bounds or prewarm tables:
++        // the spv-* fallback serves reflection (.json) only.
++        if ([path hasSuffix:@".json"])
++        for (NSString *spv in spv_library_dirs(path.stringByDeletingLastPathComponent)) {
++            NSData *alt = [NSData dataWithContentsOfFile:[spv stringByAppendingPathComponent:path.lastPathComponent]];
++            if (alt.length) return alt;
++        }
+@@ -13904,0 +14088,5 @@
++        /* r29: an empty key, an empty stage or a NUL in either was
++         * inserted by the unknown-stage path below (the table path
++         * refuses an empty key): the empty stage then stood as the
++         * key's stage, first-row-wins, over a later valid row. */
++        if (!key_len || !st_len || memchr(key_s, 0, key_len) || memchr(st_s, 0, st_len)) continue;
+@@ -13909 +14097 @@
+-            if (!ks || !ss || (lib_idx && shmap_stage_only(ks))) continue;
++            if (!ks || !ss || shmap_stage_only(ks)) continue;   // r28: first row stands, primary too
+@@ -13952,2 +14140,8 @@
+-        NSArray *c = [ln componentsSeparatedByString:@"\t"];
+-        if (c.count == 2 && [c[0] isEqual:@"game"]) st_game = c[1]; else if (c.count == 2 && [c[0] isEqual:@"inputs"]) st_inputs = c[1];
++        // r26: a CRLF stamp left \r on the values (game never
++        // matched, the table header never matched), and duplicate
++        // rows were last-wins, so a second game/inputs pair could
++        // re-stamp a library the first pair disowned. First wins.
++        NSString *line = [ln hasSuffix:@"\r"] ? [ln substringToIndex:ln.length - 1] : ln;
++        NSArray *c = [line componentsSeparatedByString:@"\t"];
++        if (c.count == 2 && [c[0] isEqual:@"game"] && !st_game) st_game = c[1];
++        else if (c.count == 2 && [c[0] isEqual:@"inputs"] && !st_inputs) st_inputs = c[1];
+@@ -13957,0 +14152 @@
++    if (!st_inputs.length || (want_game && ![st_game isEqual:want_game])) return;
+@@ -13980 +14175 @@
+-static void msl_sib_tables_load(MslSibLib *s) {
++static void msl_sib_tables_load(PnMslSibLib *s) {
+@@ -13997,3 +14192,6 @@
+-    if (g_sib_libs && g_sib_libs.count >= MSL_MAX_SIBS) return;
+-    char shbuf[2048], mslbuf[2048];
+-    if (!dm_programs_row_get(row, "DM_NVN_SHMAP", shbuf, sizeof shbuf) || !dm_programs_row_get(row, "DM_MSL_DIR", mslbuf, sizeof mslbuf)) return;
++    // r23: every rejection says why. A sibling dropped in silence looks exactly
++    // like a game that never needed it, until its shaders fail one by one.
++    if (g_sib_libs && g_sib_libs.count >= MSL_MAX_SIBS) { MLOG("[RED] sibling shader library (program %d) skipped: %d siblings already loaded (MSL_MAX_SIBS)", idx, MSL_MAX_SIBS); return; }
++    for (PnMslSibLib *e in g_sib_libs) if (e->program == idx) { MLOG("[RED] sibling shader library (program %d) skipped: DM_PROGRAMS names program %d twice, the first row (%s) stands", idx, idx, e->msl_dir.UTF8String); return; }
++    char shbuf[2048], mslbuf[2048], spvbuf[2048];
++    if (!dm_programs_row_get(row, "DM_NVN_SHMAP", shbuf, sizeof shbuf) || !dm_programs_row_get(row, "DM_MSL_DIR", mslbuf, sizeof mslbuf)) { MLOG("[RED] sibling shader library (program %d) skipped: its DM_PROGRAMS row lacks DM_NVN_SHMAP or DM_MSL_DIR", idx); return; }
+@@ -14002,2 +14200,8 @@
+-    if ([mdir isEqualToString:g_msl_dir]) return;
+-    for (MslSibLib *e in g_sib_libs) if ([e->msl_dir isEqualToString:mdir]) return;
++    // r27: ArranqueHost declares the sibling's exact SPV folder when its
++    // pack.tsv declares shaders/chain. A declared folder of any other
++    // shape skips the sibling: falling back to the spv-* scan would
++    // resurrect exactly the stale/foreign folder it excludes.
++    NSString *spvdir = dm_programs_row_get(row, "DM_SPV_DIR", spvbuf, sizeof spvbuf) ? @(spvbuf) : nil;
++    if (spvdir && !spv_declared_ok(mdir, spvdir)) { MLOG("[RED] sibling shader library (program %d) skipped: DM_SPV_DIR %s is not its pack's shaders/spv-<chain> folder", idx, spvbuf); return; }
++    if ([mdir isEqualToString:g_msl_dir]) { MLOG("[RED] sibling shader library (program %d) skipped: DM_MSL_DIR is this program's own library folder", idx); return; }
++    for (PnMslSibLib *e in g_sib_libs) if ([e->msl_dir isEqualToString:mdir]) { MLOG("[RED] sibling shader library (program %d) skipped: %s is already program %d's library", idx, mdir.UTF8String, e->program); return; }
+@@ -14005 +14209,10 @@
+-    if (![fm fileExistsAtPath:mdir] && ![fm fileExistsAtPath:[mdir stringByAppendingString:@".img"]]) return;
++    // A sibling pack whose library is only MSL source in its shaders/spv-*
++    // folder loads through the same source fallback as the main pack
++    // (lib_from_file): requiring b-<chain> or its .img here rejected exactly
++    // the packs the fallback exists for.
++    BOOL spv_ok = spvdir && [fm contentsOfDirectoryAtPath:spvdir error:nil].count > 0;
++    if (![fm fileExistsAtPath:mdir] && ![fm fileExistsAtPath:[mdir stringByAppendingString:@".img"]] &&
++        (spvdir ? !spv_ok : !spv_library_dirs(mdir).count)) {
++        MLOG("[RED] sibling shader library (program %d) skipped: no %s, no %s.img and no %s in its pack", idx, mdir.UTF8String, mdir.UTF8String,
++             spvdir ? "declared DM_SPV_DIR folder with anything in it" : "shaders/spv-* folder"); return;
++    }
+@@ -14007 +14220 @@
+-    if (!raw || !raw.length) return;
++    if (!raw || !raw.length) { MLOG("[RED] sibling shader library (program %d) skipped: shader map %s is missing or empty", idx, shpath.UTF8String); return; }
+@@ -14010 +14223 @@
+-    MslSibLib *sib = [MslSibLib new];
++    PnMslSibLib *sib = [PnMslSibLib new];
+@@ -14014,0 +14228 @@
++    sib->spv_dir = spvdir;
+@@ -14016 +14230 @@
+-    if (!added) return;
++    if (!added) { MLOG("[RED] sibling shader library (program %d) skipped: %s added no entries (every key already this program's, or no parseable rows)", idx, shpath.UTF8String); return; }
+@@ -14032,5 +14246,29 @@
+-    g_msl_dir = [NSString stringWithFormat:@"%@/b-%s", m ? @(m) : [NSString stringWithFormat:@"%s%s/build/cache/metal_shader_cache", getenv("DM_ROOT") ?: getenv("HOME"), getenv("DM_ROOT") ? "" : "/dm-work"], DMSH_CHAIN];
+-    if (![NSFileManager.defaultManager fileExistsAtPath:g_msl_dir]) {
+-        NSString *image = [g_msl_dir stringByAppendingString:@".img"];
+-        if ([NSFileManager.defaultManager fileExistsAtPath:image]) MLOG("shader libraries: one file, %s", image.UTF8String);
+-        else MLOG("[RED] shader library %s (a folder or a .img file) does not exist: translation chain version %s of this source tree has not been built yet (dm/gfx/tools/dmsh_build.py)", g_msl_dir.UTF8String, DMSH_CHAIN);
++    g_msl_dir = [NSString stringWithFormat:@"%@/b-%s", m ? @(m) : [NSString stringWithFormat:@"%s%s/build/cache/metal_shader_cache", (getenv("DM_ROOT") ?: getenv("HOME") ?: ""), getenv("DM_ROOT") ? "" : "/dm-work"], DMSH_CHAIN];
++    {
++        // r23: count what the pack really holds, in its real spv-* folders (the
++        // packer chain differs from the host chain), runtime sources included,
++        // and also when b-<chain> exists but was sealed without libraries.
++        NSFileManager *fm = NSFileManager.defaultManager;
++        BOOL have_dir = [fm fileExistsAtPath:g_msl_dir];
++        BOOL have_img = [fm fileExistsAtPath:[g_msl_dir stringByAppendingString:@".img"]];
++        if (!have_dir && have_img) MLOG("shader libraries: one file, %s.img", g_msl_dir.UTF8String);
++        else {
++            NSUInteger nlib = 0, nsrc = 0;
++            if (have_dir) for (NSString *n in [fm contentsOfDirectoryAtPath:g_msl_dir error:nil]) {
++                if ([n hasSuffix:@".metallib"]) nlib++;
++                else if ([n hasSuffix:@".runtime.metal"] || [n hasSuffix:@"_b.metal"] || [n hasSuffix:@"_bp.metal"]) nsrc++;
++            }
++            NSUInteger nspv = 0, nspv_src = 0; NSString *spv_first = nil;
++            for (NSString *spv in spv_library_dirs(g_msl_dir)) {
++                for (NSString *n in [fm contentsOfDirectoryAtPath:spv error:nil]) {
++                    if ([n hasSuffix:@".spv"]) { nspv++; if (!spv_first) spv_first = spv; }
++                    else if ([n hasSuffix:@".runtime.metal"] || [n hasSuffix:@"_b.metal"] || [n hasSuffix:@"_bp.metal"]) nspv_src++;
++                }
++            }
++            if (!nlib && !have_img && (nsrc || nspv_src))
++                MLOG("shader libraries: no metallib in %s, but %lu MSL sources (%lu beside the reflection, %lu in the pack's shaders/spv-*) compile in process", g_msl_dir.UTF8String, (unsigned long)(nsrc + nspv_src), (unsigned long)nsrc, (unsigned long)nspv_src);
++            else if (!nlib && !have_img && nspv)
++                MLOG("[RED] shader library %s holds no metallib or MSL source and %s holds %lu unconverted SPIR-V shaders: the SPV->MSL conversion (dmsh chain) has not run for this pack, NVN shaders will fail one by one", g_msl_dir.UTF8String, spv_first.UTF8String, (unsigned long)nspv);
++            else if (!have_dir && !have_img)
++                MLOG("[RED] shader library %s (a folder or a .img file) does not exist: translation chain version %s of this source tree has not been built yet (dm/gfx/tools/dmsh_build.py)", g_msl_dir.UTF8String, DMSH_CHAIN);
++        }
+@@ -14171,2 +14409,2 @@
+-@interface WarmItem : NSObject { @public int kind, pull, off, archived; NSString *key, *vs_key, *fs_key, *ts_key; NvShader *shader, *vs, *fs, *ts; pso_key pso; id<MTLFunction> fsfn; id object; } @end
+-@implementation WarmItem @end
++@interface PnWarmItem : NSObject { @public int kind, pull, off, archived; NSString *key, *vs_key, *fs_key, *ts_key; NvShader *shader, *vs, *fs, *ts; pso_key pso; id<MTLFunction> fsfn; id object; } @end
++@implementation PnWarmItem @end
+@@ -14266 +14504 @@
+-    MslSibLib *sib = o->msl_lib > 0 && g_sib_libs && o->msl_lib <= g_sib_libs.count ? g_sib_libs[o->msl_lib - 1] : nil;
++    PnMslSibLib *sib = o->msl_lib > 0 && g_sib_libs && o->msl_lib <= g_sib_libs.count ? g_sib_libs[o->msl_lib - 1] : nil;
+@@ -14299 +14537 @@
+-static NSMutableArray<WarmItem *> *g_warm_items;
++static NSMutableArray<PnWarmItem *> *g_warm_items;
+@@ -14422,0 +14661,3 @@
++    /* El manifiesto descargado se cargaba/descomprimía sin cota (zip bomb). */
++    NSDictionary *at = [NSFileManager.defaultManager attributesOfItemAtPath:path error:nil];
++    if (!at || ![at.fileType isEqualToString:NSFileTypeRegular] || at.fileSize > (256ull << 20)) return nil;   /* FIFO: fileSize 0 y carga bloqueada */
+@@ -14423,0 +14665 @@
++    if (raw.length > (256ull << 20)) return nil;
+@@ -14440,0 +14683 @@
++            if (out.length + have > (256ull << 20)) { inflateEnd(&zs); MLOG("[RED] pso manifest decompresses past 256 MB, ignored"); return nil; }
+@@ -14597,0 +14841,33 @@
++}
++// r23: compile a missing (or empty/truncated) <stem>.metallib from its MSL
++// source candidates (lib_source_candidates: .runtime.metal first, then .metal,
++// beside the reflection and in the pack's shaders/spv-* folders), with the live
++// runtime's options. Every candidate is tried: an empty file is skipped and a
++// source that does not compile does not hide a good one behind it. *err is set
++// only when a non-empty source existed and none compiled (the first failure,
++// the most authoritative candidate); no source at all leaves *err untouched so
++// the caller reports the missing metallib itself.
++static id<MTLLibrary> lib_from_sources(NSString *path, NSError **err) {
++    if (![path hasSuffix:@".metallib"]) return nil;
++    NSError *first = nil;
++    for (NSString *cand in lib_source_candidates(path)) {
++        NSString *source = [NSString stringWithContentsOfFile:cand encoding:NSUTF8StringEncoding error:nil];
++        if (!source.length) continue;
++        if (![source stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].length) continue;
++        MTLCompileOptions *options = [MTLCompileOptions new];
++        options.languageVersion = MTLLanguageVersion4_0;
++        options.preserveInvariance = YES;
++        options.mathMode = MTLMathModeRelaxed;
++        plain_compile_begin();
++        NSError *error = nil;
++        id<MTLLibrary> lib = [g_dev newLibraryWithSource:source options:options error:&error];
++        lib = compile_done(lib, error, &error);
++        if (lib) {
++            MLOG("shader library %s: compiled from MSL source %s (no metallib)", path.lastPathComponent.UTF8String, cand.UTF8String);
++            return lib_mark_file(lib_tag(lib, lib_digest(source.UTF8String, [source lengthOfBytesUsingEncoding:NSUTF8StringEncoding])), path);
++        }
++        if (!first) first = error;
++        MLOG("[RED] shader library %s: MSL source %s does not compile: %s", path.lastPathComponent.UTF8String, cand.UTF8String, error.localizedDescription.UTF8String);
++    }
++    if (first && err) *err = first;
++    return nil;
+@@ -14630,2 +14906,21 @@
+-    }
+-    if (fd < 0 || fstat(fd, &st) || st.st_size <= 0) { if (fd >= 0) close(fd); if (err) *err = [NSError errorWithDomain:NSPOSIXErrorDomain code:errno userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"cannot open %@", path]}]; return nil; }
++        if (fd < 0 && !x) {
++            // No metallib: the same library as MSL source compiles in process
++            // (lib_from_sources), which is what lets an SPV->MSL converter stop
++            // at source+reflection instead of needing xcrun (r22, r23)
++            NSError *serr = nil;
++            id<MTLLibrary> lib = lib_from_sources(path, &serr);
++            if (lib) return lib;
++            if (serr) { if (err) *err = serr; return nil; }
++        }
++    }
++    if (fd < 0 || fstat(fd, &st) || st.st_size <= 0) {
++        int open_errno = errno;
++        if (fd >= 0) close(fd);
++        // An empty/truncated metallib (a torn pack write) must not hide a good
++        // MSL source beside it (r23)
++        NSError *serr = nil;
++        id<MTLLibrary> lib = lib_from_sources(path, &serr);
++        if (lib) return lib;
++        if (err) *err = serr ?: [NSError errorWithDomain:NSPOSIXErrorDomain code:open_errno userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"cannot open %@", path]}];
++        return nil;
++    }
+@@ -14742,2 +15037,2 @@
+-@interface FnDev : NSObject { @public id<MTLFunction> fn; } @end
+-@implementation FnDev @end
++@interface PnFnDev : NSObject { @public id<MTLFunction> fn; } @end
++@implementation PnFnDev @end
+@@ -14756 +15051 @@
+-    if (!objc_getAssociatedObject(f, &g_fn_dev_tag)) objc_setAssociatedObject(f, &g_fn_dev_tag, [FnDev new], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++    if (!objc_getAssociatedObject(f, &g_fn_dev_tag)) objc_setAssociatedObject(f, &g_fn_dev_tag, [PnFnDev new], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+@@ -14800 +15095 @@
+-    os_unfair_lock_lock(&g_fn_dev_lock); FnDev *dev = objc_getAssociatedObject(f, &g_fn_dev_tag); os_unfair_lock_unlock(&g_fn_dev_lock);
++    os_unfair_lock_lock(&g_fn_dev_lock); PnFnDev *dev = objc_getAssociatedObject(f, &g_fn_dev_tag); os_unfair_lock_unlock(&g_fn_dev_lock);
+@@ -14819,5 +15114,5 @@
+-@interface FnOff : NSObject { @public MTL4FunctionDescriptor *d4; MTLFunctionConstantValues *cv; id<MTLFunction> dev; int none, dev_failed; } @end
+-@implementation FnOff @end
+-// One FnOff per descriptor and specialization (off + optional partial dm_sb_fits bitmask); a specialization whose constants f's entry point does not declare is none (it builds as on)
+-@interface FnOffSet : NSObject { @public FnOff *m[64]; NSMutableDictionary<NSNumber *, FnOff *> *blend; NSMutableDictionary<NSNumber *, NSMutableDictionary<NSNumber *, FnOff *> *> *sb; } @end
+-@implementation FnOffSet @end
++@interface PnFnOff : NSObject { @public MTL4FunctionDescriptor *d4; MTLFunctionConstantValues *cv; id<MTLFunction> dev; int none, dev_failed; } @end
++@implementation PnFnOff @end
++// One PnFnOff per descriptor and specialization (off + optional partial dm_sb_fits bitmask); a specialization whose constants f's entry point does not declare is none (it builds as on)
++@interface PnFnOffSet : NSObject { @public PnFnOff *m[64]; NSMutableDictionary<NSNumber *, PnFnOff *> *blend; NSMutableDictionary<NSNumber *, NSMutableDictionary<NSNumber *, PnFnOff *> *> *sb; } @end
++@implementation PnFnOffSet @end
+@@ -14825,2 +15120,2 @@
+-static char g_fn_off_tag;   // associated on MTL4FunctionDescriptor (fn4_of) → FnOffSet
+-static FnOff *fn_off_sb(id<MTLFunction> f, uint64_t off, uint32_t sb_mask) {
++static char g_fn_off_tag;   // associated on MTL4FunctionDescriptor (fn4_of) → PnFnOffSet
++static PnFnOff *fn_off_sb(id<MTLFunction> f, uint64_t off, uint32_t sb_mask) {
+@@ -14835,3 +15130,3 @@
+-    FnOffSet *set = objc_getAssociatedObject(fd, &g_fn_off_tag);
+-    if (!set) { set = [FnOffSet new]; objc_setAssociatedObject(fd, &g_fn_off_tag, set, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
+-    FnOff *o = nil;
++    PnFnOffSet *set = objc_getAssociatedObject(fd, &g_fn_off_tag);
++    if (!set) { set = [PnFnOffSet new]; objc_setAssociatedObject(fd, &g_fn_off_tag, set, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
++    PnFnOff *o = nil;
+@@ -14841 +15136 @@
+-        NSMutableDictionary<NSNumber *, FnOff *> *sub = set->sb[sk];
++        NSMutableDictionary<NSNumber *, PnFnOff *> *sub = set->sb[sk];
+@@ -14844 +15139 @@
+-        o = sub[kn]; if (!o) o = sub[kn] = [FnOff new];
++        o = sub[kn]; if (!o) o = sub[kn] = [PnFnOff new];
+@@ -14846 +15141 @@
+-        o = set->m[off & FN_OFF_MASK]; if (!o) o = set->m[off & FN_OFF_MASK] = [FnOff new];
++        o = set->m[off & FN_OFF_MASK]; if (!o) o = set->m[off & FN_OFF_MASK] = [PnFnOff new];
+@@ -14850 +15145 @@
+-        o = set->blend[kn]; if (!o) o = set->blend[kn] = [FnOff new];
++        o = set->blend[kn]; if (!o) o = set->blend[kn] = [PnFnOff new];
+@@ -14885 +15180 @@
+-static FnOff *fn_off(id<MTLFunction> f, uint64_t off) { return fn_off_sb(f, off, (off & FN_OFF_SB) ? 0xFFFFFFFFu : 0u); }
++static PnFnOff *fn_off(id<MTLFunction> f, uint64_t off) { return fn_off_sb(f, off, (off & FN_OFF_SB) ? 0xFFFFFFFFu : 0u); }
+@@ -14887,2 +15182,2 @@
+-static MTL4FunctionDescriptor *fn4_of_b_sb(id<MTLFunction> f, uint64_t off, uint32_t sb_mask) { FnOff *o = fn_off_sb(f, off, sb_mask); return o ? o->d4 : fn4_of(f); }
+-static MTL4FunctionDescriptor *fn4_of_b(id<MTLFunction> f, uint64_t off) { FnOff *o = fn_off(f, off); return o ? o->d4 : fn4_of(f); }
++static MTL4FunctionDescriptor *fn4_of_b_sb(id<MTLFunction> f, uint64_t off, uint32_t sb_mask) { PnFnOff *o = fn_off_sb(f, off, sb_mask); return o ? o->d4 : fn4_of(f); }
++static MTL4FunctionDescriptor *fn4_of_b(id<MTLFunction> f, uint64_t off) { PnFnOff *o = fn_off(f, off); return o ? o->d4 : fn4_of(f); }
+@@ -14899 +15194 @@
+-    FnOff *o = fn_off_sb(f, off, sb_mask);
++    PnFnOff *o = fn_off_sb(f, off, sb_mask);
+@@ -14920,0 +15216,6 @@
++// JSON arrays are valid JSON but cannot be indexed by reflection keys.
++static NSDictionary *msl_reflection(NSString *path) {
++    NSData *data = msl_data(path);
++    id obj = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
++    return [obj isKindOfClass:NSDictionary.class] ? obj : nil;
++}
+@@ -14926 +15227 @@
+-    MslSibLib *sib = lib_idx > 0 && g_sib_libs && lib_idx <= g_sib_libs.count ? g_sib_libs[lib_idx - 1] : nil;
++    PnMslSibLib *sib = lib_idx > 0 && g_sib_libs && lib_idx <= g_sib_libs.count ? g_sib_libs[lib_idx - 1] : nil;
+@@ -14928,2 +15229 @@
+-    NSData *jd = msl_data([NSString stringWithFormat:@"%@/%@.json", dir, pc]);
+-    NSDictionary *j = jd ? [NSJSONSerialization JSONObjectWithData:jd options:0 error:nil] : nil;
++    NSDictionary *j = msl_reflection([NSString stringWithFormat:@"%@/%@.json", dir, pc]);
+@@ -14935,0 +15236,2 @@
++    if (!j) { MLOG("[RED] missing or invalid shader reflection %s", pc.UTF8String); shader_missing_note(pc.UTF8String); return nil; }
++    if (![j[@"chain"] isEqual:@DMSH_CHAIN]) { MLOG("[RED] shader %s requires a different Metal translation chain (expected %s)", pc.UTF8String, DMSH_CHAIN); return nil; }
+@@ -14938,2 +15240 @@
+-    if (!lib || !j) { MLOG("[RED] failed to load shader %s: %s", pc.UTF8String, e ? e.localizedDescription.UTF8String : "no reflection json"); shader_missing_note(pc.UTF8String); return nil; }
+-    if (![j[@"chain"] isEqual:@DMSH_CHAIN]) { MLOG("[RED] shader %s has translation chain version %s, but this host expects %s", pc.UTF8String, [[j[@"chain"] description] UTF8String], DMSH_CHAIN); return nil; }
++    if (!lib) { MLOG("[RED] failed to load shader %s: %s", pc.UTF8String, e ? e.localizedDescription.UTF8String : "no Metal library"); shader_missing_note(pc.UTF8String); return nil; }
+@@ -14975 +15276,2 @@
+-            o->geo_slot = malloc(GEO_CAPTURE_WORDS * sizeof *o->geo_slot); for (int k = 0; k < GEO_CAPTURE_WORDS; k++) o->geo_slot[k] = -1;
++            o->geo_slot = malloc(GEO_CAPTURE_WORDS * sizeof *o->geo_slot);   /* r37: sin comprobar, el bucle escribía en NULL */
++            if (o->geo_slot) { for (int k = 0; k < GEO_CAPTURE_WORDS; k++) o->geo_slot[k] = -1;
+@@ -14977 +15279 @@
+-            o->geo_words = (uint32_t)reads.count;
++            o->geo_words = (uint32_t)reads.count; }
+@@ -15253 +15555 @@
+-        m = getenv("DM_NVN_CAPTURE") ? 0 : sw_mode("DM_NVN_SUB_STREAM", 1);
++        { const char *ce = getenv("DM_NVN_CAPTURE"); m = ce && *ce && strcmp(ce, "0") ? 0 : sw_mode("DM_NVN_SUB_STREAM", 1); }   /* r21: DM_NVN_CAPTURE=0 no apaga el sub-stream */
+@@ -16656 +16958 @@
+-    if (b->defer && b->src && b->n > 0 && b->n <= 32) memcpy((void *)b->h, (const void *)(uintptr_t)b->src, 8 * (size_t)b->n);
++    if (b->defer && b->src && b->n > 0 && b->n <= 32 && nvn_host_readable(b->src, 8 * (uint64_t)b->n)) memcpy((void *)b->h, (const void *)(uintptr_t)b->src, 8 * (size_t)b->n);   /* r83: src vive en el registro parcheable; en un pool sparse sin mapear, el memcpy crasheaba */
+@@ -17255,0 +17558,3 @@
++// r57: NVN compare/stencil enums are 1..8 and Metal's are 0..7, but the guest value was stored unchecked (uint8_t sampler, 4-bit ds_st fields) and f-1 reached the descriptor raw: 0 gave -1, 9..15/255 gave an invalid MTLCompareFunction/MTLStencilOperation (validation abort). VK clamped its twins in r47 and NVN blend already switches with a default; valid values map exactly as before.
++static inline MTLCompareFunction nvn_cmp_fn(int f) { return (MTLCompareFunction)(f >= 1 && f <= 8 ? f - 1 : MTLCompareFunctionAlways); }
++static inline MTLStencilOperation nvn_st_op(int f) { return (MTLStencilOperation)(f >= 1 && f <= 8 ? f - 1 : MTLStencilOperationKeep); }
+@@ -17284 +17589 @@
+-        if (p.cmp_mode) d.compareFunction = (MTLCompareFunction)(p.cmp_func - 1);
++        if (p.cmp_mode) d.compareFunction = nvn_cmp_fn(p.cmp_func);   /* r57 */
+@@ -17324 +17629 @@
+-    if (p.cmp_mode) d.compareFunction = (MTLCompareFunction)(p.cmp_func - 1);
++    if (p.cmp_mode) d.compareFunction = nvn_cmp_fn(p.cmp_func);   /* r57 */
+@@ -17551,0 +17857,3 @@
++/* r44: un OP_SET_RT parcheado con n>8 hacía que chequeos contra R.rt.n leyeran color[8..] fuera del array;
++ * el recorder solo produce 0..8, así que sanear al aceptar el registro no cambia el comportamiento normal. */
++static inline p_set_rt rt_clamped(const p_set_rt *r) { p_set_rt x = *r; x.n = x.n < 0 ? 0 : x.n > 8 ? 8 : x.n; return x; }
+@@ -18958 +19266,2 @@
+-        e = calloc(1, sizeof *e); e->k = *k; e->used = g_sub_serial; e->retry = g_sub_serial + 1; e->sig = vk_sig(src, (k->nv - 1) * k->stride + es); nvn_hm_put(&g_vk, k, e); return 0;
++        e = calloc(1, sizeof *e); if (!e) return 0;   /* r37: OOM desreferenciaba NULL en la ruta normal de conversión */
++        e->k = *k; e->used = g_sub_serial; e->retry = g_sub_serial + 1; e->sig = vk_sig(src, (k->nv - 1) * k->stride + es); nvn_hm_put(&g_vk, k, e); return 0;
+@@ -19701 +20010 @@
+-    d.alphaToCoverageEnabled = k->a2c;
++    d.alphaToCoverageEnabled = k->a2c && d.rasterSampleCount > 1;   /* r58: a2c sin multisample no es válido en Metal (VK igual) */
+@@ -19843 +20152 @@
+-// flush period's own compiler (ArchEpoch)
++// flush period's own compiler (PnArchEpoch)
+@@ -19911,2 +20220,2 @@
+-@interface ArchPkgItem : NSObject { @public uint64_t key; MTL4PipelineDescriptor *desc; int vd, compute, state, retries; NSString *reason; } @end
+-@implementation ArchPkgItem @end
++@interface PnArchPkgItem : NSObject { @public uint64_t key; MTL4PipelineDescriptor *desc; int vd, compute, state, retries; NSString *reason; } @end
++@implementation PnArchPkgItem @end
+@@ -19915 +20224 @@
+-static NSMutableDictionary<NSNumber *, ArchPkgItem *> *g_pkg_items;
++static NSMutableDictionary<NSNumber *, PnArchPkgItem *> *g_pkg_items;
+@@ -19919 +20228 @@
+-@interface ArchEpoch : NSObject { @public id<MTL4Compiler> comp; id<MTL4PipelineDataSetSerializer> ser; dispatch_group_t busy; _Atomic int active, n, vd, cs, ms, failed, crashed; int compacting; uint64_t deaths;
++@interface PnArchEpoch : NSObject { @public id<MTL4Compiler> comp; id<MTL4PipelineDataSetSerializer> ser; dispatch_group_t busy; _Atomic int active, n, vd, cs, ms, failed, crashed; int compacting; uint64_t deaths;
+@@ -19924 +20233 @@
+-@implementation ArchEpoch @end
++@implementation PnArchEpoch @end
+@@ -20083,3 +20392,3 @@
+-@interface ArchUse : NSObject { @public NSString *path; __weak id<MTL4Archive> a; int pf, gone; uint64_t hits, keys; } @end   // keys: the pipelines its index names (0: none)
+-@implementation ArchUse @end
+-static char g_arch_use_tag; static NSArray<ArchUse *> *g_arch_use;
++@interface PnArchUse : NSObject { @public NSString *path; __weak id<MTL4Archive> a; int pf, gone; uint64_t hits, keys; } @end   // keys: the pipelines its index names (0: none)
++@implementation PnArchUse @end
++static char g_arch_use_tag; static NSArray<PnArchUse *> *g_arch_use;
+@@ -20087 +20396 @@
+-static void arch_used(id<MTL4Archive> a) { ArchUse *u = objc_getAssociatedObject(a, &g_arch_use_tag); if (u) __atomic_fetch_add(&u->hits, 1, __ATOMIC_RELAXED); }
++static void arch_used(id<MTL4Archive> a) { PnArchUse *u = objc_getAssociatedObject(a, &g_arch_use_tag); if (u) __atomic_fetch_add(&u->hits, 1, __ATOMIC_RELAXED); }
+@@ -20126,2 +20435,2 @@
+-@interface ArchCompat : NSObject { @public NSString *key; _Atomic int state, opened, warming; int gone, no_fast; pthread_rwlock_t path; pthread_mutex_t probe; } @end
+-@implementation ArchCompat
++@interface PnArchCompat : NSObject { @public NSString *key; _Atomic int state, opened, warming; int gone, no_fast; pthread_rwlock_t path; pthread_mutex_t probe; } @end
++@implementation PnArchCompat
+@@ -20133 +20442 @@
+-static int arch_fast_begin(ArchCompat *c) {
++static int arch_fast_begin(PnArchCompat *c) {
+@@ -20140 +20449 @@
+-static void arch_fast_end(ArchCompat *c, int how, int ok) {
++static void arch_fast_end(PnArchCompat *c, int how, int ok) {
+@@ -20146 +20455 @@
+-    ArchCompat *c = a ? objc_getAssociatedObject(a, &g_arch_compat_tag) : nil; if (!c) return;   // none: never used in lookupArchives
++    PnArchCompat *c = a ? objc_getAssociatedObject(a, &g_arch_compat_tag) : nil; if (!c) return;   // none: never used in lookupArchives
+@@ -20189 +20498 @@
+-    ArchCompat *c = [ArchCompat new]; c->key = k; c->no_fast = size >= (1ULL << ARCH_FAST_MAX_BYTES_SHIFT);
++    PnArchCompat *c = [PnArchCompat new]; c->key = k; c->no_fast = size >= (1ULL << ARCH_FAST_MAX_BYTES_SHIFT);
+@@ -20193 +20502 @@
+-static void arch_compat_mark_ok(ArchCompat *c) {
++static void arch_compat_mark_ok(PnArchCompat *c) {
+@@ -20289 +20598 @@
+-            ArchCompat *c = objc_getAssociatedObject(a, &g_arch_compat_tag);
++            PnArchCompat *c = objc_getAssociatedObject(a, &g_arch_compat_tag);
+@@ -20299 +20608 @@
+-                ArchCompat *c = objc_getAssociatedObject(a, &g_arch_compat_tag);
++                PnArchCompat *c = objc_getAssociatedObject(a, &g_arch_compat_tag);
+@@ -20316 +20625 @@
+-static void arch_warm_kick(id<MTL4Archive> a, ArchCompat *c, int hi);
++static void arch_warm_kick(id<MTL4Archive> a, PnArchCompat *c, int hi);
+@@ -20343 +20652 @@
+-        ArchCompat *c = objc_getAssociatedObject(named, &g_arch_compat_tag);
++        PnArchCompat *c = objc_getAssociatedObject(named, &g_arch_compat_tag);
+@@ -20351 +20660 @@
+-            // PbaseBuild) on that one-time conversion: kick warmup on a background queue and serve directly via
++            // PnPbaseBuild) on that one-time conversion: kick warmup on a background queue and serve directly via
+@@ -20470 +20779 @@
+-static ArchEpoch *g_ep; static os_unfair_lock g_ep_lock = OS_UNFAIR_LOCK_INIT;   // the current period
++static PnArchEpoch *g_ep; static os_unfair_lock g_ep_lock = OS_UNFAIR_LOCK_INIT;   // the current period
+@@ -20494,2 +20803,2 @@
+-@interface PbaseBuild : NSObject { @public dispatch_group_t done, looked; id<MTLRenderPipelineState> ps, found; NSError *error; int compiled, archived, found_arch; } @end
+-@implementation PbaseBuild @end
++@interface PnPbaseBuild : NSObject { @public dispatch_group_t done, looked; id<MTLRenderPipelineState> ps, found; NSError *error; int compiled, archived, found_arch; } @end
++@implementation PnPbaseBuild @end
+@@ -20505 +20814 @@
+-// g_arch_bundles: every file of that archive — either the single <gpu>.mtl4a, or its uniformly numbered parts (<gpu>-part-01-of-<MM>.mtl4a ... -part-<MM>-of-<MM>.mtl4a, ArchPlan),
++// g_arch_bundles: every file of that archive — either the single <gpu>.mtl4a, or its uniformly numbered parts (<gpu>-part-01-of-<MM>.mtl4a ... -part-<MM>-of-<MM>.mtl4a, PnArchPlan),
+@@ -20631,4 +20940,4 @@
+-@interface ArchPlan : NSObject { @public NSString *dir, *gpu, *bundle; NSArray<NSString *> *parts, *prewarm, *run; } @end
+-@implementation ArchPlan @end
+-static ArchPlan *arch_plan(NSString *device) {
+-    ArchPlan *p = [ArchPlan new];
++@interface PnArchPlan : NSObject { @public NSString *dir, *gpu, *bundle; NSArray<NSString *> *parts, *prewarm, *run; } @end
++@implementation PnArchPlan @end
++static PnArchPlan *arch_plan(NSString *device) {
++    PnArchPlan *p = [PnArchPlan new];
+@@ -20674 +20983 @@
+-static int arch_admit(ArchPlan *plan, NSString *device) {
++static int arch_admit(PnArchPlan *plan, NSString *device) {
+@@ -20728 +21037 @@
+-static void pso_bundle_open(NSMutableArray<id<MTL4Archive>> *archp, ArchPlan *plan) {
++static void pso_bundle_open(NSMutableArray<id<MTL4Archive>> *archp, PnArchPlan *plan) {
+@@ -20877 +21186 @@
+-static void pso_bundle_open_prewarm(NSMutableArray<id<MTL4Archive>> *arch, ArchPlan *plan) {
++static void pso_bundle_open_prewarm(NSMutableArray<id<MTL4Archive>> *arch, PnArchPlan *plan) {
+@@ -20914 +21223 @@
+-static ArchEpoch *ep_new(void) {   // a flush period: its compiler and serializer, nil when Metal makes none
++static PnArchEpoch *ep_new(void) {   // a flush period: its compiler and serializer, nil when Metal makes none
+@@ -20916 +21225 @@
+-    ArchEpoch *ep = [ArchEpoch new]; ep->deaths = atomic_load(&g_arch_deaths); ep->ser = [g_dev newPipelineDataSetSerializerWithDescriptor:sd];
++    PnArchEpoch *ep = [PnArchEpoch new]; ep->deaths = atomic_load(&g_arch_deaths); ep->ser = [g_dev newPipelineDataSetSerializerWithDescriptor:sd];
+@@ -20924 +21233 @@
+-static ArchEpoch *ep_enter(void) {   // the current period, joined: a flush hands it to arch_write only once every compile that joined it has left
++static PnArchEpoch *ep_enter(void) {   // the current period, joined: a flush hands it to arch_write only once every compile that joined it has left
+@@ -20926 +21235 @@
+-    ArchEpoch *ep = g_ep; atomic_fetch_add(&ep->active, 1); dispatch_group_enter(ep->busy);
++    PnArchEpoch *ep = g_ep; atomic_fetch_add(&ep->active, 1); dispatch_group_enter(ep->busy);
+@@ -20930 +21239 @@
+-static void ep_leave(ArchEpoch *ep) { atomic_fetch_sub(&ep->active, 1); dispatch_group_leave(ep->busy); }
++static void ep_leave(PnArchEpoch *ep) { atomic_fetch_sub(&ep->active, 1); dispatch_group_leave(ep->busy); }
+@@ -21003 +21312 @@
+-static NSMutableArray<ArchEpoch *> *g_arch_batch;   // completed periods waiting for a wave write (accessed only on g_arch_q)
++static NSMutableArray<PnArchEpoch *> *g_arch_batch;   // completed periods waiting for a wave write (accessed only on g_arch_q)
+@@ -21077 +21386 @@
+-    for (ArchUse *u in g_arch_use) {
++    for (PnArchUse *u in g_arch_use) {
+@@ -21090 +21399 @@
+-    for (ArchUse *u in g_arch_use) {
++    for (PnArchUse *u in g_arch_use) {
+@@ -21114,2 +21423,2 @@
+-static void arch_flush_from(ArchEpoch *only);
+-static void arch_flush_full(ArchEpoch *only);
++static void arch_flush_from(PnArchEpoch *only);
++static void arch_flush_full(PnArchEpoch *only);
+@@ -21120 +21429 @@
+-static void ep_key(ArchEpoch *ep, MTL4PipelineDescriptor *d) {   // a capture's index key, recorded in its period before the compile leaves it (so the write sees it)
++static void ep_key(PnArchEpoch *ep, MTL4PipelineDescriptor *d) {   // a capture's index key, recorded in its period before the compile leaves it (so the write sees it)
+@@ -21131 +21440 @@
+-static void arch_cap_failed(ArchEpoch *ep, NSError *ce, const char *what) {
++static void arch_cap_failed(PnArchEpoch *ep, NSError *ce, const char *what) {
+@@ -21145 +21454 @@
+-    os_unfair_lock_lock(&g_ep_lock); ArchEpoch *ep = g_ep; os_unfair_lock_unlock(&g_ep_lock);
++    os_unfair_lock_lock(&g_ep_lock); PnArchEpoch *ep = g_ep; os_unfair_lock_unlock(&g_ep_lock);
+@@ -21234,2 +21543,2 @@
+-    ArchPkgItem *it = g_pkg_items[@(k)];
+-    if (!it) { it = [ArchPkgItem new]; it->key = k; g_pkg_items[@(k)] = it; }
++    PnArchPkgItem *it = g_pkg_items[@(k)];
++    if (!it) { it = [PnArchPkgItem new]; it->key = k; g_pkg_items[@(k)] = it; }
+@@ -21250,2 +21559,2 @@
+-    ArchPkgItem *it = g_pkg_items[@(k)];
+-    if (!it) { it = [ArchPkgItem new]; it->key = k; g_pkg_items[@(k)] = it; }
++    PnArchPkgItem *it = g_pkg_items[@(k)];
++    if (!it) { it = [PnArchPkgItem new]; it->key = k; g_pkg_items[@(k)] = it; }
+@@ -21260 +21569 @@
+-static void arch_pkg_period_done(ArchEpoch *ep, int ok) {
++static void arch_pkg_period_done(PnArchEpoch *ep, int ok) {
+@@ -21268 +21577 @@
+-        ArchPkgItem *it = g_pkg_items[@(kv[i])];
++        PnArchPkgItem *it = g_pkg_items[@(kv[i])];
+@@ -21298 +21607 @@
+-    ser_compile_begin(); ArchEpoch *ep = ep_enter(); NSError *ce = nil;
++    ser_compile_begin(); PnArchEpoch *ep = ep_enter(); NSError *ce = nil;
+@@ -21336 +21645 @@
+-    ser_compile_begin(); ArchEpoch *ep = ep_enter(); NSError *ce = nil;
++    ser_compile_begin(); PnArchEpoch *ep = ep_enter(); NSError *ce = nil;
+@@ -21410 +21719 @@
+-    ArchPkgItem *it = g_pkg_items[@(k)];
++    PnArchPkgItem *it = g_pkg_items[@(k)];
+@@ -21527 +21836 @@
+-static void arch_warm_one(id<MTL4Archive> a, ArchCompat *c) {
++static void arch_warm_one(id<MTL4Archive> a, PnArchCompat *c) {
+@@ -21543 +21852 @@
+-static void arch_warm_kick(id<MTL4Archive> a, ArchCompat *c, int hi) {
++static void arch_warm_kick(id<MTL4Archive> a, PnArchCompat *c, int hi) {
+@@ -21556 +21865 @@
+-        ArchCompat *c = objc_getAssociatedObject(a, &g_arch_compat_tag);
++        PnArchCompat *c = objc_getAssociatedObject(a, &g_arch_compat_tag);
+@@ -21565 +21874 @@
+-        ArchCompat *c = objc_getAssociatedObject(a, &g_arch_compat_tag);
++        PnArchCompat *c = objc_getAssociatedObject(a, &g_arch_compat_tag);
+@@ -21569 +21878 @@
+-        ArchCompat *c = objc_getAssociatedObject(a, &g_arch_compat_tag);
++        PnArchCompat *c = objc_getAssociatedObject(a, &g_arch_compat_tag);
+@@ -21582 +21891 @@
+-        ArchPlan *plan = arch_plan(g_arch_dir);
++        PnArchPlan *plan = arch_plan(g_arch_dir);
+@@ -21639 +21948 @@
+-            NSMutableArray<ArchUse *> *use = [NSMutableArray array];
++            NSMutableArray<PnArchUse *> *use = [NSMutableArray array];
+@@ -21654 +21963 @@
+-                ArchUse *u = [ArchUse new]; u->path = p; u->a = a; u->pf = pf; objc_setAssociatedObject(a, &g_arch_use_tag, u, OBJC_ASSOCIATION_RETAIN_NONATOMIC); [use addObject:u];
++                PnArchUse *u = [PnArchUse new]; u->path = p; u->a = a; u->pf = pf; objc_setAssociatedObject(a, &g_arch_use_tag, u, OBJC_ASSOCIATION_RETAIN_NONATOMIC); [use addObject:u];
+@@ -21821 +22130 @@
+-static void arch_finish_epoch(ArchEpoch *ep) {
++static void arch_finish_epoch(PnArchEpoch *ep) {
+@@ -21827,3 +22136,3 @@
+-    NSArray<ArchEpoch *> *batch = [g_arch_batch copy]; [g_arch_batch removeAllObjects];
+-    NSMutableArray<ArchEpoch *> *live = [NSMutableArray arrayWithCapacity:batch.count];
+-    for (ArchEpoch *ep in batch) {
++    NSArray<PnArchEpoch *> *batch = [g_arch_batch copy]; [g_arch_batch removeAllObjects];
++    NSMutableArray<PnArchEpoch *> *live = [NSMutableArray arrayWithCapacity:batch.count];
++    for (PnArchEpoch *ep in batch) {
+@@ -21836,2 +22145,2 @@
+-    NSMutableArray<ArchEpoch *> *work = [NSMutableArray arrayWithCapacity:live.count];
+-    for (ArchEpoch *ep in live) {
++    NSMutableArray<PnArchEpoch *> *work = [NSMutableArray arrayWithCapacity:live.count];
++    for (PnArchEpoch *ep in live) {
+@@ -21858 +22167 @@
+-        ArchEpoch *ep = work[i];
++        PnArchEpoch *ep = work[i];
+@@ -21873 +22182 @@
+-        ArchEpoch *ep = work[i];
++        PnArchEpoch *ep = work[i];
+@@ -21887 +22196 @@
+-        ArchEpoch *ep = work[i];
++        PnArchEpoch *ep = work[i];
+@@ -21917 +22226 @@
+-static void arch_enqueue_epoch(ArchEpoch *ep, int batchable, uint64_t handover_gen) {
++static void arch_enqueue_epoch(PnArchEpoch *ep, int batchable, uint64_t handover_gen) {
+@@ -21954 +22263 @@
+-static int arch_hand_over(ArchEpoch *only, enum ArchFlush mode) {
++static int arch_hand_over(PnArchEpoch *only, enum ArchFlush mode) {
+@@ -21977 +22286 @@
+-    ArchEpoch *ne = ep_new();
++    PnArchEpoch *ne = ep_new();
+@@ -21982 +22291 @@
+-    ArchEpoch *old = g_ep; any = (!only || old == only) && (atomic_load(&old->n) || atomic_load(&old->active) || atomic_load(&old->crashed) || old->deaths != atomic_load(&g_arch_deaths));   // again: another flush may just have handed it over
++    PnArchEpoch *old = g_ep; any = (!only || old == only) && (atomic_load(&old->n) || atomic_load(&old->active) || atomic_load(&old->crashed) || old->deaths != atomic_load(&g_arch_deaths));   // again: another flush may just have handed it over
+@@ -22010,2 +22319,2 @@
+-static void arch_flush_from(ArchEpoch *only) { arch_hand_over(only, ARCH_FLUSH_NORMAL); }
+-static void arch_flush_full(ArchEpoch *only) { arch_hand_over(only, ARCH_FLUSH_FULL); }
++static void arch_flush_from(PnArchEpoch *only) { arch_hand_over(only, ARCH_FLUSH_NORMAL); }
++static void arch_flush_full(PnArchEpoch *only) { arch_hand_over(only, ARCH_FLUSH_FULL); }
+@@ -22047 +22356 @@
+-        NSMutableArray<ArchPkgItem *> *buildable = [NSMutableArray array], *unconfirmed = [NSMutableArray array];
++        NSMutableArray<PnArchPkgItem *> *buildable = [NSMutableArray array], *unconfirmed = [NSMutableArray array];
+@@ -22049 +22358 @@
+-        for (ArchPkgItem *it in g_pkg_items.allValues) {
++        for (PnArchPkgItem *it in g_pkg_items.allValues) {
+@@ -22060 +22369 @@
+-            for (ArchPkgItem *it in buildable) {
++            for (PnArchPkgItem *it in buildable) {
+@@ -22077 +22386 @@
+-        for (ArchPkgItem *it in unconfirmed) {
++        for (PnArchPkgItem *it in unconfirmed) {
+@@ -22097 +22406 @@
+-    for (ArchPkgItem *it in g_pkg_items.allValues) if (it->state != ARCH_PKG_WRITTEN && it->state != ARCH_PKG_REJECTED) missing++;
++    for (PnArchPkgItem *it in g_pkg_items.allValues) if (it->state != ARCH_PKG_WRITTEN && it->state != ARCH_PKG_REJECTED) missing++;
+@@ -22130 +22439 @@
+-        ArchUse *u = i < run.count ? objc_getAssociatedObject(run[i], &g_arch_use_tag) : nil;
++        PnArchUse *u = i < run.count ? objc_getAssociatedObject(run[i], &g_arch_use_tag) : nil;
+@@ -22350 +22659 @@
+-    id<MTLRenderPipelineState> base = nil; PbaseBuild *job = nil; int owner = 0, known = 0, base_arch = 0;   // known: the archives have been searched for it and lack it
++    id<MTLRenderPipelineState> base = nil; PnPbaseBuild *job = nil; int owner = 0, known = 0, base_arch = 0;   // known: the archives have been searched for it and lack it
+@@ -22361 +22670 @@
+-                job = [PbaseBuild new]; job->done = dispatch_group_create(); job->looked = dispatch_group_create();
++                job = [PnPbaseBuild new]; job->done = dispatch_group_create(); job->looked = dispatch_group_create();
+@@ -22568,2 +22877,2 @@
+-@interface PsoPredictBudget : NSObject { @public unsigned admitted; } @end
+-@implementation PsoPredictBudget @end
++@interface PnPsoPredictBudget : NSObject { @public unsigned admitted; } @end
++@implementation PnPsoPredictBudget @end
+@@ -22641 +22950 @@
+-static int pso_pend_kick_d(const pso_key *k, MTLRenderPipelineDescriptor *d, int spec, PsoPredictBudget *budget) {
++static int pso_pend_kick_d(const pso_key *k, MTLRenderPipelineDescriptor *d, int spec, PnPsoPredictBudget *budget) {
+@@ -22654 +22963 @@
+-static int pso_pend_kick_(const pso_key *k, NvShader *vs, NvShader *fs, int spec, PsoPredictBudget *budget) {   // the submit thread
++static int pso_pend_kick_(const pso_key *k, NvShader *vs, NvShader *fs, int spec, PnPsoPredictBudget *budget) {   // the submit thread
+@@ -22660 +22969 @@
+-static int pso_pend_kick(const pso_key *k, NvShader *vs, NvShader *fs, PsoPredictBudget *budget) { return pso_pend_kick_(k, vs, fs, 1, budget); }
++static int pso_pend_kick(const pso_key *k, NvShader *vs, NvShader *fs, PnPsoPredictBudget *budget) { return pso_pend_kick_(k, vs, fs, 1, budget); }
+@@ -22880,2 +23189,19 @@
+-// Whether the library has the file: in its folder or in its image (msl_image_file), as msl_data and lib_from_file read it
+-static int msl_has(NSString *path) { romfs_img *m; return !access(path.fileSystemRepresentation, F_OK) || msl_image_file(path, &m) != NULL; }
++// Whether the library has the file: in its folder, in its image (msl_image_file), in the pack's
++// shaders/spv-* folders (msl_data's fallback), or -- for a .metallib -- as a non-empty MSL source
++// candidate (lib_from_sources), as msl_data and lib_from_file read it. Without the last two the
++// pipeline prebuild skipped every pair of a source-only pack and sealed "libs missing" for a
++// library the draws load fine (r23).
++static int msl_has(NSString *path) {
++    // r26: R_OK alone counted an empty .json/.metallib (or a folder
++    // of that name) as present, so the prebuild sealed "libs all"
++    // for a library whose files cannot load and never retried.
++    if (file_nonempty(path)) return 1;
++    romfs_img *m;
++    if (msl_image_file(path, &m)) return 1;
++    if ([path hasSuffix:@".json"])
++        for (NSString *spv in spv_library_dirs(path.stringByDeletingLastPathComponent))
++            if (file_nonempty([spv stringByAppendingPathComponent:path.lastPathComponent])) return 1;
++    if ([path hasSuffix:@".metallib"])
++        for (NSString *cand in lib_source_candidates(path)) if (file_nonempty(cand)) return 1;
++    return 0;
++}
+@@ -22920 +23246,3 @@
+-static NSDictionary *pre_json(NSString *key) { NSData *d = msl_data([NSString stringWithFormat:@"%@/%@_b.json", msl_dir_at(msl_lib_index(key)), key]); return d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil; }
++static NSDictionary *pre_json(NSString *key) {
++    return msl_reflection([NSString stringWithFormat:@"%@/%@_b.json", msl_dir_at(msl_lib_index(key)), key]);
++}
+@@ -23083,0 +23412,74 @@
++
++// DM_PROFILE_PROGRAMS consumer (r28): the profile's program list as
++// pair lines for the prebuild, in the shader_pairs.tsv shape, so its
++// bases are built, archived, stamped and swept with the pairs' (one
++// list, as the original's preparing step walks pairs, programs and
++// manifest together). Only a base-state (vertex, pixel) record is a
++// pair (profile_programs.h): the original compiles Vulkan parts for
++// each record's exact state, and Metal's unspecialized base is not
++// that state, so a record with another state, another stage set, or
++// a key the shader map does not name (another game version) is left
++// to the draws and counted, never counted as prepared. A key a
++// sibling library's map names is a pair of that library (pre_desc
++// resolves its folder by msl_lib_index, as for shader_pairs.tsv).
++// The file is the launcher's protected
++// path (ArranqueHost.c validated the format); read whole with a cap
++// (the original's pl_slurp refuses over 1 GiB; a list past 32 MiB is
++// over 200,000 records, past any profile's, and is refused whole
++// rather than prepared in part under LiveContainer's memory limit).
++// nil: no list, an unreadable/invalid one, or no base pair in it.
++static NSString *profile_program_pairs_text(int log_it) {
++    const char *path = getenv("DM_PROFILE_PROGRAMS");
++    if (!path || !*path) return nil;
++    /* r29: the 32 MiB cap was checked after dataWithContentsOfFile
++     * had loaded the whole file: a list the original accepts (up to
++     * 1 GiB) was a gigabyte in memory under LiveContainer before it
++     * could be refused. Stat first; the length is checked again
++     * after the load, for a file that grew between the two. */
++    struct stat pst = {0};
++    if (stat(path, &pst) || !S_ISREG(pst.st_mode) || pst.st_size > (32 << 20)) {
++        if (log_it) MLOG("[RED] DM_PROFILE_PROGRAMS %s: %s, no program pairs are prepared from it", path,
++                         pst.st_size > (32 << 20) ? "over 32 MiB" : "not readable");
++        return nil;
++    }
++    NSData *data = [NSData dataWithContentsOfFile:@(path)];
++    size_t n = 0;
++    int v3 = 0;
++    if (!data || data.length > (32u << 20) ||
++        !pn_profile_programs_parse(data.bytes, data.length, NULL, 0, &n, &v3)) {
++        if (log_it) MLOG("[RED] DM_PROFILE_PROGRAMS %s: %s, no program pairs are prepared from it", path,
++                         !data ? "not readable" : data.length > (32u << 20) ? "over 32 MiB" : "not a PNTPGRP3/legacy program list");
++        return nil;
++    }
++    NSMutableString *txt = [NSMutableString string];
++    NSMutableSet<NSString *> *seen = [NSMutableSet set];
++    NSUInteger base = 0, state = 0, stages = 0, unknown = 0;
++    for (size_t i = 0; i < n; i++) {
++        pn_profile_program rec;
++        if (!pn_profile_program_at(data.bytes, data.length, i, &rec)) break;
++        const pn_profile_program *r = &rec;
++        /* r29: a record of another stage set (n != 2) was counted
++         * as another state, so the log's three counts did not say
++         * what they claimed. */
++        if (r->n != 2) { stages++; continue; }
++        if (!pn_profile_program_base_state(r)) { state++; continue; }
++        char k0[17], k1[17];
++        pn_profile_program_key(r->md[0], k0);
++        pn_profile_program_key(r->md[1], k1);
++        NSString *s0 = shmap_stage_only(@(k0)), *s1 = shmap_stage_only(@(k1));
++        NSString *vk = nil, *fk = nil;
++        if ([s0 isEqualToString:@"vertex"] && [s1 isEqualToString:@"pixel"]) { vk = @(k0); fk = @(k1); }
++        else if ([s0 isEqualToString:@"pixel"] && [s1 isEqualToString:@"vertex"]) { vk = @(k1); fk = @(k0); }
++        else if (!s0 || !s1) { unknown++; continue; }
++        else { stages++; continue; }
++        NSString *line = [NSString stringWithFormat:@"%@\t%@\n", vk, fk];
++        if ([seen containsObject:line]) continue;
++        [seen addObject:line];
++        [txt appendString:line];
++        base++;
++    }
++    if (log_it)
++        MLOG("DM_PROFILE_PROGRAMS %s: %zu %s records, %lu unique base (vertex, pixel) pairs join the pipeline prebuild; %lu records with another state, %lu with another stage set and %lu naming a shader outside the shader map are left to the draws",
++             path, n, v3 ? "PNTPGRP3" : "legacy", (unsigned long)base, (unsigned long)state, (unsigned long)stages, (unsigned long)unknown);
++    return base ? txt : nil;
++}
+@@ -23094 +23496,3 @@
+-    if (!txt) { MLOG("pipeline prebuild: no %s, nothing to build", pp.UTF8String); g_pre_running = 0; atomic_store(&g_sweep_pairs, 1); arch_sweep(); return -1; }   // no pairs: no pulling base is wanted
++    NSString *txt3 = profile_program_pairs_text(1);   // r28: DM_PROFILE_PROGRAMS base pairs, one list with the pairs (stamp below covers them)
++    if (!txt && !txt3) { MLOG("pipeline prebuild: no %s, nothing to build", pp.UTF8String); g_pre_running = 0; atomic_store(&g_sweep_pairs, 1); arch_sweep(); return -1; }   // no pairs: no pulling base is wanted
++    if (!txt) txt = @"";
+@@ -23096,0 +23501 @@
++    if (txt3) { [parts addObject:txt3]; txt = [txt stringByAppendingString:txt3]; }
+@@ -23185 +23590,3 @@
+-    if (!txt) return 0;
++    NSString *txt3 = profile_program_pairs_text(0);   // r28: the same merged list pso_prebuild stamps, or the sweep would take its bases for stale
++    if (!txt && !txt3) return 0;
++    if (!txt) txt = @"";
+@@ -23187,0 +23595 @@
++    if (txt3) txt = [txt stringByAppendingString:txt3];
+@@ -23340,2 +23748,2 @@
+-@interface WarmTask : NSObject { @public int kind, stage; NSString *key, *vkey, *fkey, *tkey; NSMutableArray<NSData *> *rs; } @end
+-@implementation WarmTask @end
++@interface PnWarmTask : NSObject { @public int kind, stage; NSString *key, *vkey, *fkey, *tkey; NSMutableArray<NSData *> *rs; } @end
++@implementation PnWarmTask @end
+@@ -23343,3 +23751,3 @@
+-@interface WarmLoad : NSObject { @public dispatch_group_t done; id shader; } @end
+-@implementation WarmLoad @end
+-static NSMutableDictionary<NSString *, WarmLoad *> *g_warm_loads;
++@interface PnWarmLoad : NSObject { @public dispatch_group_t done; id shader; } @end
++@implementation PnWarmLoad @end
++static NSMutableDictionary<NSString *, PnWarmLoad *> *g_warm_loads;
+@@ -23513 +23921 @@
+-// Marks ArchUse on an index hit so arch_sweep keeps live archive files, and sets *need_compact when compaction replaces that file.
++// Marks PnArchUse on an index hit so arch_sweep keeps live archive files, and sets *need_compact when compaction replaces that file.
+@@ -23526 +23934 @@
+-        ArchCompat *c = objc_getAssociatedObject(named, &g_arch_compat_tag);
++        PnArchCompat *c = objc_getAssociatedObject(named, &g_arch_compat_tag);
+@@ -23617 +24025 @@
+-@interface WarmKeyRec : NSObject {
++@interface PnWarmKeyRec : NSObject {
+@@ -23623 +24031 @@
+-@implementation WarmKeyRec @end
++@implementation PnWarmKeyRec @end
+@@ -23766 +24174 @@
+-    for (MslSibLib *s in g_sib_libs) if (!warm_hash_dir_msl(&ctx, s->msl_dir)) return 0;
++    for (PnMslSibLib *s in g_sib_libs) if (!warm_hash_dir_msl(&ctx, s->msl_dir)) return 0;
+@@ -23771,2 +24179,2 @@
+-static NSMutableArray<WarmKeyRec *> *warm_keys_load(void) {
+-    NSMutableArray<WarmKeyRec *> *out = [NSMutableArray array];
++static NSMutableArray<PnWarmKeyRec *> *warm_keys_load(void) {
++    NSMutableArray<PnWarmKeyRec *> *out = [NSMutableArray array];
+@@ -23781 +24189 @@
+-        WarmKeyRec *r = [WarmKeyRec new];
++        PnWarmKeyRec *r = [PnWarmKeyRec new];
+@@ -23795 +24203 @@
+-static void warm_keys_save(NSArray<WarmKeyRec *> *recs) {
++static void warm_keys_save(NSArray<PnWarmKeyRec *> *recs) {
+@@ -23802 +24210 @@
+-        WarmKeyRec *r = recs[i];
++        PnWarmKeyRec *r = recs[i];
+@@ -23837 +24245 @@
+-static int warm_keys_verify_hit(WarmKeyRec *r) {
++static int warm_keys_verify_hit(PnWarmKeyRec *r) {
+@@ -23844 +24252 @@
+-        ArchCompat *c = objc_getAssociatedObject(a, &g_arch_compat_tag);
++        PnArchCompat *c = objc_getAssociatedObject(a, &g_arch_compat_tag);
+@@ -23848 +24256 @@
+-    // Every key verified live: mark ArchUse on the hit files so arch_sweep keeps them alive.
++    // Every key verified live: mark PnArchUse on the hit files so arch_sweep keeps them alive.
+@@ -23893 +24301 @@
+-    WarmLoad *load = g_warm_loads[ck];
++    PnWarmLoad *load = g_warm_loads[ck];
+@@ -23900 +24308 @@
+-    load = [WarmLoad new]; load->done = dispatch_group_create();
++    load = [PnWarmLoad new]; load->done = dispatch_group_create();
+@@ -23920 +24328 @@
+-static void warm_enqueue(WarmItem *item) {
++static void warm_enqueue(PnWarmItem *item) {
+@@ -23934 +24342 @@
+-@interface WarmSeen : NSObject {
++@interface PnWarmSeen : NSObject {
+@@ -23940,3 +24348,3 @@
+-@implementation WarmSeen @end
+-static WarmSeen *warm_seen_new(void) {
+-    WarmSeen *s = [WarmSeen new];
++@implementation PnWarmSeen @end
++static PnWarmSeen *warm_seen_new(void) {
++    PnWarmSeen *s = [PnWarmSeen new];
+@@ -23952,4 +24360,4 @@
+-static NSArray<WarmTask *> *warm_parse_datas_ex(NSArray<NSData *> *datas, NSArray<NSString *> *labels, long max_lines, long *lines, long *skipped, WarmSeen *seen, int seed_only) {
+-    NSMutableArray<WarmTask *> *tasks = seed_only ? nil : [NSMutableArray array];
+-    NSMutableDictionary<NSString *, WarmTask *> *pairs = seed_only ? nil : [NSMutableDictionary dictionary];
+-    WarmSeen *s = seen ?: warm_seen_new();
++static NSArray<PnWarmTask *> *warm_parse_datas_ex(NSArray<NSData *> *datas, NSArray<NSString *> *labels, long max_lines, long *lines, long *skipped, PnWarmSeen *seen, int seed_only) {
++    NSMutableArray<PnWarmTask *> *tasks = seed_only ? nil : [NSMutableArray array];
++    NSMutableDictionary<NSString *, PnWarmTask *> *pairs = seed_only ? nil : [NSMutableDictionary dictionary];
++    PnWarmSeen *s = seen ?: warm_seen_new();
+@@ -23983 +24391 @@
+-                WarmTask *t = nil;
++                PnWarmTask *t = nil;
+@@ -23992 +24400 @@
+-                    t = [WarmTask new]; t->kind = 2; t->key = ckey; t->stage = 5; [tasks addObject:t];
++                    t = [PnWarmTask new]; t->kind = 2; t->key = ckey; t->stage = 5; [tasks addObject:t];
+@@ -24006 +24414 @@
+-                    if (!t) { t = [WarmTask new]; t->kind = 1; t->vkey = vkey; t->fkey = fkey; t->rs = [NSMutableArray array]; pairs[pk] = t; [tasks addObject:t]; }
++                    if (!t) { t = [PnWarmTask new]; t->kind = 1; t->vkey = vkey; t->fkey = fkey; t->rs = [NSMutableArray array]; pairs[pk] = t; [tasks addObject:t]; }
+@@ -24033 +24441 @@
+-                    t = [WarmTask new]; t->kind = 3; t->vkey = vkey; t->fkey = fkey; t->tkey = tkey;
++                    t = [PnWarmTask new]; t->kind = 3; t->vkey = vkey; t->fkey = fkey; t->tkey = tkey;
+@@ -24050 +24458 @@
+-static NSArray<WarmTask *> *warm_parse_datas(NSArray<NSData *> *datas, NSArray<NSString *> *labels, long max_lines, long *lines, long *skipped) {
++static NSArray<PnWarmTask *> *warm_parse_datas(NSArray<NSData *> *datas, NSArray<NSString *> *labels, long max_lines, long *lines, long *skipped) {
+@@ -24053 +24461 @@
+-static NSArray<WarmTask *> *warm_parse_cap(NSArray<NSString *> *paths, long max_lines, long *lines, long *skipped) {
++static NSArray<PnWarmTask *> *warm_parse_cap(NSArray<NSString *> *paths, long max_lines, long *lines, long *skipped) {
+@@ -24068 +24476 @@
+-static NSArray<WarmTask *> *warm_parse(NSArray<NSString *> *paths, long *lines) {
++static NSArray<PnWarmTask *> *warm_parse(NSArray<NSString *> *paths, long *lines) {
+@@ -24074,3 +24482,3 @@
+-@interface WarmLater : NSObject { @public int kind, vd, need_compact, fn, count_done; uint64_t fk[3]; MTL4PipelineDescriptor *desc; NSString *err_ctx; } @end
+-@implementation WarmLater @end
+-static NSMutableArray<WarmLater *> *g_warm_later;
++@interface PnWarmLater : NSObject { @public int kind, vd, need_compact, fn, count_done; uint64_t fk[3]; MTL4PipelineDescriptor *desc; NSString *err_ctx; } @end
++@implementation PnWarmLater @end
++static NSMutableArray<PnWarmLater *> *g_warm_later;
+@@ -24083 +24491 @@
+-static void warm_later_put(WarmLater *wl) {
++static void warm_later_put(PnWarmLater *wl) {
+@@ -24090 +24498 @@
+-static WarmLater *warm_later_take(int wait) {
++static PnWarmLater *warm_later_take(int wait) {
+@@ -24095 +24503 @@
+-            WarmLater *wl = g_warm_later[i];
++            PnWarmLater *wl = g_warm_later[i];
+@@ -24117 +24525 @@
+-        WarmLater *wl = [WarmLater new];
++        PnWarmLater *wl = [PnWarmLater new];
+@@ -24149 +24557 @@
+-static void warm_run_later(WarmLater *wl) {
++static void warm_run_later(PnWarmLater *wl) {
+@@ -24161 +24569 @@
+-static void warm_task(WarmTask *t) {
++static void warm_task(PnWarmTask *t) {
+@@ -24204 +24612 @@
+-                else if (ps) { WarmItem *item = [WarmItem new]; item->kind = 2; item->off = offs[vi]; item->archived = arch; item->key = t->key; item->shader = cs; item->object = ps; warm_enqueue(item); g_warm_cps++; }
++                else if (ps) { PnWarmItem *item = [PnWarmItem new]; item->kind = 2; item->off = offs[vi]; item->archived = arch; item->key = t->key; item->shader = cs; item->object = ps; warm_enqueue(item); g_warm_cps++; }
+@@ -24247 +24655 @@
+-                    WarmItem *item = [WarmItem new]; item->kind = 3; item->archived = arch; item->pso = sk.k; item->object = ps;
++                    PnWarmItem *item = [PnWarmItem new]; item->kind = 3; item->archived = arch; item->pso = sk.k; item->object = ps;
+@@ -24301 +24709 @@
+-                WarmItem *item = [WarmItem new]; item->kind = 1; item->pull = pull; item->archived = arch && !sk.merged && !sk.fz; item->vs_key = vs_ck; item->fs_key = t->fkey; item->vs = vs; item->fs = fs; item->fsfn = fsfn; item->pso = k; item->object = ps;
++                PnWarmItem *item = [PnWarmItem new]; item->kind = 1; item->pull = pull; item->archived = arch && !sk.merged && !sk.fz; item->vs_key = vs_ck; item->fs_key = t->fkey; item->vs = vs; item->fs = fs; item->fsfn = fsfn; item->pso = k; item->object = ps;
+@@ -24386 +24794 @@
+-static NSArray<WarmTask *> *warm_order(NSArray<WarmTask *> *tasks) {
++static NSArray<PnWarmTask *> *warm_order(NSArray<PnWarmTask *> *tasks) {
+@@ -24393 +24801 @@
+-    for (WarmTask *t in tasks) {
++    for (PnWarmTask *t in tasks) {
+@@ -24405 +24813 @@
+-        WarmTask *t = tasks[i];
++        PnWarmTask *t = tasks[i];
+@@ -24428 +24836 @@
+-    NSMutableArray<WarmTask *> *out = [NSMutableArray arrayWithCapacity:n];
++    NSMutableArray<PnWarmTask *> *out = [NSMutableArray arrayWithCapacity:n];
+@@ -24455,2 +24863,2 @@
+-static void warm_prepare_run(NSArray<WarmTask *> *tasks, warm_prog_t *prog) {
+-    NSArray<WarmTask *> *ordered = atomic_load_explicit(&g_warm_compile_only, memory_order_relaxed) ? warm_order(tasks) : tasks;
++static void warm_prepare_run(NSArray<PnWarmTask *> *tasks, warm_prog_t *prog) {
++    NSArray<PnWarmTask *> *ordered = atomic_load_explicit(&g_warm_compile_only, memory_order_relaxed) ? warm_order(tasks) : tasks;
+@@ -24465 +24873 @@
+-            WarmLater *wl = warm_later_take(0);
++            PnWarmLater *wl = warm_later_take(0);
+@@ -24471 +24879 @@
+-        for (WarmLater *wl; !warm_budget_exceeded() && (wl = warm_later_take(1)) != nil; ) warm_run_later(wl);
++        for (PnWarmLater *wl; !warm_budget_exceeded() && (wl = warm_later_take(1)) != nil; ) warm_run_later(wl);
+@@ -24518 +24926 @@
+-static void warm_prepare(NSArray<WarmTask *> *tasks, long lines) {
++static void warm_prepare(NSArray<PnWarmTask *> *tasks, long lines) {
+@@ -24677 +25085 @@
+-    warm_load_begin(); long lines = 0; NSArray<WarmTask *> *tasks = warm_order(warm_parse(paths, &lines));
++    warm_load_begin(); long lines = 0; NSArray<PnWarmTask *> *tasks = warm_order(warm_parse(paths, &lines));
+@@ -24686 +25094 @@
+-            WarmLater *wl = warm_later_take(0);
++            PnWarmLater *wl = warm_later_take(0);
+@@ -24692 +25100 @@
+-        for (WarmLater *wl; (wl = warm_later_take(1)) != nil; ) warm_run_later(wl);
++        for (PnWarmLater *wl; (wl = warm_later_take(1)) != nil; ) warm_run_later(wl);
+@@ -24742 +25150 @@
+-    for (ArchPkgItem *it in g_pkg_items.allValues) {
++    for (PnArchPkgItem *it in g_pkg_items.allValues) {
+@@ -24857 +25265 @@
+-@interface Mtl4Export : NSObject {
++@interface PnMtl4Export : NSObject {
+@@ -24865,2 +25273,2 @@
+-@implementation Mtl4Export @end
+-static NSString *mtl4_export_fn(Mtl4Export *ex, MTL4FunctionDescriptor *fd) {
++@implementation PnMtl4Export @end
++static NSString *mtl4_export_fn(PnMtl4Export *ex, MTL4FunctionDescriptor *fd) {
+@@ -24982 +25390 @@
+-static int mtl4_export_add(Mtl4Export *ex, MTL4PipelineDescriptor *d) {
++static int mtl4_export_add(PnMtl4Export *ex, MTL4PipelineDescriptor *d) {
+@@ -25073 +25481 @@
+-static NSArray<MTL4PipelineDescriptor *> *pre_export_task(WarmTask *t) {
++static NSArray<MTL4PipelineDescriptor *> *pre_export_task(PnWarmTask *t) {
+@@ -25133 +25541 @@
+-    warm_load_begin(); long lines = 0; NSArray<WarmTask *> *tasks = warm_parse(paths, &lines);
++    warm_load_begin(); long lines = 0; NSArray<PnWarmTask *> *tasks = warm_parse(paths, &lines);
+@@ -25145 +25553 @@
+-    Mtl4Export *ex = [Mtl4Export new];
++    PnMtl4Export *ex = [PnMtl4Export new];
+@@ -25227 +25635 @@
+-@interface WarmScanFile : NSObject {
++@interface PnWarmScanFile : NSObject {
+@@ -25230 +25638 @@
+-    NSArray<WarmTask *> *tasks;
++    NSArray<PnWarmTask *> *tasks;
+@@ -25234 +25642 @@
+-@implementation WarmScanFile @end
++@implementation PnWarmScanFile @end
+@@ -25266,3 +25674,3 @@
+-        NSMutableArray<WarmKeyRec *> *kept_recs = use_kcache ? [NSMutableArray array] : nil;
+-        NSMutableArray<WarmKeyRec *> *new_recs = use_kcache ? [NSMutableArray array] : nil;
+-        NSMutableArray<WarmScanFile *> *scan_files = use_kcache ? [NSMutableArray array] : nil;
++        NSMutableArray<PnWarmKeyRec *> *kept_recs = use_kcache ? [NSMutableArray array] : nil;
++        NSMutableArray<PnWarmKeyRec *> *new_recs = use_kcache ? [NSMutableArray array] : nil;
++        NSMutableArray<PnWarmScanFile *> *scan_files = use_kcache ? [NSMutableArray array] : nil;
+@@ -25272 +25680 @@
+-            NSMutableArray<WarmKeyRec *> *loaded = warm_keys_load();
++            NSMutableArray<PnWarmKeyRec *> *loaded = warm_keys_load();
+@@ -25281 +25689 @@
+-            WarmSeen *seen = nil;
++            PnWarmSeen *seen = nil;
+@@ -25291,2 +25699,2 @@
+-                    WarmKeyRec *match = nil;
+-                    for (WarmKeyRec *r in loaded)
++                    PnWarmKeyRec *match = nil;
++                    for (PnWarmKeyRec *r in loaded)
+@@ -25311 +25719 @@
+-                        NSArray<WarmTask *> *tasks = warm_parse_datas_ex(@[raw], @[p], cap, &lines, &skipped, seen, 0);
++                        NSArray<PnWarmTask *> *tasks = warm_parse_datas_ex(@[raw], @[p], cap, &lines, &skipped, seen, 0);
+@@ -25313 +25721 @@
+-                            WarmScanFile *sf = [WarmScanFile new];
++                            PnWarmScanFile *sf = [PnWarmScanFile new];
+@@ -25321 +25729 @@
+-                            WarmKeyRec *r = [WarmKeyRec new];
++                            PnWarmKeyRec *r = [PnWarmKeyRec new];
+@@ -25336 +25744 @@
+-            NSArray<WarmTask *> *na_tasks = cached_na_datas.count ? warm_parse_datas(cached_na_datas, nil, 0, &na_lines, &na_skipped) : nil;
++            NSArray<PnWarmTask *> *na_tasks = cached_na_datas.count ? warm_parse_datas(cached_na_datas, nil, 0, &na_lines, &na_skipped) : nil;
+@@ -25345 +25753 @@
+-                    WarmScanFile *sf = scan_files[pi];
++                    PnWarmScanFile *sf = scan_files[pi];
+@@ -25359 +25767 @@
+-                        WarmKeyRec *r = [WarmKeyRec new];
++                        PnWarmKeyRec *r = [PnWarmKeyRec new];
+@@ -25389 +25797 @@
+-            long lines = 0, skipped = 0; NSArray<WarmTask *> *tasks = warm_parse_cap(paths, cap, &lines, &skipped);
++            long lines = 0, skipped = 0; NSArray<PnWarmTask *> *tasks = warm_parse_cap(paths, cap, &lines, &skipped);
+@@ -25400 +25808 @@
+-            NSMutableArray<WarmKeyRec *> *save_list = [NSMutableArray arrayWithArray:new_recs];
++            NSMutableArray<PnWarmKeyRec *> *save_list = [NSMutableArray arrayWithArray:new_recs];
+@@ -25411 +25819 @@
+-        long lines = 0, skipped = 0; NSArray<WarmTask *> *tasks = warm_parse_cap(paths, cap, &lines, &skipped);
++        long lines = 0, skipped = 0; NSArray<PnWarmTask *> *tasks = warm_parse_cap(paths, cap, &lines, &skipped);
+@@ -25415 +25823 @@
+-        for (WarmTask *t in tasks) { if (atomic_load(&g_warm_stop) || warm_budget_exceeded()) break; warm_task(t); }
++        for (PnWarmTask *t in tasks) { if (atomic_load(&g_warm_stop) || warm_budget_exceeded()) break; warm_task(t); }
+@@ -25426 +25834 @@
+-    if (has_depth && S.ds.dt) { d.depthCompareFunction = (MTLCompareFunction)(S.ds.df - 1); d.depthWriteEnabled = S.ds.dw; }
++    if (has_depth && S.ds.dt) { d.depthCompareFunction = nvn_cmp_fn(S.ds.df); d.depthWriteEnabled = S.ds.dw; }   /* r57 */
+@@ -25429,2 +25837,2 @@
+-        f.stencilCompareFunction = (MTLCompareFunction)(S.ds.sf_f - 1); f.stencilFailureOperation = (MTLStencilOperation)(S.ds.fail_f - 1);
+-        f.depthFailureOperation = (MTLStencilOperation)(S.ds.zfail_f - 1); f.depthStencilPassOperation = (MTLStencilOperation)(S.ds.zpass_f - 1);
++        f.stencilCompareFunction = nvn_cmp_fn(S.ds.sf_f); f.stencilFailureOperation = nvn_st_op(S.ds.fail_f);   /* r57 */
++        f.depthFailureOperation = nvn_st_op(S.ds.zfail_f); f.depthStencilPassOperation = nvn_st_op(S.ds.zpass_f);
+@@ -25432,2 +25840,2 @@
+-        b.stencilCompareFunction = (MTLCompareFunction)(S.ds.sf_b - 1); b.stencilFailureOperation = (MTLStencilOperation)(S.ds.fail_b - 1);
+-        b.depthFailureOperation = (MTLStencilOperation)(S.ds.zfail_b - 1); b.depthStencilPassOperation = (MTLStencilOperation)(S.ds.zpass_b - 1);
++        b.stencilCompareFunction = nvn_cmp_fn(S.ds.sf_b); b.stencilFailureOperation = nvn_st_op(S.ds.fail_b);   /* r57 */
++        b.depthFailureOperation = nvn_st_op(S.ds.zfail_b); b.depthStencilPassOperation = nvn_st_op(S.ds.zpass_b);
+@@ -30615 +31023 @@
+-    uint32_t n = SHARED_IB_N; uint32_t *ix = malloc(n * 6 * 4);
++    uint32_t n = SHARED_IB_N; uint32_t *ix = realloc_or_die(NULL, n * 6 * 4, "the shared quad indices");   /* r37 */
+@@ -30621 +31029 @@
+-    uint32_t n = SHARED_IB_N; uint32_t *ix = malloc(n * 12);
++    uint32_t n = SHARED_IB_N; uint32_t *ix = realloc_or_die(NULL, n * 12, "the shared fan indices");   /* r37 */
+@@ -30636,0 +31045 @@
++        if (h.size < 8 || (h.size & 7)) { c->bad = 1; return 0; }   /* r47: size parcheado en memoria guest: 0 repetía el op, <8 desalineaba el resto */
+@@ -30844 +31253,5 @@
+-        case OP_BIND_VBUF: { p_bind_vbuf tmp; const p_bind_vbuf *b = vbuf_rec(op, a, &tmp); memcpy(&S.vbuf[b->first], b->r, sizeof *b->r * b->n);
++        case OP_BIND_VBUF: { p_bind_vbuf tmp; const p_bind_vbuf *b = vbuf_rec(op, a, &tmp);
++            /* r44: el registro vive en memoria guest y puede parchearse tras grabar (como OP_BIND_TEX ya
++             * reconoce); el recorder valida el rango, el replay debe revalidarlo antes de copiar. */
++            if (b->first < 0 || b->n < 0 || b->first > 16 || b->n > 16 - b->first) break;
++            memcpy(&S.vbuf[b->first], b->r, sizeof *b->r * b->n);
+@@ -30892,0 +31306 @@
++            if (b->first < 0 || b->n < 0 || b->first > 16 || b->n > 16 - b->first) break;   /* r44: registro parcheable */
+@@ -30900 +31314,3 @@
+-        case OP_VP_SWIZZLE: { const p_vp_swizzle *b = a; memcpy(S.vp_sw[b->first], b->sw, 4 * (size_t)b->n); g_ed_dirty |= ED_VP; break; }
++        case OP_VP_SWIZZLE: { const p_vp_swizzle *b = a;
++            if (b->first < 0 || b->n < 0 || b->first > 16 || b->n > 16 - b->first) break;   /* r44: registro parcheable */
++            memcpy(S.vp_sw[b->first], b->sw, 4 * (size_t)b->n); g_ed_dirty |= ED_VP; break; }
+@@ -30903,0 +31320,2 @@
++            /* r44: el recorder solo produce offset+size <= DMSH_PUSH_SIZE; un registro parcheado escribía fuera de S.push */
++            if (b->offset > DMSH_PUSH_SIZE || b->size > (uint32_t)DMSH_PUSH_SIZE - b->offset) break;
+@@ -30995 +31413 @@
+-// the base's lookup waits for its archive result (PbaseBuild.looked), before any compile, and takes the base it found.
++// the base's lookup waits for its archive result (PnPbaseBuild.looked), before any compile, and takes the base it found.
+@@ -31006 +31424 @@
+-static void pso_bg_look(const pso_key *k, MTLRenderPipelineDescriptor *full, MTLRenderPipelineDescriptor *pull, uint64_t off, uint64_t pull_off, sb_pair sb, int spec, PsoPredictBudget *budget) {   // the submit thread; spec: pso_pend_kick_d's
++static void pso_bg_look(const pso_key *k, MTLRenderPipelineDescriptor *full, MTLRenderPipelineDescriptor *pull, uint64_t off, uint64_t pull_off, sb_pair sb, int spec, PnPsoPredictBudget *budget) {   // the submit thread; spec: pso_pend_kick_d's
+@@ -31049 +31467 @@
+-            pred_rt = *r; pred_has_dup = rt_dup_has(r); pred_omit = rt_dup_omit(r, 0);
++            pred_rt = rt_clamped(r); pred_has_dup = rt_dup_has(&pred_rt); pred_omit = rt_dup_omit(&pred_rt, 0);   /* r44 */
+@@ -31109 +31527 @@
+-    PsoPredictBudget *budget = [PsoPredictBudget new];
++    PnPsoPredictBudget *budget = [PnPsoPredictBudget new];
+@@ -31152 +31570 @@
+-static int rt_ncolor(const p_set_rt *a) { int n = a->n; while (n > 0 && !a->color[n - 1]) n--; return n; }
++static int rt_ncolor(const p_set_rt *a) { int n = a->n < 0 ? 0 : a->n > 8 ? 8 : a->n; while (n > 0 && !a->color[n - 1]) n--; return n; }   /* r44: n parcheado */
+@@ -31180 +31598 @@
+-    int na = a->n, nb = b->n;   // trailing empty colour slots do not change the set
++    int na = a->n < 0 ? 0 : a->n > 8 ? 8 : a->n, nb = b->n < 0 ? 0 : b->n > 8 ? 8 : b->n;   // trailing empty colour slots do not change the set; r44: n parcheado
+@@ -33610 +34028 @@
+-        if (h.op == OP_SET_RT) { R.rt = *(const p_set_rt *)a; R.has_rt = 1; continue; }
++        if (h.op == OP_SET_RT) { R.rt = rt_clamped((const p_set_rt *)a); R.has_rt = 1; continue; }   /* r44 */
+@@ -33741 +34159 @@
+-        if (h.op == OP_SET_RT) { R.rt = *(const p_set_rt *)a; R.has_rt = 1; continue; }
++        if (h.op == OP_SET_RT) { R.rt = rt_clamped((const p_set_rt *)a); R.has_rt = 1; continue; }   /* r44 */
+@@ -33993 +34411,2 @@
+-    size_t n = (size_t)(hi - lo); uint8_t *tmp = malloc(n); memcpy(tmp, sh, n);
++    size_t n = (size_t)(hi - lo); uint8_t *tmp = malloc(n ? n : 1); if (!tmp) return;   /* r37 */
++    memcpy(tmp, sh, n);
+@@ -35630 +36049 @@
+-        char ub[400]; size_t o = 0; NvShader *v = pr->sh[0];
++        char ub[400] = ""; size_t o = 0; NvShader *v = pr->sh[0];   // r50: sin CBUF, ub quedaba sin inicializar
+@@ -36694 +37113 @@
+-    NSArray<WarmItem *> *items = [g_warm_items copy];
++    NSArray<PnWarmItem *> *items = [g_warm_items copy];
+@@ -36697 +37116 @@
+-    for (WarmItem *item in items) {
++    for (PnWarmItem *item in items) {
+@@ -36791 +37210 @@
+-            WarmItem *item = [WarmItem new]; item->kind = 0; item->key = ck; item->shader = sh; warm_enqueue(item);
++            PnWarmItem *item = [PnWarmItem new]; item->kind = 0; item->key = ck; item->shader = sh; warm_enqueue(item);
+@@ -37083,0 +37503,18 @@
++/* r46: región guardada en el record (parcheable en memoria guest, clase
++ * r44) sin revalidar en copy_b2t/copy_t2b/clear_tex: offsets negativos o
++ * extent fuera del nivel llegaban a MTLOrigin/MTLSize/slice tal cual
++ * (excepción Metal), y clear_tex ni validaba el nivel (shift >= 64 con
++ * base_level de la vista). Solo se descarta la región imposible; la que
++ * el recorder produce pasa igual. */
++static int copy_region_ok(id<MTLTexture> t, NSUInteger level, unsigned layer0, const NVNcopyRegion *r, int is3d) {
++    if (!tex_level_ok(t, level, "texture copy/clear")) return 0;
++    if (r->xoffset < 0 || r->yoffset < 0 || r->zoffset < 0 || r->width <= 0 || r->height <= 0 || r->depth < 0) return 0;
++    NSUInteger mw = MAX(t.width >> level, 1ul), mh = MAX(t.height >> level, 1ul);
++    if ((NSUInteger)r->xoffset > mw || (NSUInteger)r->width > mw - (NSUInteger)r->xoffset ||
++        (NSUInteger)r->yoffset > mh || (NSUInteger)r->height > mh - (NSUInteger)r->yoffset) return 0;
++    NSUInteger nz = r->depth ? (NSUInteger)r->depth : 1;
++    NSUInteger cap = is3d ? MAX(t.depth >> level, 1ul)
++                          : t.arrayLength * (t.textureType == MTLTextureTypeCube || t.textureType == MTLTextureTypeCubeArray ? 6 : 1);
++    NSUInteger start = (is3d ? 0 : layer0) + (NSUInteger)r->zoffset;
++    return start <= cap && nz <= cap - start;
++}
+@@ -37192,0 +37630,55 @@
++// r81: buffer-to-texture twin of copy_d24s8_to_buffer (also plain D24): the guest's
++// packed UNORM24 (+stencil) must be converted, a raw blit into Depth32Float(_Stencil8)
++// reinterpreted the bits as float and lost the stencil
++static void copy_d24_from_buffer(id<MTLTexture> t, const NVNcopyRegion *r, unsigned level, unsigned layer,
++                                 unsigned slices, id<MTLBuffer> src, size_t offset, size_t row, size_t image, int stencil) {
++    size_t width = r->width, height = r->height;
++    if (row < width * 4 || row > UINT32_MAX || image > UINT32_MAX ||
++        image < (height - 1) * row + width * 4 ||
++        layer + (uint64_t)slices > t.arrayLength * (t.textureType == MTLTextureTypeCube ||
++                                                     t.textureType == MTLTextureTypeCubeArray ? 6u : 1u)) {
++        MLOG("[RED] invalid D24 buffer-to-texture layout");
++        return;
++    }
++    static id<MTLComputePipelineState> pipeline;
++    if (!pipeline) {
++        NSError *error = nil;
++        id<MTLFunction> fn = [host_lib("pack_d24s8", &error) newFunctionWithName:@"unpack_d24s8"];
++        pipeline = fn ? dev_cps(fn, &error) : nil;
++        if (!pipeline) {
++            MLOG("[RED] cannot create D24 copy unpacker: %s", error.localizedDescription.UTF8String);
++            return;
++        }
++    }
++    size_t depth_row = (width * 4 + 255) & ~(size_t)255;
++    size_t stencil_row = (width + 255) & ~(size_t)255;
++    size_t depth_image = depth_row * height, stencil_image = stencil_row * height;
++    id<MTLBuffer> depths, stencils, parameters;
++    size_t depth_offset = arena_alloc(depth_image * slices, &depths);
++    size_t stencil_offset = stencil ? arena_alloc(stencil_image * slices, &stencils) : 0;
++    struct {
++        uint64_t src, depth, stencil;
++        uint32_t width, height, src_row, src_slice, depth_pitch, stencil_pitch;
++    } params = {src.gpuAddress + offset, depths.gpuAddress + depth_offset,
++                stencil ? stencils.gpuAddress + stencil_offset : 0,
++                (uint32_t)width, (uint32_t)height, (uint32_t)row, (uint32_t)image,
++                (uint32_t)(depth_row / 4), (uint32_t)stencil_row};
++    size_t parameter_offset = arena_alloc(sizeof params, &parameters);
++    memcpy((uint8_t *)parameters.contents + parameter_offset, &params, sizeof params);
++    id<MTL4ComputeCommandEncoder> encoder = dispatch_enc();
++    at_addr(g_ct, parameters.gpuAddress + parameter_offset, 0, "D24 unpacking args", 0);
++    enc_c_pso(encoder, pipeline);
++    enc_c_dispatch(encoder, MTLSizeMake((width + 63) / 64, height, slices), MTLSizeMake(64, 1, 1));
++    MTLOrigin origin = MTLOriginMake(r->xoffset, r->yoffset, 0);
++    MTLSize extent = MTLSizeMake(width, height, 1);
++    id<MTL4ComputeCommandEncoder> b = blit();
++    for (unsigned z = 0; z < slices; ++z) {
++        enc_b_copy_buffer_texture_opt(b, depths, depth_offset + z * depth_image, depth_row, 0, extent, t,
++                                      layer + z, level, origin,
++                                      stencil ? MTLBlitOptionDepthFromDepthStencil : MTLBlitOptionNone);
++        if (stencil)
++            enc_b_copy_buffer_texture_opt(b, stencils, stencil_offset + z * stencil_image, stencil_row, 0, extent, t,
++                                          layer + z, level, origin, MTLBlitOptionStencilFromDepthStencil);
++    }
++}
++
+@@ -37195,0 +37688 @@
++    if (!c->tex) return;
+@@ -37198,0 +37692 @@
++    if (!copy_region_ok(t, level, layer0, &c->r, c->tex->d.target == 2)) { RED_ONCE(208, "texture-to-buffer copy region outside its texture: skipped"); return; }   /* r46 */
+@@ -37201 +37695 @@
+-    if (!tex_level_ok(t, level, "texture-to-buffer copy")) return;
++    if (bw <= 0 || bh <= 0 || bpb <= 0) return;
+@@ -37202,0 +37697 @@
++    if (rs < 0 || is < 0) return;   /* r46: stride guardado negativo */
+@@ -37280 +37775 @@
+-    if (!bpb || r->xoffset < 0 || r->yoffset < 0 || r->zoffset < 0 || r->width < 0 || r->height < 0 || r->depth < 0) {
++    if (!bpb || bw <= 0 || bh <= 0 || r->xoffset < 0 || r->yoffset < 0 || r->zoffset < 0 || r->width < 0 || r->height < 0 || r->depth < 0) {   // r28: bw/bh unchecked here (division by zero if a format ever reported bpb with no block)
+@@ -37331,0 +37827,6 @@
++    /* r27: defence in depth behind nvn_texture.c's region bounds.
++     * This entry computed wb/hb in int (width + bw - 1 overflowed),
++     * blitted slice/origin/size unchecked, and memset(dst, 0,
++     * img * nz) with a wrapping product. Validate the same bounds
++     * here; an invalid extent is not memset either. */
++    if (!t || !r || !dst) { static _Atomic int told; if (!atomic_exchange_explicit(&told, 1, memory_order_relaxed)) MLOG("[RED] ReadTexels: null texture, region or destination, not read"); return; }
+@@ -37334 +37835 @@
+-    size_t wb = (size_t)((r->width + bw - 1) / bw) * bpb, hb = (r->height + bh - 1) / bh, x0 = (size_t)(r->xoffset / bw) * bpb, y0 = r->yoffset / bh;
++    unsigned levels = t->d.levels ? t->d.levels : 1;
+@@ -37335,0 +37837,38 @@
++    if (!bpb || bw <= 0 || bh <= 0 || r->width < 0 || r->height < 0 || r->depth < 0 ||
++        r->xoffset < 0 || r->yoffset < 0 || r->zoffset < 0 || level >= levels || level >= 32) {
++        static _Atomic int told; if (!atomic_exchange_explicit(&told, 1, memory_order_relaxed)) MLOG("[RED] ReadTexels: invalid region/level (format %#x), not read", t->d.format);
++        return;
++    }
++    if (!r->width || !r->height) return;
++    uint32_t lw = t->d.width >> level ? t->d.width >> level : 1;
++    uint32_t lh = t->d.height >> level ? t->d.height >> level : 1;
++    uint32_t lz = is3d ? (t->d.depth >> level ? t->d.depth >> level : 1) : 1;
++    uint64_t wb64 = ((uint64_t)r->width + (uint64_t)bw - 1) / (uint64_t)bw * (uint64_t)bpb;
++    uint64_t hb64 = ((uint64_t)r->height + (uint64_t)bh - 1) / (uint64_t)bh;
++    uint64_t layers = t->L.layers ? t->L.layers : 1;
++    if ((uint64_t)r->xoffset / (uint64_t)bw + ((uint64_t)r->width + (uint64_t)bw - 1) / (uint64_t)bw >
++            ((uint64_t)lw + (uint64_t)bw - 1) / (uint64_t)bw ||
++        (uint64_t)r->yoffset / (uint64_t)bh + hb64 >
++            ((uint64_t)lh + (uint64_t)bh - 1) / (uint64_t)bh ||
++        (is3d && (uint64_t)r->zoffset + (uint64_t)nz > lz) ||
++        (!is3d && (uint64_t)layer0 + (uint64_t)r->zoffset + (uint64_t)nz > layers) ||
++        wb64 > SIZE_MAX || hb64 > SIZE_MAX || row < wb64 ||
++        (hb64 > 1 && row > SIZE_MAX / (size_t)(hb64 - 1)) ||
++        (nz > 1 && img < row * (size_t)hb64) ||
++        (nz > 1 && img > SIZE_MAX / (size_t)(nz - 1))) {
++        static _Atomic int told; if (!atomic_exchange_explicit(&told, 1, memory_order_relaxed)) MLOG("[RED] ReadTexels: region outside level %u or destination extent overflows, not read", level);
++        return;
++    }
++    size_t wb = (size_t)wb64, hb = (size_t)hb64, x0 = (size_t)(r->xoffset / bw) * bpb, y0 = r->yoffset / bh;
++    /* r28: the failure memsets below wrote img * nz bytes: with one
++     * slice img is unbounded by the region (a guest stride far past
++     * it), so a failed readback zeroed memory past the destination.
++     * Zero exactly the region's extent. */
++    /* r29: zeroing that extent also zeroed the stride padding
++     * between rows and images, which is not the region's. Zero the
++     * rows themselves. */
++    void (^pn_read_zero)(void) = ^{
++        for (int z = 0; z < nz; z++)
++            for (size_t y = 0; y < hb; y++)
++                memset(dst + (size_t)z * img + y * row, 0, wb);
++    };
+@@ -37357 +37896 @@
+-            memset(dst, 0, img * nz); return;
++            pn_read_zero(); return;
+@@ -37372 +37911 @@
+-    if (!mt || !tex_level_ok(mt, level, "CPU readback") || !fam_is_valid(mt)) { memset(dst, 0, img * nz); return; }
++    if (!mt || !tex_level_ok(mt, level, "CPU readback") || !fam_is_valid(mt)) { pn_read_zero(); return; }
+@@ -37375,0 +37915,4 @@
++    if ((hb && mwb > SIZE_MAX / hb) || (nz > 1 && mwb * hb > SIZE_MAX / (size_t)nz)) {
++        MLOG("[RED] ReadTexels readback extent overflows, not read");
++        return;
++    }
+@@ -37376,0 +37920,3 @@
++    /* r29: a refused buffer was handed to the blit encoder (nil
++     * destination) and only checked after commit/wait. */
++    if (!buf) { MLOG("[RED] ReadTexels readback buffer of %zu bytes refused, not read", mwb * hb * (size_t)nz); pn_read_zero(); return; }
+@@ -37381,0 +37928,9 @@
++    // r26: a failed readback (device lost, or the buffer allocation
++    // refused) copied buf.contents unchecked -- nil contents is a
++    // host crash, and a revoked command buffer handed the guest
++    // zeros with no device-lost alert, the r25 class at this site.
++    if (!buf || cb.error) {
++        if (cb.error) { MLOG("[RED] ReadTexels readback command buffer error: %s", cb.error.description.UTF8String); gpu_lost_check(cb.error, "readback"); }
++        pn_read_zero();
++        return;
++    }
+@@ -37444 +37999,2 @@
+-    if (!tex_level_ok(t, level, "buffer-to-texture copy")) return;
++    if (!copy_region_ok(t, level, layer0, &c->r, c->tex->d.target == 2)) { RED_ONCE(209, "buffer-to-texture copy region outside its texture: skipped"); return; }   /* r46 */
++    if (bw <= 0 || bh <= 0 || bpb <= 0) return;
+@@ -37447,0 +38004 @@
++    if (rs < 0 || is < 0) return;   /* r46: stride guardado negativo */
+@@ -37462,0 +38020,14 @@
++    /* r81: D24/D24S8 upload conversion (copy_d24_from_buffer), twin of the t2b packer */
++    if (!c->flags && !is3d && c->r.width > 0 && c->r.height > 0 && nz > 0 && c->r.zoffset >= 0 &&
++        ((c->tex->d.format == NVN_FORMAT_DEPTH24_STENCIL8 && t.pixelFormat == MTLPixelFormatDepth32Float_Stencil8) ||
++         (c->tex->d.format == NVN_FORMAT_DEPTH24 && t.pixelFormat == MTLPixelFormatDepth32Float)) &&
++        (!c->has_view || !c->view.set_format || c->view.format == c->tex->d.format) && t.sampleCount == 1) {
++        fam_prepare_write(t, !c->r.xoffset && !c->r.yoffset && (NSUInteger)c->r.width == MAX(t.width >> level, 1ul) && (NSUInteger)c->r.height == MAX(t.height >> level, 1ul));
++        copy_d24_from_buffer(t, &c->r, level, layer0 + c->r.zoffset, nz, sb, mo, row, img,
++                             c->tex->d.format == NVN_FORMAT_DEPTH24_STENCIL8);
++        gsb_store_buf(c->tex, level, layer0 + (unsigned)c->r.zoffset, (unsigned)nz, &c->r, sb.gpuAddress + mo, row, img);
++        if (paired) bcp_after_to(c->tex, &pair, level, layer0 + (unsigned)c->r.zoffset, &c->r);
++        if (level == 0) ua_note_write(c->tex, t, 0, 0);
++        fb_snap_invalidate(c->tex->serial);
++        return;
++    }
+@@ -37634 +38205,2 @@
+-    if (dw == 0 || dh == 0) return;
++    /* r38: una región guest NaN/Inf pasaba el ==0 y llegaba al cast a NSUInteger de la tijera (UB) */
++    if (!isfinite(dw) || !isfinite(dh) || !isfinite(c->s.x0) || !isfinite(c->s.y0) || !isfinite(c->s.x1) || !isfinite(c->s.y1) || dw == 0 || dh == 0) return;
+@@ -38682,0 +39255,23 @@
++    /* r46: regiones/slices guardados sin revalidar (dl llegaba a shifts
++     * con base_level de la vista; sr/dr a blits y attachments). La vía
++     * interna de resolve no usa las regiones, pero sí sz0/dz0. */
++    if (dl >= 32) return nil;
++    {
++        NSUInteger scap = c->src->d.target == 2 ? MAX(s.depth >> sl, 1ul)
++                        : s.arrayLength * (s.textureType == MTLTextureTypeCube || s.textureType == MTLTextureTypeCubeArray ? 6 : 1);
++        uint32_t dcap = c->dst->d.target == 2 ? MAX(c->dst->d.depth >> dl, 1u)
++                      : c->dst->d.target == 3 ? MAX(c->dst->d.height, 1u)
++                      : c->dst->d.target == 8 ? 6 : MAX(c->dst->d.depth, 1u);
++        if (sz0 >= scap || dz0 >= dcap) { RED_ONCE(211, "texture copy slice outside its texture: skipped"); return nil; }
++        if (!(c->flags & DM_COPY_RESOLVE)) {
++            uint32_t dw = MAX(c->dst->d.width >> dl, 1u), dh = MAX(c->dst->d.height >> dl, 1u);
++            const NVNcopyRegion *dr = &c->dr;
++            if (!copy_region_ok(s, sl, sz0, &c->sr, c->src->d.target == 2) ||
++                dr->xoffset < 0 || dr->yoffset < 0 || dr->zoffset < 0 || dr->width <= 0 || dr->height <= 0 || dr->depth < 0 ||
++                (uint32_t)dr->xoffset > dw || (uint32_t)dr->width > dw - (uint32_t)dr->xoffset ||
++                (uint32_t)dr->yoffset > dh || (uint32_t)dr->height > dh - (uint32_t)dr->yoffset ||
++                (uint64_t)dz0 + (uint32_t)dr->zoffset + (uint32_t)(dr->depth ? dr->depth : 1) > dcap) {
++                RED_ONCE(212, "texture copy region outside its textures: skipped"); return nil;
++            }
++        }
++    }
+@@ -39050,0 +39646 @@
++#if defined(__IPHONE_27_0) || defined(__MAC_27_0)   // tanda 23 (CI #47): sin SDK 27 no se puede activar la propiedad; el fallback pre-27 (dlss_motion_to_input/stage) es el camino
+@@ -39053,0 +39650 @@
++#endif
+@@ -39054,0 +39652 @@
++#if defined(__IPHONE_27_0) || defined(__MAC_27_0)
+@@ -39057,0 +39656 @@
++#endif
+@@ -39109,0 +39709 @@
++#if defined(__IPHONE_27_0) || defined(__MAC_27_0)   // tanda 23 (CI #47): SDK 26.5 no declara la API 27; @available solo guarda en runtime
+@@ -39112,0 +39713 @@
++#endif
+@@ -39130,0 +39732 @@
++#if defined(__IPHONE_27_0) || defined(__MAC_27_0)   // tanda 23 (CI #47): SDK 26.5 no declara la API 27; @available solo guarda en runtime
+@@ -39131,0 +39734 @@
++#endif
+@@ -39147,0 +39751 @@
++#if defined(__IPHONE_27_0) || defined(__MAC_27_0)   // tanda 23 (CI #47): SDK 26.5 no declara la API 27; @available solo guarda en runtime
+@@ -39148,0 +39753,2 @@
++        else
++#endif
+@@ -39151 +39757 @@
+-        else mask_usage = sc.reactiveTextureUsage;
++            mask_usage = sc.reactiveTextureUsage;
+@@ -39343,0 +39950 @@
++#if defined(__IPHONE_27_0) || defined(__MAC_27_0)   // tanda 23: como en dlss_scaler_for, sin SDK 27 manda el staging pre-27
+@@ -39346,0 +39954 @@
++#endif
+@@ -39413,0 +40022 @@
++#if defined(__IPHONE_27_0) || defined(__MAC_27_0)   // tanda 23 (CI #47): SDK 26.5 no declara la API 27; @available solo guarda en runtime
+@@ -39414,0 +40024,2 @@
++        else
++#endif
+@@ -39417 +40028 @@
+-        else u = sc.reactiveTextureUsage;
++            u = sc.reactiveTextureUsage;
+@@ -39451,0 +40063 @@
++#if defined(__IPHONE_27_0) || defined(__MAC_27_0)   // tanda 23 (CI #47): SDK 26.5 no declara la API 27; @available solo guarda en runtime
+@@ -39458,0 +40071 @@
++#endif
+@@ -39551 +40164 @@
+-    if (!t) return;
++    if (!t || !c->tex) return;
+@@ -39552,0 +40166,2 @@
++    int is3d = t.textureType == MTLTextureType3D, nz = c->r.depth ? c->r.depth : 1;
++    if (!copy_region_ok(t, lv, l0, &c->r, is3d)) { RED_ONCE(210, "texture clear region/level outside its texture: skipped"); return; }   /* r46: nivel sin validar (shift) y región parcheable */
+@@ -39554 +40168,0 @@
+-    int is3d = t.textureType == MTLTextureType3D, nz = c->r.depth ? c->r.depth : 1;
+@@ -39606 +40220 @@
+-        if (depth) { rp.depthAttachment.clearDepth = pf == MTLPixelFormatDepth16Unorm ? nvn_depth16_clear_value(c->c.f[0]) : c->c.f[0];
++        if (depth) { rp.depthAttachment.clearDepth = pf == MTLPixelFormatDepth16Unorm ? nvn_depth16_clear_value(c->c.f[0]) : nvn_clear_depth_value(c->c.f[0]);   /* r57 */
+@@ -39791 +40405 @@
+-int mtl_fps_target(void) { int g = nvn_game_fps(); return g == 30 || g == 40 || g == 120 ? g : 60; }   // 40: frame step in ticks of 1/120 s (hle_nvn.c fps_step_cap)
++int mtl_fps_target(void) { int g = nvn_game_fps(); return g == 30 || g == 40 || g == 90 || g == 120 ? g : 60; }   // 40: frame step in ticks of 1/120 s (hle_nvn.c fps_step_cap); 90: the launcher's 90 fps cap (DM_PRESENT_HZ=90), whose link is the 120 Hz one (r22)
+@@ -40513,0 +41128 @@
++    if (!p) return;   /* r47: OP_CALL parcheado a NULL desreferenciaba en el primer memcpy */
+@@ -40518,0 +41134 @@
++    unsigned jumps = 0;
+@@ -40520,0 +41137 @@
++        if (h.size < 8 || (h.size & 7)) { RED_ONCE(213, "command record with patched size %u (op %u): list stopped", h.size, h.op); return; }   /* r47: size 0 = bucle infinito en el mismo op; el recorder siempre escribe >=8 alineado a 8 */
+@@ -40534 +41151,3 @@
+-            case OP_JUMP: { const uint8_t *t; memcpy(&t, a, 8); p = t; continue; }
++            case OP_JUMP: { const uint8_t *t; memcpy(&t, a, 8);
++                if (!t || ++jumps > (1u << 20)) { RED_ONCE(213, "command list jump cycle or null target: list stopped"); return; }   /* r47: un JUMP a sí mismo (parcheado) giraba para siempre; op_next ya tenía guarda, el replay no */
++                p = t; continue; }
+@@ -40536 +41155,2 @@
+-                if (g_ret_n < 16) g_ret[g_ret_n] = p + h.size; g_ret_n++;   // Return stack for lookahead: after a sub-list ends, continue looking at the caller
++                if (g_ret_n >= 16) { RED_ONCE(213, "command list call nesting past 16: sub-list skipped"); break; }   /* r47: auto-llamada parcheada = recursión sin cota (op_next corta en 8) */
++                g_ret[g_ret_n] = p + h.size; g_ret_n++;   // Return stack for lookahead: after a sub-list ends, continue looking at the caller
+@@ -40563 +41183,2 @@
+-            case OP_FENCE_SYNC: { sync_t *s; memcpy(&s, a, 8); s->fence = g_fence + 1; s->fenced = 1;   // the fence value this submission (segment) commits with
++            case OP_FENCE_SYNC: { sync_t *s; memcpy(&s, a, 8); if (!s) break;   /* r47: puntero guardado nulo/parcheado */
++                s->fence = g_fence + 1; s->fenced = 1;   // the fence value this submission (segment) commits with
+@@ -40582 +41203 @@
+-                const p_set_rt *r = a; g_setrt_n++; g_split_resume = 0;   // a split's resume is for its own pass only
++                p_set_rt rt_san = rt_clamped((const p_set_rt *)a); const p_set_rt *r = &rt_san; g_setrt_n++; g_split_resume = 0;   /* r44: n saneado 0..8 */   // a split's resume is for its own pass only
+@@ -40968,0 +41590 @@
++    if (!buf) { MLOG("[RED] screenshot %s: cannot make the readback buffer", path); return; }   /* r37: la copia iba a un buffer nil */
+@@ -41501 +42123 @@
+-void mtl_present_layer(uint32_t w, uint32_t h) { atomic_store(&g_layer_shape, (uint64_t)w | (uint64_t)h << 32); }
++void mtl_present_layer(uint32_t w, uint32_t h) { if (w && h) atomic_store(&g_layer_shape, (uint64_t)w | (uint64_t)h << 32); }   // r39: a zero side made present_shape divide by it (inf aspect stuck in last), as front_picture_shape refuses
+@@ -42156 +42778 @@
+-        rl = c && sscanf(e, "%f,%f,%f,%f", &rr[0], &rr[1], &rr[2], &rr[3]) == 4 && (rlf = fopen(c + 1, "w")) != NULL;
++        rl = c && sscanf(e, "%f,%f,%f,%f", &rr[0], &rr[1], &rr[2], &rr[3]) == 4 && rr[0] >= 0 && rr[1] >= 0 && rr[2] > rr[0] && rr[3] > rr[1] && rr[2] <= 1 && rr[3] <= 1 && (rlf = fopen(c + 1, "w")) != NULL;   /* r38: NaN/negativo/>1 llegaba al cast NSUInteger y w/h envolvían a una copia enorme */
+@@ -42561 +43183 @@
+-                if (!atomic_load(&g_present_suspended) && osrc) present_now(osrc, ow.t.serial, 0, ow.frame, tk, ow.crop, ow.ev_val, ow.flags, update.drawable, update.targetPresentationTimestamp, 0, ow.snap_v, 0, NULL);
++                if (!atomic_load(&g_present_suspended) && osrc && present_now(osrc, ow.t.serial, 0, ow.frame, tk, ow.crop, ow.ev_val, ow.flags, update.drawable, update.targetPresentationTimestamp, 0, ow.snap_v, 0, NULL) && peanuts_tick) peanuts_tick();   // the present's own picture after its generated frame: the game frame counts here
+@@ -42664,0 +43287 @@
++        if (submitted && !gen && peanuts_tick) peanuts_tick();   // shown game frame (a generated one counts when its own picture follows, above)
+@@ -42818 +43441 @@
+-    if (!g_present_link_env && want && (tgt == 40 || tgt == 120)) want = 2;   // 3 ticks at 40 fps, 1 at native 120 fps
++    if (!g_present_link_env && want && (tgt == 40 || tgt == 90 || tgt == 120)) want = 2;   // 3 ticks at 40 fps, 1 at native 120 fps; at 90 the 120 Hz link takes the newest frame each tick (1/2-tick holds), where the 60 Hz link showed only 60 of the 90 presents (r22)
+@@ -42947,0 +43571 @@
++            if (submitted && peanuts_tick) peanuts_tick();   // shown game frame: frametime ring, graph, audio pace, companion
+@@ -43447 +44071 @@
+-            if (f.error) { MLOG("[RED] frame generation: %s", f.error.description.UTF8String); return; }
++            if (f.error) { MLOG("[RED] frame generation: %s", f.error.description.UTF8String); gpu_lost_check(f.error, "frame generation"); return; }
+@@ -43820,0 +44445,2 @@
++    // A 90 Hz vsync cannot come from 120 Hz ticks evenly (every other tick is 60): answer 0 and the caller keeps its own 90 Hz clock (hle_sdk16.c), instead of silently firing at 60 (r22). A 120 Hz vsync likewise needs the 120 Hz link, not a 60 Hz one on a 120 Hz screen
++    if (hz == 90 || (hz == 120 && g_link_mode != 2)) return 0;

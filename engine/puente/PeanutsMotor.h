@@ -15,10 +15,13 @@ extern "C" {
 /// nxnative). El motor entero ya enlaza en la app; lo que aún no está
 /// cableado es el arranque del host/packer desde este puente, así que el
 /// estado veraz es PN_MOTOR_ESTADO_ENLAZADO_SIN_ARRANQUE (enlazado sí,
-/// en marcha no) y construir/lanzar/parar/aplicar env.txt devuelven
-/// PN_MOTOR_SIN_ARRANQUE con el motivo en español, sin fingir resultados.
-/// Versión, estado, env guardado por ámbito, registro y la sonda
-/// JIT/memoria sí son reales.
+/// en marcha no) y construir/lanzar devuelven PN_MOTOR_SIN_ARRANQUE
+/// con el motivo en español, sin fingir resultados. El arranque real
+/// va por ArranqueHost (pn_arranque_preparar), que recibe el env.txt
+/// en sus parámetros; no hay un aplicar-env suelto en este puente
+/// (r27: pn_motor_aplicar_env solo guardaba en una lista muerta y se
+/// retiró). Versión, estado, env guardado por ámbito, registro y la
+/// sonda JIT/memoria sí son reales.
 ///
 /// Convenciones:
 /// - Las cadenas son UTF-8 terminadas en NUL.
@@ -85,13 +88,6 @@ pn_motor_resultado_t pn_motor_lanzar(const char *title_id,
 
 /// Parar el juego en marcha (Stop del menú de sesión).
 pn_motor_resultado_t pn_motor_parar(char *error, size_t capacidad_error);
-
-/// Aplicar el env.txt (interruptores DM_* fijados) al motor/juego.
-/// `title_id` NULL o vacío = ámbito global.
-pn_motor_resultado_t pn_motor_aplicar_env(const char *title_id,
-                                          const char *env_txt,
-                                          char *error,
-                                          size_t capacidad_error);
 
 /// Registro del motor en español/inglés tal cual lo emite el host.
 /// Copia como máximo capacidad-1 bytes y termina en NUL si capacidad > 0.

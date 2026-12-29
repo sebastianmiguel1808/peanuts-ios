@@ -75,7 +75,13 @@ static UILabel *front_ios_fps_label(void);
     if (self.maxPixelWidth > 0) scale = MIN(scale, self.maxPixelWidth / MAX(self.bounds.size.width, 1));
     l.contentsScale = scale;
     screen_refresh();   // an iPad window moved to another display lays out again (the display scale trait above)
-    CGSize px = CGSizeMake(self.bounds.size.width * l.contentsScale, self.bounds.size.height * l.contentsScale);
+    // r23: drawableSize is in pixels, not points: bounds (points) x contentsScale
+    // (nativeScale, pixels per point) can land between pixels (a split-view or
+    // Stage Manager window, a capped TV scale), and Metal then rounds the
+    // drawable texture to an integer the present path did not ask for. Round
+    // here, once, so layer, present and screenshot all agree on the size.
+    CGSize px = CGSizeMake(MAX(1, llround(self.bounds.size.width * l.contentsScale)),
+                           MAX(1, llround(self.bounds.size.height * l.contentsScale)));
     if (!CGSizeEqualToSize(l.drawableSize, px)) { l.drawableSize = px; dm_fstep_settle(); }
 }
 @end
@@ -117,9 +123,14 @@ static void tv_attach(void);
 static DmRootVC *g_root;
 static CGFloat picture_number(const char *value, CGFloat fallback) {
     if (!value || !*value) return fallback;
+    /* r21: coma decimal ("0,80"): la UI emite DM_VIEWPORT_SCALE con
+     * %.2f y el jugador puede fijarlo con coma en env.txt; strtod
+     * paraba en la coma y el tamaño volvía al defecto en silencio. */
+    char buf[32]; snprintf(buf, sizeof buf, "%s", value);
+    if (!strchr(buf, '.')) { char *cm = strchr(buf, ','); if (cm) *cm = '.'; }
     char *end;
-    double n = strtod(value, &end);
-    return end != value && !*end && isfinite(n) ? n : fallback;
+    double n = strtod(buf, &end);
+    return end != buf && !*end && isfinite(n) ? n : fallback;
 }
 static CGFloat g_picture_aspect = DM_PICTURE_16_9;   // the presented picture's width / height (front_picture_shape); main thread
 static void launcher_done(void) { [g_root startGame]; }
@@ -270,7 +281,21 @@ static void launcher_done(void) { [g_root startGame]; }
 - (BOOL)prefersStatusBarHidden { return YES; }
 - (UIInterfaceOrientationMask)supportedInterfaceOrientations { return dm_rotation_vc_mask(); }
 @end
-UIViewController *front_ios_root(void) { return [DmRootVC new]; }
+UIViewController *front_ios_root(void) {
+    /* Uno solo, cacheado: cada llamada creaba un VC nuevo y solo el
+     * que llegaba a viewDidAppear quedaba en g_root; pedirlo dos
+     * veces (Swift al presentar, p. ej.) dejaba dos raíces y el
+     * juego arrancaba en la que no se veía. Y en el hilo principal:
+     * crear un VC fuera de main es UB de UIKit. */
+    static DmRootVC *root;
+    if ([NSThread isMainThread]) {
+        if (!root) root = [DmRootVC new];
+        return root;
+    }
+    __block UIViewController *r = nil;
+    dispatch_sync(dispatch_get_main_queue(), ^{ r = front_ios_root(); });
+    return r;
+}
 
 // Rotation (DM_ROTATION; DmRotation.h, DmLayout.h dm_rotation_mask). The phone's Info.plist lists only the two landscapes (the Duo's inner display follows its bounds) and the iPad's
 // all four; the app delegate (main.m) answers with this, which replaces that list, so portrait can be chosen on a phone too while auto keeps each device's list
@@ -646,6 +671,7 @@ static void front_ios_present_alert(bool reset_pad, UIAlertController *(^build)(
 // the choice with the player, including creation, skip and cancellation.
 /* Peanuts iOS: renombrada; la firma de Peanuts (names/offered) la adapta front_adaptador.m */
 int front_user_select_ios(const front_user *users, int count, int allow_create, int allow_skip) {
+    if (count < 0 || (count > 0 && !users)) return FRONT_USER_CANCEL;
     /* Desde el hilo principal sería deadlock: la alerta se presenta en
      * la cola principal y este hilo esperaría el semáforo para siempre. */
     if (!g_layer || [NSThread isMainThread]) return FRONT_USER_CANCEL;
@@ -681,8 +707,7 @@ int front_user_select_ios(const front_user *users, int count, int allow_create, 
 
 // Software keyboard: show a UIAlertController on the main thread, the calling thread waits for the result
 int front_text_input(const char *title, const char *sub, const char *guide, const char *initial, int max_chars, char *out, int out_cap) {
-    (void)max_chars;
-    if (!g_layer || [NSThread isMainThread]) return -1;   /* main: deadlock (ver front_user_select_ios) */
+    if (!g_layer || [NSThread isMainThread] || !out || out_cap <= 0) return -1;   /* main: deadlock (ver front_user_select_ios) */
     __block int r = 0; __block NSString *text = nil;
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
     NSString *t = title && *title ? @(title) : @"", *m = [NSString stringWithFormat:@"%s%s%s", sub ? sub : "", sub && *sub && guide && *guide ? "\n" : "", guide ? guide : ""];
@@ -701,7 +726,20 @@ int front_text_input(const char *title, const char *sub, const char *guide, cons
     // (4,977 ms and 2,577 ms frames, 5,181 wakeups a second). The inline keyboard freezes around its own call (hle_swkbd.c)
     dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
     if (!r) return 0;
+    if (max_chars > 0 && text.length > (NSUInteger)max_chars)   /* max_chars se ignoraba: el guest recibía más de lo pedido */
+        text = [text substringToIndex:[text rangeOfComposedCharacterSequencesForRange:NSMakeRange(0, (NSUInteger)max_chars)].length];
     snprintf(out, out_cap, "%s", text.UTF8String ? text.UTF8String : "");
+    /* No partir UTF-8 al truncar a out_cap: el guest recibía bytes
+     * inválidos en su buffer de texto. */
+    {
+        size_t len = strlen(out), i = len;
+        while (i > 0 && (out[i - 1] & 0xC0) == 0x80) i--;
+        if (i > 0 && (out[i - 1] & 0xC0) == 0xC0) {
+            unsigned char lead = (unsigned char)out[i - 1];
+            size_t espera = lead >= 0xF0 ? 4 : lead >= 0xE0 ? 3 : 2;
+            if (len - (i - 1) < espera) out[i - 1] = '\0';
+        }
+    }
     return 1;
 }
 
@@ -926,16 +964,60 @@ void front_ios_quit(void) {
 
 // Save write failed (most likely the phone's storage is full): show a notice on the main thread without blocking the game. hle_fs.c calls this when a save transaction is refused or a mount has to fall back to read-only;
 // the iOS front end used not to implement it, so there was only a log line and the player never learned that progress was not being saved
+/* Una sola alerta en curso: es el único aviso no bloqueante del front
+ * (user/text/message esperan al guest, con lo que el propio hilo acota
+ * el ritmo), y hle_fs.c avisa en cada Commit/mount rechazado — un juego
+ * que reintenta guardar miles de veces con el disco lleno encolaba una
+ * alerta por reintento en la cola principal, apiladas tras la primera:
+ * el jugador cerraba una y salía la siguiente, sin fin. Con la guarda,
+ * los reintentos mientras la alerta está puesta (o encolada) se cuentan
+ * y se sueltan; al cerrarla, el siguiente fallo vuelve a avisar. */
+static _Atomic int g_save_alert_up;
+static _Atomic long g_save_alert_dropped;
+static void save_alert_done(void) {
+    long dropped = atomic_exchange(&g_save_alert_dropped, 0);
+    atomic_store(&g_save_alert_up, 0);
+    if (dropped) LOG("front end: %ld more save failures while the alert was up, not shown again", dropped);
+}
 void front_save_failed(int err) {
+    if (atomic_exchange(&g_save_alert_up, 1)) { atomic_fetch_add(&g_save_alert_dropped, 1); return; }
     LOG("front end: save data write failed errno=%d, telling the player", err);
     front_ios_present_alert(false, ^UIAlertController *{
         NSString *m = err == ENOSPC ? @"Storage is full, so progress was not saved. Free up space and save again."
                                     : [NSString stringWithFormat:@"Saving failed (errno %d); progress was not saved.", err];
         UIAlertController *a = [UIAlertController alertControllerWithTitle:@"Save failed" message:m preferredStyle:UIAlertControllerStyleAlert];
-        [a addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+        [a addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) {
+            (void)x; save_alert_done();
+        }]];
         return a;
     }, ^{
         LOG("[RED] front end: no window for the save-failure alert errno=%d", err);
+        save_alert_done();
+    });
+}
+
+// GPU access revoked (front.h): presents have stopped and the picture is
+// frozen. r23 stopped the abort on iOS but left the player staring at that
+// frozen picture with no reason; say it once, without blocking Metal's
+// feedback queue and without taking the host app down with the guest.
+static _Atomic int g_gpu_lost_alert_up;
+void front_gpu_lost(void) {
+    if (atomic_exchange(&g_gpu_lost_alert_up, 1)) return;
+    LOG("[RED] front end: GPU access revoked, telling the player");
+    front_ios_present_alert(true, ^UIAlertController *{
+        UIAlertController *a = [UIAlertController
+            alertControllerWithTitle:@"La GPU dejó de responder"
+                             message:@"iOS revocó el acceso a la GPU de este juego y la imagen quedó congelada. Cierra el juego y vuelve a abrirlo; si se repite, revisa el log."
+                      preferredStyle:UIAlertControllerStyleAlert];
+        [a addAction:[UIAlertAction actionWithTitle:@"Entendido"
+                                              style:UIAlertActionStyleDefault
+                                            handler:nil]];
+        return a;
+    }, ^{
+        // r99: refused is not shown; leaving the flag set silenced every later
+        // attempt even once a window existed (front_save_failed resets its own).
+        atomic_store(&g_gpu_lost_alert_up, 0);
+        LOG("[RED] front end: no window for the GPU-lost alert");
     });
 }
 

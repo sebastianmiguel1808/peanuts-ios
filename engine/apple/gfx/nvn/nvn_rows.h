@@ -11,7 +11,8 @@ int getpagesize(void);   // tanda 23 (CI #47): _XOPEN_SOURCE=700 lo esconde en u
 // the CPU or the GPU writes to the pool is read here too. For reading only. nil when src has no page-aligned CPU mapping (private storage) or the system refuses one
 static inline id<MTLBuffer> nvn_rows_alias(id<MTLDevice> dev, id<MTLBuffer> src, size_t off, size_t need, size_t *at) {
     if (!dev || !src || !need || !at || src.storageMode == MTLStorageModePrivate || off >= src.length) return nil;
-    size_t pg = (size_t)getpagesize(), lo = off & ~(pg - 1), rel = off - lo;
+    long pgs = getpagesize(); if (pgs <= 0 || (pgs & (pgs - 1))) return nil;   // r32: pg 0 wrapped the mask, a non-power-of-two masked wrong
+    size_t pg = (size_t)pgs, lo = off & ~(pg - 1), rel = off - lo;
     if (rel > SIZE_MAX - need || rel + need > SIZE_MAX - (pg - 1) || src.length - lo > SIZE_MAX - (pg - 1)) return nil;
     size_t real = (src.length - lo + pg - 1) & ~(pg - 1), len = (rel + need + pg - 1) & ~(pg - 1);
     uintptr_t from = (uintptr_t)src.contents;

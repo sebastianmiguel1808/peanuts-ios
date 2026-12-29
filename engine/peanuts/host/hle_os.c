@@ -1,19 +1,32 @@
 // Host common miscellany: guest object side table, monotonic clock, C library imports that none of the modules define.
 // (The former 136 HLE entries for nn::os/mem/lmem/C++ ABI have been deleted: the SDK brings its own nn::os, and at load time not one of these entries was resolved and used.)
 #include <pthread.h>
+#include <errno.h>
 #include "hle.h"
 #include <stdatomic.h>
 #include "sa_align.h"
 
 // ---------- Side table ----------
+// Root guards (declared since R9, closed in R15): NULL is the empty
+// slot and (void *)1 the tombstone, so neither is a key — a guest NULL
+// reaching del used to tombstone empty slots until the table had no
+// empty slot left, and every probe is capped at OM_SIZE turns: with
+// the table full of live entries (or tombstones, for get/del) the
+// uncapped probe spun forever holding g_om_lock, deadlocking every
+// objmap user. put also stops only at the key or an empty slot,
+// remembering the first tombstone: stopping at the tombstone inserted
+// a duplicate when the key already lived past it, and the later del
+// removed the new entry and resurrected the old (stale host pointer).
 #define OM_SIZE (1u << 18)
 static struct { const void *k; void *v; } g_om[OM_SIZE];
 static pthread_mutex_t g_om_lock = PTHREAD_MUTEX_INITIALIZER;
 static unsigned om_h(const void *k) { uint64_t x = (uint64_t)k; x ^= x >> 29; x *= 0xbf58476d1ce4e5b9ull; return (unsigned)(x >> 40) & (OM_SIZE - 1); }
+static int om_key_ok(const void *k) { return k && k != (void *)1; }
 void *objmap_get(const void *k) {
+    if (!om_key_ok(k)) return NULL;
     pthread_mutex_lock(&g_om_lock);
     void *r = NULL;
-    for (unsigned i = om_h(k);; i = (i + 1) & (OM_SIZE - 1)) {
+    for (unsigned n = 0, i = om_h(k); n < OM_SIZE; n++, i = (i + 1) & (OM_SIZE - 1)) {
         if (g_om[i].k == k) { r = g_om[i].v; break; }
         if (!g_om[i].k) break;
     }
@@ -21,15 +34,30 @@ void *objmap_get(const void *k) {
     return r;
 }
 void objmap_put(const void *k, void *v) {
+    if (!om_key_ok(k)) return;
     pthread_mutex_lock(&g_om_lock);
-    for (unsigned i = om_h(k);; i = (i + 1) & (OM_SIZE - 1))
-        if (g_om[i].k == k || !g_om[i].k || g_om[i].k == (void *)1) { g_om[i].k = k; g_om[i].v = v; break; }
+    unsigned tomb = OM_SIZE;   // first tombstone in the chain, if any
+    for (unsigned n = 0, i = om_h(k); n < OM_SIZE; n++, i = (i + 1) & (OM_SIZE - 1)) {
+        if (g_om[i].k == k) { g_om[i].v = v; pthread_mutex_unlock(&g_om_lock); return; }
+        if (g_om[i].k == (void *)1) { if (tomb == OM_SIZE) tomb = i; continue; }
+        if (!g_om[i].k) {
+            unsigned at = tomb != OM_SIZE ? tomb : i;
+            g_om[at].k = k; g_om[at].v = v;
+            pthread_mutex_unlock(&g_om_lock); return;
+        }
+    }
+    if (tomb != OM_SIZE) {   // no empty slot, but a tombstone to reuse
+        g_om[tomb].k = k; g_om[tomb].v = v;
+        pthread_mutex_unlock(&g_om_lock); return;
+    }
     pthread_mutex_unlock(&g_om_lock);
+    die("objmap full: %u live guest objects, no slot for %p", OM_SIZE, k);
 }
 void *objmap_del(const void *k) {
+    if (!om_key_ok(k)) return NULL;
     pthread_mutex_lock(&g_om_lock);
     void *r = NULL;
-    for (unsigned i = om_h(k);; i = (i + 1) & (OM_SIZE - 1)) {
+    for (unsigned n = 0, i = om_h(k); n < OM_SIZE; n++, i = (i + 1) & (OM_SIZE - 1)) {
         if (g_om[i].k == k) { r = g_om[i].v; g_om[i].k = (void *)1; g_om[i].v = NULL; break; }
         if (!g_om[i].k) break;
     }
@@ -141,8 +169,20 @@ uint64_t dm_entropy64(void) {
     return z;
 }
 HLE("getentropy", int, g_getentropy, void *p, size_t n) {
-    if (!detclock_cfg()) { arc4random_buf(p, n); return 0; }
-    for (size_t i = 0; i < n; i += 8) { uint64_t v = dm_entropy64(); memcpy((uint8_t *)p + i, &v, n - i < 8 ? n - i : 8); }
+    /* r94: p is a guest pointer and was filled in place: a buffer at a
+     * page end (or in read-only guest memory, or NULL with n > 0) crashed
+     * the host instead of failing. Fill a host chunk and copy it out
+     * through plat_mem_write; what does not fit whole is EFAULT. */
+    if (!n) return 0;
+    if (!p) { errno = EFAULT; return -1; }
+    int det = detclock_cfg();
+    for (size_t i = 0; i < n; ) {
+        uint8_t buf[4096]; size_t k = n - i < sizeof buf ? n - i : sizeof buf;
+        if (!det) arc4random_buf(buf, k);
+        else for (size_t j = 0; j < k; j += 8) { uint64_t v = dm_entropy64(); memcpy(buf + j, &v, k - j < 8 ? k - j : 8); }
+        if (plat_mem_write((uint64_t)(uintptr_t)p + i, buf, k)) { errno = EFAULT; return -1; }
+        i += k;
+    }
     return 0;
 }
 // The SDK's own getentropy (Unicorn Overlord, SDK 16.2.4: std::random_device at nnMain) fills through nn::crypto::GenerateCryptographicallyRandomBytes, which opens the csrng service;
@@ -158,21 +198,31 @@ HLE_FORCE("_ZN2nn6crypto36GenerateCryptographicallyRandomBytesEPvm", "csrng serv
 // The profile's game_env (KEY=VALUE, separated by spaces; DM_GAME_ENV overrides it, also from Documents/env.txt) answers getenv for those names; any other name goes to the SDK's own getenv
 static const char **g_env_kv;   // "KEY=VALUE" strings, NULL-terminated
 static void game_env_init(void) {
-    const char *e = getenv("DM_GAME_ENV"); if (!e) e = DM_GAME_ENV;
+    const char *e = getenv("DM_GAME_ENV"); if (!e) e = DM_GAME_ENV; if (!e) e = "";   /* r37: perfil sin env */
     int n = 0; for (const char *p = e; *p; p++) n += *p == '=';
     if (!(g_env_kv = calloc((size_t)n + 1, sizeof *g_env_kv))) die("game_env allocation failed");
-    char *s = strdup(e); int k = 0;
-    for (char *t = strtok(s, " "); t && k < n; t = strtok(NULL, " ")) if (strchr(t, '=')) g_env_kv[k++] = t;
+    char *s = strdup(e); if (!s) die("game_env allocation failed");   /* r37: strtok(NULL) */
+    int k = 0;
+    /* r52: strtok_r, not strtok: this runs on the guest's first getenv,
+     * with other guest threads live and sharing the host libc, so the
+     * global strtok state raced a guest strtok on another thread (and
+     * could hand it this copy's tokens, or take its). The other strtok
+     * sites run in host preload, before any guest thread exists. */
+    char *save = NULL;
+    for (char *t = strtok_r(s, " ", &save); t && k < n; t = strtok_r(NULL, " ", &save)) if (strchr(t, '=')) g_env_kv[k++] = t;
     if (k) LOG("game environment (%s): %s", getenv("DM_GAME_ENV") ? "DM_GAME_ENV" : "game profile game_env", e);
     else free(s);   // no accepted entry points into the copy
 }
 static const char *const *game_env(void) { static pthread_once_t once = PTHREAD_ONCE_INIT; pthread_once(&once, game_env_init); return g_env_kv; }
 HLE_FORCE("getenv", "the game profile's game_env answers its names; the SDK's own getenv (an empty environ on Horizon) the rest", char *, g_getenv, const char *name) {
-    static char *(*orig)(const char *);
+    /* r52: atomic: two guest threads' first getenv raced the plain
+     * static's read/write (same value, but a data race all the same). */
+    static _Atomic(char *(*)(const char *)) orig;
     size_t n = name ? strlen(name) : 0;
     for (const char *const *p = game_env(); n && *p; p++) if (!strncmp(*p, name, n) && (*p)[n] == '=') return (char *)*p + n + 1;
-    if (!orig && !(orig = guest_sym("getenv"))) return NULL;
-    return orig(name);
+    char *(*f)(const char *) = atomic_load(&orig);
+    if (!f) { f = guest_sym("getenv"); if (!f) return NULL; atomic_store(&orig, f); }
+    return f(name);
 }
 
 // ---------- nn::mem::StandardAllocator::Allocate(size): blocks of 64 KB and more start on a 64 KB boundary, as a memory pool's GPU address does on hardware (sa_align.h) ----------

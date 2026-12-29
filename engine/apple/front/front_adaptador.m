@@ -13,17 +13,30 @@
 /* dm_pad_letters (apple/host/dm_input.h): la caché vive aquí, en una
  * sola TU. Como static inline en el header cada TU tenía la suya y un
  * dm_pad_letters_reset en una no llegaba a las demás. 0 sin cachear,
- * 1 apagado, 2 encendido (DM_PAD_LETTERS>0). */
+ * 1 apagado, 2 por letra (DM_PAD_LETTERS>0 o DM_PAD_LABELLED=1),
+ * 3 DM_PAD_LABELLED=2 (A/B por letra, X/Y por posición).
+ * r21: el catálogo emite DM_PAD_LABELLED (conLector) pero el único
+ * lector iOS era el parche de fuentes (hle_fs labels_on, y solo con
+ * DM_XBOX_LABELS): los botones seguían por posición y el interruptor
+ * no hacía lo que su significado promete. DM_PAD_LETTERS, si está
+ * fijado, manda (es la clave que ya usaba el front). */
 static _Atomic int g_pad_letters_cache;
-int dm_pad_letters(void) {
+static int pad_letters_raw(void) {
     int raw = atomic_load_explicit(&g_pad_letters_cache, memory_order_relaxed);
     if (!raw) {
         const char *e = getenv("DM_PAD_LETTERS");
-        raw = (e && atoi(e) > 0) ? 2 : 1;
+        if (e && *e) raw = atoi(e) > 0 ? 2 : 1;
+        else {
+            const char *l = getenv("DM_PAD_LABELLED");
+            int v = l && *l ? atoi(l) : 0;
+            raw = v == 2 ? 3 : v == 1 ? 2 : 1;
+        }
         atomic_store_explicit(&g_pad_letters_cache, raw, memory_order_relaxed);
     }
-    return raw == 2;
+    return raw;
 }
+int dm_pad_letters(void) { return pad_letters_raw() == 2; }
+int dm_pad_labelled_mode(void) { int r = pad_letters_raw(); return r == 2 ? 1 : r == 3 ? 2 : 0; }
 void dm_pad_letters_reset(void) {
     atomic_store_explicit(&g_pad_letters_cache, 0, memory_order_relaxed);
 }
@@ -114,6 +127,7 @@ __attribute__((weak)) const char *front_ios_boot_message(void) { return NULL; }
 #include <stdarg.h>
 #include <stdio.h>
 __attribute__((weak)) void dm_log(const char *fmt, ...) {
+    if (!fmt) return;
     va_list ap; va_start(ap, fmt);
     vfprintf(stderr, fmt, ap);
     fputc('\n', stderr);
@@ -151,6 +165,7 @@ __attribute__((weak)) bool front_ios_hud_enabled_from_saved_choice(void) { retur
  * gpu_progress solo podaba esa cola: nada que podar. */
 void nvn_event_publish_gpu(volatile uint32_t *word, unsigned mode, uint32_t value, uint64_t fence) {
     (void)fence;
+    if (!word) return;
     if (mode == 1) atomic_fetch_add_explicit((_Atomic uint32_t *)word, value, memory_order_release);
     else atomic_store_explicit((_Atomic uint32_t *)word, value, memory_order_release);
     atomic_thread_fence(memory_order_seq_cst);
@@ -239,7 +254,13 @@ int nvn_gl_sync_wait(uint64_t h, uint64_t timeout_ns) {
     if (!h) return 0;
     uint64_t serial = h - 1;
     if (timeout_ns == UINT64_MAX) {   /* QueueWaitSync: esperar de verdad, en tramos */
-        while (!dm_gl_wait_serial(serial, 1000000000ull)) { }
+        /* Sin tope por semántica, pero no en silencio: si el serial
+         * nunca se señala (cola GL muerta), esto cuelga bajo
+         * g_sub_mu y el log debe decir dónde. */
+        for (int tramos = 0; !dm_gl_wait_serial(serial, 1000000000ull); tramos++)
+            if (tramos == 9 || (tramos > 9 && tramos % 30 == 0))
+                dm_log("[RED] espera GL sin fin: serial %llu lleva %d s sin señalarse (bajo g_sub_mu)",
+                       (unsigned long long)serial, tramos + 1);
         return 1;
     }
     return dm_gl_wait_serial(serial, timeout_ns);
@@ -277,12 +298,13 @@ static struct { char key[PN_CTLENV_KEY]; char val[PN_CTLENV_VAL]; int set; } g_c
 static int g_ctl_novr;
 static pthread_mutex_t g_ctl_mu = PTHREAD_MUTEX_INITIALIZER;
 static int pn_ctl_env_get(const char *key, char *out, size_t n) {   // 1 = set and not empty (vka_ctlenv_get)
+    if (!key) return 0;
     pthread_mutex_lock(&g_ctl_mu);
     const char *v = NULL; int found = 0;
     for (int i = 0; i < g_ctl_novr; i++)
         if (!strcmp(g_ctl_ovr[i].key, key)) { found = 1; v = g_ctl_ovr[i].set ? g_ctl_ovr[i].val : NULL; break; }
     if (!found) v = getenv(key);
-    int r = v && *v; if (r && n) snprintf(out, n, "%s", v);
+    int r = v && *v; if (r && out && n) snprintf(out, n, "%s", v);
     pthread_mutex_unlock(&g_ctl_mu);
     return r;
 }
@@ -293,6 +315,17 @@ void dm_gfx_ctl_env(const char *key, const char *val) {
         dm_log("[RED] DM_CTL: env %s: key or value too long", key ? key : "");
         return;
     }
+    /* r83: una clave con espacios o '=' (la línea DM_CTL se parte en
+     * el primer '=', pero "env  KEY =v" deja los espacios) se guardaba
+     * en la tabla bajo ese nombre inusable y setenv fallaba sin
+     * mirarse: el interruptor parecía aplicado (gen subía) y ningún
+     * lector lo veía. Misma validación que el env.txt del arranque. */
+    for (const char *c = key; *c; c++)
+        if (!((*c >= 'A' && *c <= 'Z') || (*c >= 'a' && *c <= 'z') ||
+              (*c >= '0' && *c <= '9') || *c == '_')) {
+            dm_log("[RED] DM_CTL: env %s: invalid key, dropped", key);
+            return;
+        }
     pthread_mutex_lock(&g_ctl_mu);
     int i = 0; while (i < g_ctl_novr && strcmp(g_ctl_ovr[i].key, key)) i++;
     if (i == PN_CTLENV_N) {
@@ -304,8 +337,13 @@ void dm_gfx_ctl_env(const char *key, const char *val) {
     snprintf(g_ctl_ovr[i].key, PN_CTLENV_KEY, "%s", key);
     snprintf(g_ctl_ovr[i].val, PN_CTLENV_VAL, "%s", val);
     g_ctl_ovr[i].set = val[0] != 0;
+    /* "env KEY=" limpia: unsetenv, no setenv a vacío (getenv
+     * distinguía "" de no fijado y los lectores que miran NULL
+     * veían la clave puesta). Dentro del mutex: fuera, dos líneas
+     * DM_CTL corrían setenv contra el getenv de pn_ctl_env_get. */
+    if ((val[0] ? setenv(key, val, 1) : unsetenv(key)) != 0)
+        dm_log("[RED] DM_CTL: env %s: setenv failed, override table only", key);
     pthread_mutex_unlock(&g_ctl_mu);
-    setenv(key, val, 1);   // getenv re-readers; the table above is what vka_env_str sees first
     atomic_fetch_add(&vka_env_gen, 1);
 }
 // DM_CTL "capture"/"screenshot"/"stats" were the Vulkan replay's (vka_ctl.c): not handled here, and said so instead of falling into the key parser.
@@ -317,14 +355,19 @@ int dm_gfx_ctl(const char *line) {
     }
     return 0;
 }
-// vi vsync rate (nvn_mtl.m mtl_link_wait_vsync): 120 only while a 120 fps mode holds.
+// vi vsync rate (nvn_mtl.m mtl_link_wait_vsync): 90/120 while a 90/120 fps mode holds.
 // The launcher sets DM_VSYNC_HZ=120 with DM_PRESENT_HZ=120 for a 120 fps
 // mode (Android fpsModeEnv), and hle_sdk16.c already ticks the vsync
 // event at DM_VSYNC_HZ; mirror it here so the display-link wait counts
 // the same tick. Anything else is the console's 60.
 int nvn_vsync_hz(void) {
     const char *e = getenv("DM_VSYNC_HZ");
-    return e && atoi(e) == 120 ? 120 : 60;
+    if (!e || !*e) return 60;
+    char *fin = NULL; long v = strtol(e, &fin, 10);
+    /* 90 también (r22): el límite de 90 fps emite DM_VSYNC_HZ=90 y
+     * devolver 60 hacía que la espera del display link contara un
+     * tick distinto del evento vi, que sí va a 90 (hle_sdk16.c). */
+    return fin && *fin == '\0' && (v == 90 || v == 120) ? (int)v : 60;
 }
 // The mod hook's viewport adjust (hle_mod.c host table): thread-local, reset by the draw that reads it; the Metal draw does not read it yet.
 typedef struct { int on; float fx, fy, kx, ky; } dm_mod_vp_adjust_t;

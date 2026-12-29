@@ -23,14 +23,20 @@ void vka_pso_watch_learn(int on) __attribute__((weak));
 // out[0] the list (1 kept, 0 none, -1 not read yet), out[1] pipelines learned this run, out[2] made ahead at the next start on this driver, out[3] its records,
 // out[4] made ahead at this start of those the runs before used
 int pn_shaderwatch(int out[5]) {
+    if (!out) return 0;   // r33
     if (!vka_pso_watch) { out[0] = -1; out[1] = out[2] = out[3] = out[4] = 0; return 0; }
     vka_pso_watch(out);
+    /* r80: a corrupt answer (list state outside -1/0/1, negative counts,
+     * counts with no list read) reached the tab as fact. Not known. */
+    if ((out[0] != -1 && out[0] != 0 && out[0] != 1) || out[1] < 0 || out[2] < 0 || out[3] < 0 || out[4] < 0 || (out[0] == -1 && (out[1] || out[2] || out[3] || out[4]))) {
+        out[0] = -1; out[1] = out[2] = out[3] = out[4] = 0; return 0;
+    }
     return 1;
 }
 
 // Learning turned on or off while the game runs (the start reads PN_SHADERWATCH): 0 when this host cannot
 int pn_shaderwatch_learn(int on) {
-    if (!vka_pso_watch_learn) return 0;
+    if ((on != 0 && on != 1) || !vka_pso_watch_learn) return 0;   // r80: on=2 turned learning on
     vka_pso_watch_learn(on);
     return 1;
 }

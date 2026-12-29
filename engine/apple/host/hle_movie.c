@@ -96,7 +96,7 @@ typedef struct {
     int64_t last_out_pts; int has_out_pts;       // last emitted video picture's timestamp (NvxLite stamps empty EOS outputs with it)
     movie_vt_control vt;
     int avc_due;                                 // H.264: a picture that is next in presentation order waits for a free slot (md_pump); a released slot pumps again
-    vpx_codec_ctx_t vpx; int vpx_on, red_dec, red_img;
+    vpx_codec_ctx_t vpx; int vpx_on, red_dec, red_img, bad_size;   // bad_size: a key frame over the size cap was dropped; no packet of this stream reaches libvpx (r97)
     int vpx_cs, vpx_full;   // the colour matrix (vpx_color_space_t) and range of the last VP8 / VP9 picture, for md_format
     uint8_t *bgra; size_t bgra_cap;              // native-texture mode: the picture with red and blue swapped, for a BGRA8 / BGRX8 client texture (md_out_tex)
     // Vorbis: the identification and setup headers from Configure's MediaData ("csd-0", "csd-1", as with Android's MediaCodec), the decoder (opened at the first packet), channels / rate, Ogg page sequence
@@ -376,14 +376,31 @@ static void *md_g_nvn_sync(const void *buf) {
 // On 32-bit ARM, movie::Decoder is 8 bytes ({ uint32_t vtable; uint32_t impl; }), so store host mdec_t* in a small table.
 #define MD32_TAG 0x5D000000u
 #define MD32_MAX 32
+/* Tope de decoders vivos en las dos arquitecturas: en 32-bit lo
+ * imponía la tabla, en 64-bit no había ninguno y cada decoder son
+ * 2 hilos + 4-10 buffers de entrada de 4 MiB; construirlos sin
+ * destruir acababa en el die() de pthread_create de abajo. */
+#define MD_MAX 32
+static _Atomic int g_md_n;
+static void md_free(void *self);
 static mdec_t *g_md32[MD32_MAX];
 static pthread_mutex_t g_md32_mu = PTHREAD_MUTEX_INITIALIZER;
-static uint32_t md32_put(mdec_t *d) {
+/* Reserva antes de construir: con la tabla llena el constructor
+ * dejaba el impl a NULL (métodos = fallo SDK) en vez de die() con
+ * los hilos ya creados. El placeholder no es un decoder: md_of lo
+ * trata como ausente. */
+#define MD32_RESERVED ((mdec_t *)(uintptr_t)1)
+static uint32_t md32_reserve(void) {
     pthread_mutex_lock(&g_md32_mu);
-    for (uint32_t i = 0; i < MD32_MAX; i++) if (!g_md32[i]) { g_md32[i] = d; pthread_mutex_unlock(&g_md32_mu); return MD32_TAG | (i + 1u); }
+    for (uint32_t i = 0; i < MD32_MAX; i++) if (!g_md32[i]) { g_md32[i] = MD32_RESERVED; pthread_mutex_unlock(&g_md32_mu); return MD32_TAG | (i + 1u); }
     pthread_mutex_unlock(&g_md32_mu);
-    die("movie: too many concurrent 32-bit decoders");
     return 0;
+}
+static void md32_set(uint32_t tok, mdec_t *d) {
+    uint32_t i = (tok & 0x00FFFFFFu) - 1u;
+    pthread_mutex_lock(&g_md32_mu);
+    if (i < MD32_MAX) g_md32[i] = d;
+    pthread_mutex_unlock(&g_md32_mu);
 }
 static mdec_t *md_of(void *self) {
     if (!self) return NULL;
@@ -393,7 +410,8 @@ static mdec_t *md_of(void *self) {
     uint32_t tok = (uint32_t)(w0 >> 32);
     if ((tok & 0xFF000000u) != MD32_TAG) return NULL;
     uint32_t i = (tok & 0x00FFFFFFu) - 1u;
-    return i < MD32_MAX ? g_md32[i] : NULL;
+    mdec_t *d = i < MD32_MAX ? g_md32[i] : NULL;
+    return d == MD32_RESERVED ? NULL : d;
 }
 static void md_clear_self(void *self) {
     if (!self) return;
@@ -527,7 +545,7 @@ static void md_defer_body(void *arg) {
     }
 }
 // log the first 12 calls one by one, then every 2^k-th (DM_MOVIE_TRACE=1: every call, with the calling thread and the decoder: Unity drives a movie's audio and video decoders from one thread)
-static int md_trace_all(void) { static int on = -1; if (on < 0) on = getenv("DM_MOVIE_TRACE") != NULL; return on; }
+static int md_trace_all(void) { static int on = -1; if (on < 0) { const char *e = getenv("DM_MOVIE_TRACE"); on = e && *e && strcmp(e, "0"); } return on; }   /* r21: =0 apaga */
 #define MD_TRACE(d, slot, fmt, ...) do { unsigned long n_ = ++(d)->ncall[slot]; if (md_trace_all()) LOG("[movie] [%p] [%p] " fmt, (void *)pthread_self(), (void *)(d), ##__VA_ARGS__); \
                                          else if (n_ <= 12 || !(n_ & (n_ - 1))) LOG("[movie] " fmt, ##__VA_ARGS__); } while (0)
 
@@ -556,8 +574,10 @@ static int vp8_size(const uint8_t *p, int n, int *w, int *h) {
     if (!x || !y) return 0;
     *w = x; *h = y; return 1;
 }
+/* r97: el tope por eje (8192) dejaba 8192x8192: 256 MB por slot RGBA y 16 slots. Y la cabecera VP8/VP9 ni eso respetaba (hasta 16383/65536 por eje) al fijar d->w/d->h. Tope de píxeles: 4096x4096, de sobra para el 4K de NVDEC. */
+static int md_size_ok(int w, int h) { return w > 0 && h > 0 && w <= 8192 && h <= 8192 && (int64_t)w * h <= 4096LL * 4096; }
 static void md_dims(const mdec_t *d, int *w, int *h, int *stride, int *slice) {
-    *w = d->w > 0 ? d->w : 1920; *h = d->h > 0 ? d->h : 1080;
+    *w = d->w > 0 && d->w <= 8192 ? d->w : 1920; *h = d->h > 0 && d->h <= 8192 ? d->h : 1080;   /* defensa en profundidad */
     *stride = *w; *slice = *h;
 }
 
@@ -633,8 +653,13 @@ static int md_vpx(mdec_t *d, const uint8_t *p, int n, int slot) {
 // The demuxer hands over raw Vorbis packets (WebM blocks); stb_vorbis reads Ogg pages, so each packet goes in as one page of its own: the three headers first
 // (identification and setup from Configure, a comment header made up here: stb_vorbis only checks its type), then one page per audio packet. The page CRC is filled in:
 // stb_vorbis checks it while resynchronising after an error
+static uint32_t ogg_crc_t[256];
+static void ogg_crc_init(void) { for (uint32_t i = 0; i < 256; i++) { uint32_t r = i << 24; for (int k = 0; k < 8; k++) r = r & 0x80000000u ? r << 1 ^ 0x04c11db7u : r << 1; ogg_crc_t[i] = r; } }
 static uint32_t ogg_crc(const uint8_t *p, size_t n) {
-    static uint32_t t[256]; if (!t[1]) for (uint32_t i = 0; i < 256; i++) { uint32_t r = i << 24; for (int k = 0; k < 8; k++) r = r & 0x80000000u ? r << 1 ^ 0x04c11db7u : r << 1; t[i] = r; }
+    /* Tabla estática sin sincronizar: dos decodificadores a la vez
+     * la primera vez la escribían/leían a medias. */
+    static pthread_once_t once = PTHREAD_ONCE_INIT; pthread_once(&once, ogg_crc_init);
+    uint32_t *t = ogg_crc_t;
     uint32_t c = 0; for (size_t i = 0; i < n; i++) c = c << 8 ^ t[(c >> 24 ^ p[i]) & 0xff]; return c;
 }
 static size_t ogg_page(mdec_t *d, uint8_t *out, const uint8_t *pkt, int n, int bos) {   // out needs n + 27 + 255 bytes; n < 65025
@@ -650,6 +675,12 @@ static size_t ogg_page(mdec_t *d, uint8_t *out, const uint8_t *pkt, int n, int b
 }
 static int md_vorbis_open(mdec_t *d) {
     if (!d->vhdr[0] || !d->vhdr[1]) { if (!d->red_vb++) LOG("[RED] movie: the Vorbis decoder got no headers (csd-0 / csd-1), outputting silence"); return 0; }
+    /* ogg_page exige n<65025 (seg<=255): una cabecera mayor truncaba
+     * h[26] y escribía la tabla de segmentos fuera del buffer. */
+    if (d->vhdr_n[0] <= 0 || d->vhdr_n[0] >= 65025 || d->vhdr_n[1] <= 0 || d->vhdr_n[1] >= 65025) {
+        if (!d->red_vb++) LOG("[RED] movie: Vorbis headers of %d + %d bytes do not fit an Ogg page, outputting silence", d->vhdr_n[0], d->vhdr_n[1]);
+        return 0;
+    }
     static const uint8_t comment[] = {3, 'v', 'o', 'r', 'b', 'i', 's', 0, 0, 0, 0, 0, 0, 0, 0, 1};
     size_t cap = (size_t)d->vhdr_n[0] + d->vhdr_n[1] + sizeof comment + 3 * (27 + 255); uint8_t *buf = malloc(cap); if (!buf) return 0;
     d->ogg_seq = 0; d->ogg_gran = 0;
@@ -933,8 +964,14 @@ static void md_pump(mdec_t *d) {
 
 HLE_FORCE("_ZN5movie7DecoderC1ENS_11DecoderTypeENS_19DecoderOutputFormatENS_11DecoderModeEi", "movie decoder: host implementation (no NVIDIA hardware decoder; VP8 / VP9 with libvpx, AVC with VideoToolbox)",
           void, h_movie_Decoder, void *self, int type, int fmt, int mode, int prio) {
+    if (!self) return;
     static void *vt; if (!vt) { uint8_t *t = guest_sym("_ZTVN5movie7DecoderE"); if (!t) die("movie: missing the vtable of movie::Decoder"); vt = t + (g_is_arm32 ? 0x08 : 0x10); }
     md_syms();
+    /* Reconstruir sobre un Decoder vivo sin destruirlo fugaba el
+     * impl anterior (hilos y buffers) y en 32-bit consumía un slot
+     * por vez. Solo si la vtable es la nuestra: memoria fresca del
+     * guest no se interpreta como decoder. */
+    if ((g_is_arm32 ? ((uint32_t *)self)[0] == arm32_addr(vt) : ((void **)self)[0] == vt) && md_of(self)) md_free(self);
     if (g_is_arm32) { ((uint32_t *)self)[0] = arm32_addr(vt); ((uint32_t *)self)[1] = 0; }
     else { ((void **)self)[0] = vt; ((void **)self)[1] = NULL; }
     // Only video (AVC / VP8 / VP9 = 1..3): NV12 output (Engage's Unity, CPU buffers), or RGBA output into the client's NVN texture (mode 2: Metroid Dread's VP9, Monster Hunter Rise's AVC);
@@ -942,7 +979,21 @@ HLE_FORCE("_ZN5movie7DecoderC1ENS_11DecoderTypeENS_19DecoderOutputFormatENS_11De
     // Audio: Vorbis to PCM16 (Link's Awakening's movies carry a Vorbis track; without a decoder the SDK's player plays them silent), AAC to PCM16 with AudioToolbox (Monster Hunter Rise)
     int audio = (type == MD_TYPE_VORBIS || type == MD_TYPE_AAC) && fmt == MD_FMT_PCM16;
     if (!audio && (type < 1 || type > 3 || (fmt != MD_FMT_NV12 && !(fmt == MD_FMT_ABGR && mode == MD_MODE_TEX)))) { LOG("[RED] movie: decoder type %d output %d mode %d not supported by the host, every method returns failure", type, fmt, mode); return; }
+    if (atomic_fetch_add_explicit(&g_md_n, 1, memory_order_acq_rel) >= MD_MAX) {
+        atomic_fetch_sub_explicit(&g_md_n, 1, memory_order_acq_rel);
+        LOG("[RED] movie: too many concurrent decoders (%d), this one returns failure", MD_MAX); return;
+    }
+    uint32_t md32_tok = 0;
+    if (g_is_arm32 && !(md32_tok = md32_reserve())) {
+        atomic_fetch_sub_explicit(&g_md_n, 1, memory_order_acq_rel);
+        LOG("[RED] movie: too many concurrent 32-bit decoders, this one returns failure"); return;
+    }
     mdec_t *d = calloc(1, sizeof *d);
+    if (!d) {
+        if (md32_tok) md32_set(md32_tok, NULL);
+        atomic_fetch_sub_explicit(&g_md_n, 1, memory_order_acq_rel);
+        LOG("[RED] movie: decoder allocation failed, this one returns failure"); return;
+    }
     pthread_mutex_init(&d->mu, NULL); pthread_mutex_init(&d->dmu, NULL); pthread_mutex_init(&d->wmu, NULL); pthread_cond_init(&d->wcv, NULL);
     d->type = type; d->fmt = fmt; d->mode = mode;
     if (type == MD_TYPE_AAC) {
@@ -972,13 +1023,31 @@ HLE_FORCE("_ZN5movie7DecoderC1ENS_11DecoderTypeENS_19DecoderOutputFormatENS_11De
     d->nout = !audio ? MD_NOUT_VIDEO : type == MD_TYPE_AAC ? MD_NOUT_AAC : MD_NOUT;
     if (!audio && mode == MD_MODE_CPU) d->nout_cli = MD_NOUT_VIDEO_CPU;
     d->ninfree = md_input_count(d);
-    for (int i = 0; i < d->ninfree; i++) { d->in[i] = md_alloc_in(); d->infree[i] = i; }
+    int in_ok = 1;
+    for (int i = 0; i < d->ninfree; i++) { d->in[i] = md_alloc_in(); d->infree[i] = i; if (!d->in[i]) in_ok = 0; }
     pthread_mutex_init(&d->pkm, NULL); pthread_cond_init(&d->pkc, NULL);
-    if (!audio) { if (pthread_create(&d->pk, NULL, md_pump_thread, d)) die("movie: failed to create the decoder's thread"); d->pk_on = 1; }
-    pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a, 1 << 20);
-    if (pthread_create(&d->wk, &a, md_worker, d)) die("movie: failed to create the decoder thread");
-    pthread_attr_destroy(&a);
-    if (g_is_arm32) ((uint32_t *)self)[1] = md32_put(d);
+    /* Sin memoria de entrada o sin hilos no se mata el proceso: el
+     * impl queda a NULL y los métodos devuelven el fallo del SDK,
+     * como con un tipo no soportado o la tabla de 32-bit llena. */
+    int th_ok = in_ok;
+    if (th_ok && !audio) { if (pthread_create(&d->pk, NULL, md_pump_thread, d)) th_ok = 0; else d->pk_on = 1; }
+    if (th_ok) {
+        pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a, 1 << 20);
+        if (pthread_create(&d->wk, &a, md_worker, d)) th_ok = 0;
+        pthread_attr_destroy(&a);
+    }
+    if (!th_ok) {
+        LOG("[RED] movie: decoder setup failed (input buffers or threads), this one returns failure");
+        if (d->pk_on) { pthread_mutex_lock(&d->pkm); d->pk_quit = 1; pthread_cond_signal(&d->pkc); pthread_mutex_unlock(&d->pkm); pthread_join(d->pk, NULL); }
+        for (int i = 0; i < md_input_count(d); i++) md_free_in(d->in[i]);
+        pthread_mutex_destroy(&d->pkm); pthread_cond_destroy(&d->pkc);
+        pthread_mutex_destroy(&d->mu); pthread_mutex_destroy(&d->dmu); pthread_mutex_destroy(&d->wmu); pthread_cond_destroy(&d->wcv);
+        free(d);
+        if (md32_tok) md32_set(md32_tok, NULL);
+        atomic_fetch_sub_explicit(&g_md_n, 1, memory_order_acq_rel);
+        return;
+    }
+    if (g_is_arm32) { ((uint32_t *)self)[1] = md32_tok; md32_set(md32_tok, d); }
     else ((void **)self)[1] = d;
     LOG("[movie] decoder %p: type %d output %d mode %d priority %d", (void *)self, type, fmt, mode, prio);
 }
@@ -1004,6 +1073,7 @@ HLE_FORCE("_ZN5movie7DecoderC2ENS_11DecoderTypeENS_19DecoderOutputFormatE", "mov
           void *self, int type, int fmt) { h_movie_Decoder3(self, type, fmt); }
 static void md_free(void *self) {
     mdec_t *d = md_of(self); if (!d) return;
+    atomic_fetch_sub_explicit(&g_md_n, 1, memory_order_acq_rel);
     movie_vt_cancel(&d->vt);
     // The pump thread first, before its pending signals are dropped, the decoder thread is told to quit and any buffer is freed: a pump still running queues signals for
     // this decoder (md_defer_at), and one queued after the drop would reach the deferred thread after free(d)
@@ -1040,12 +1110,12 @@ HLE_FORCE("_ZN5movie7Decoder9ConfigureEPNS_9MediaDataE", "movie decoder configur
     if (MD_AUDIO(d)) {   // codec-specific data as Android's MediaCodec takes it: Vorbis csd-0 = identification header, csd-1 = setup header; AAC csd-0 = AudioSpecificConfig
         if (md) { for (int k = 0; k < 2; k++) { free(d->vhdr[k]); d->vhdr[k] = NULL; d->vhdr_n[k] = 0; } d->aac_out_rate = 0; }
         for (int k = 0; k < 2 && md; k++) { void *b = NULL; char key[8]; snprintf(key, sizeof key, "csd-%d", k);
-            if (md_g_find_buf(md, key, &b) && b && md_g_data(b) && md_g_size(b)) { size_t n = md_g_size(b); d->vhdr[k] = malloc(n); if (d->vhdr[k]) { memcpy(d->vhdr[k], md_g_data(b), n); d->vhdr_n[k] = (int)n; } } }
+            if (md_g_find_buf(md, key, &b) && b && md_g_data(b) && md_g_size(b)) { size_t n = md_g_size(b); if (n <= (1u << 20)) { d->vhdr[k] = malloc(n); if (d->vhdr[k]) { memcpy(d->vhdr[k], md_g_data(b), n); d->vhdr_n[k] = (int)n; } } }   /* (int)n de un size_t guest envolvía a negativo */ }
         void *eb = NULL; const uint8_t *asc = NULL; int an = 0;   // AAC without csd-0: the configuration from "esds" (Pikmin 3 Deluxe passes its demuxer's format, which has only that)
         if (d->type == MD_TYPE_AAC && md && !d->vhdr_n[0] && md_g_find_buf(md, "esds", &eb) && eb && md_g_data(eb) && md_g_size(eb)
-            && (an = esds_asc(md_g_data(eb), md_g_size(eb), &asc)) > 0) { d->vhdr[0] = malloc((size_t)an); memcpy(d->vhdr[0], asc, (size_t)an); d->vhdr_n[0] = an; }
+            && (an = esds_asc(md_g_data(eb), md_g_size(eb), &asc)) > 0) { d->vhdr[0] = malloc((size_t)an); if (d->vhdr[0]) { memcpy(d->vhdr[0], asc, (size_t)an); d->vhdr_n[0] = an; } }
         int ch = 0, rate = 0; if (md) { md_g_find_i32(md, "channel-count", &ch); md_g_find_i32(md, "sample-rate", &rate); }
-        if (ch > 0) d->ch = ch; if (rate > 0) d->rate = rate;
+        if (ch > 0 && ch <= 8) d->ch = ch; if (rate >= 8000 && rate <= 192000) d->rate = rate;   /* sin cota: 2*ch y tamaños de buffer desbordaban */
         MD_TRACE(d, 0, "Configure (%s): %d channels %d Hz, headers %d + %d bytes%s", d->type == MD_TYPE_AAC ? "AAC" : "Vorbis", ch, rate, d->vhdr_n[0], d->vhdr_n[1], an > 0 ? " (from esds)" : "");
         return 0;
     }
@@ -1057,7 +1127,10 @@ HLE_FORCE("_ZN5movie7Decoder9ConfigureEPNS_9MediaDataE", "movie decoder configur
     }
     int w = 0, h = 0, fps = 0; if (md) { md_g_find_i32(md, "width", &w); md_g_find_i32(md, "height", &h); md_g_find_i32(md, "frame-rate", &fps); }
     dm_host_mutex_lock(&d->mu);
-    if (w > 0 && h > 0 && !d->fmt_sent) { d->w = w; d->h = h; }
+    /* Sin cota: stride*slice en int desbordaba y GetOut copiaba need bytes
+     * al buffer guest (con out_align ni la capacidad se comprobaba). */
+    if (md_size_ok(w, h) && !d->fmt_sent) { d->w = w; d->h = h; }
+    else if ((w > 8192 || h > 8192 || (int64_t)w * h > 4096LL * 4096) && w > 0 && h > 0 && !d->red_img++) LOG("[RED] movie: Configure size %dx%d over the size cap, ignored", w, h);
     d->fps = fps > 0 ? fps : 0;
     pthread_mutex_unlock(&d->mu);
     MD_TRACE(d, 0, "Configure: MediaData width %d height %d fps %d", w, h, fps);
@@ -1106,7 +1179,7 @@ static void md_reset(mdec_t *d, int close) {
     uint64_t now = now_ns();
     d->ninfree = md_input_count(d);
     for (int i = 0; i < d->ninfree; i++) { d->infree[i] = i; d->instale[i] = d->inown[i] ? now : 0; d->inown[i] = 0; }
-    d->noutq = 0; d->npend = 0; d->avc_drain = 0; d->avc_due = 0; d->in_eos = 0; d->hold_n = 0; d->vb_prev = 0; d->ncli = 0;
+    d->noutq = 0; d->npend = 0; d->avc_drain = 0; d->avc_due = 0; d->in_eos = 0; d->hold_n = 0; d->vb_prev = 0; d->ncli = 0; d->bad_size = 0;
     d->last_out_pts = 0; d->has_out_pts = 0;
     for (int i = 0; i < d->nout_cli; i++) { d->cli_slot[i] = 0; if (close) d->cli_last[i] = 0; }
     // a flush keeps each slot's last picture: the same game reads an output it acquired before the flush right after it (a black frame in the loop otherwise)
@@ -1178,6 +1251,7 @@ HLE_FORCE("_ZN5movie7Decoder24SendInputBufferForDecodeEiiilj", "movie decoder: s
     int nin = md_input_count(d);
     if (i < 0 || i >= nin || off < 0 || size < 0 || (uint32_t)off + (uint32_t)size > MD_INCAP) return 0x100b;
     dm_host_mutex_lock(&d->mu);
+    if (d->bad_size) { pthread_mutex_unlock(&d->mu); return 0x100b; }   // r97: the rest of an over-cap stream is not decoded either
     for (int k = 0; k < d->npend; k++) if (d->pend[k].in == i) { pthread_mutex_unlock(&d->mu); if (!d->red_dec++) LOG("[RED] movie: input index %d sent twice, the second packet is dropped (first case)", i); return 0x100b; }
     // ACodec::BaseState::onInputBufferFilled takes ownership of a client buffer but keeps it once mPortEOS[input] is set; MediaCodec's queueInputBuffer still succeeds.
     // Inputs already acquired before EOS can arrive afterwards, with or without the flag. Tied Together's Unity player submits all four held indices as EOS: decoding
@@ -1201,8 +1275,17 @@ HLE_FORCE("_ZN5movie7Decoder24SendInputBufferForDecodeEiiilj", "movie decoder: s
     }
     d->inown[i] = d->instale[i] = 0;
     int fmt_now = 0;
-    if (d->type == MD_TYPE_VP9 && !d->w && size > 0 && vp9_size(d->in[i] + off, size, &d->w, &d->h)) LOG("[movie] VP9 key frame: %d×%d", d->w, d->h);
-    if (d->type == MD_TYPE_VP8 && !d->w && size > 0 && vp8_size(d->in[i] + off, size, &d->w, &d->h)) LOG("[movie] VP8 key frame: %d×%d", d->w, d->h);
+    if (!d->w && size > 0 && (d->type == MD_TYPE_VP9 || d->type == MD_TYPE_VP8)) {
+        int hw = 0, hh = 0;
+        if ((d->type == MD_TYPE_VP9 ? vp9_size(d->in[i] + off, size, &hw, &hh) : vp8_size(d->in[i] + off, size, &hw, &hh))) {
+            /* r97: sin cota, la cabecera fijaba el tamaño de salida y libvpx asignaba el frame entero. Fuera de cota el paquete se rechaza, como haría NVDEC. */
+            if (!md_size_ok(hw, hh)) {
+                if (!d->red_img++) LOG("[RED] movie: %s key frame %dx%d over the size cap, packet dropped", d->type == MD_TYPE_VP9 ? "VP9" : "VP8", hw, hh);
+                d->bad_size = 1; d->inown[i] = 1; pthread_mutex_unlock(&d->mu); return 0x100b;
+            }
+            d->w = hw; d->h = hh; LOG("[movie] %s key frame: %d×%d", d->type == MD_TYPE_VP9 ? "VP9" : "VP8", hw, hh);
+        }
+    }
     if (!d->fmt_sent) { d->fmt_sent = 1; fmt_now = 1; if (!d->w && !MD_AUDIO(d)) { d->w = 1920; d->h = 1080; } }   // the size is fixed from here on (slots are allocated by it)
     d->pend[d->npend].in = i; d->pend[d->npend].off = off; d->pend[d->npend].size = size; d->pend[d->npend].pts = pts; d->pend[d->npend].flags = flags; d->npend++;
     if (flags & 4) d->in_eos = 1;   // commit only an accepted EOS: no more input until Flush / Stop

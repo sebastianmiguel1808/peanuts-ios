@@ -29,11 +29,11 @@ static void close_session(mavc *a) {
     if (a->vs) { VTDecompressionSessionWaitForAsynchronousFrames(a->vs); VTDecompressionSessionInvalidate(a->vs); CFRelease(a->vs); a->vs = NULL; }
     if (a->fd) { CFRelease(a->fd); a->fd = NULL; }
 }
-void mavc_drop(mavc *a) { for (int i = 0; i < a->nq; i++) CVPixelBufferRelease(a->q[i].pb); a->nq = 0; a->sequence = 0; a->saw_picture = 0; movie_vt_clear(&a->history); }
+void mavc_drop(mavc *a) { if (!a) return; int n = a->nq < 0 ? 0 : a->nq > QMAX ? QMAX : a->nq; for (int i = 0; i < n; i++) if (a->q[i].pb) CVPixelBufferRelease(a->q[i].pb); a->nq = 0; a->sequence = 0; a->saw_picture = 0; movie_vt_clear(&a->history); }
 void mavc_free(mavc *a) { if (!a) return; close_session(a); mavc_drop(a); free(a->au); free(a); }
-int mavc_queued(const mavc *a) { return a->nq; }
+int mavc_queued(const mavc *a) { return a ? a->nq : 0; }
 // Peanuts iOS (tanda 27): a picture would come out of mavc_take without flush (the Apple hle_movie.c pump asks before taking one without a packet); the same condition mavc_take itself uses
-int mavc_ready(const mavc *a) { return a->nq && (a->nq > a->depth || a->q[0].sequence != a->sequence); }
+int mavc_ready(const mavc *a) { return a && a->nq > 0 && a->nq <= QMAX && (a->nq > a->depth || a->q[0].sequence != a->sequence); }
 int mavc_colour(const mavc *a, int *bt709, int *full) { return a && a->nsps && h264_sps_colour(a->sps, (size_t)a->nsps, bt709, full); }   // hle_movie.c's nv12-colorspace (movie_vui.h)
 
 // Read only the SPS prefix through pic_order_cnt_type (H.264 7.4.2.1.1, 8.2.1.3).
@@ -88,7 +88,8 @@ static int avc_reorder_depth(const uint8_t *nal, size_t n) {
 }
 
 static void keep_ps(mavc *a, const uint8_t *nal, size_t n) {   // a parameter set NAL unit (without start code)
-    int t = nal[0] & 31; uint8_t *dst = t == 7 ? a->sps : a->pps; int *dn = t == 7 ? &a->nsps : &a->npps;
+    if (!a || !nal || !n) return;
+    int t = nal[0] & 31; if (t != 7 && t != 8) return; uint8_t *dst = t == 7 ? a->sps : a->pps; int *dn = t == 7 ? &a->nsps : &a->npps;
     if (n > sizeof a->sps) { if (!a->red++) LOG("[RED] movie: AVC parameter set of %zu bytes, too long", n); return; }
     if ((size_t)*dn == n && !memcmp(dst, nal, n)) return;
     memcpy(dst, nal, n); *dn = (int)n; a->dirty = 1;
@@ -98,6 +99,7 @@ static void keep_ps(mavc *a, const uint8_t *nal, size_t n) {   // a parameter se
 // start code, trailing_zero_8bits) are not part of the unit
 static size_t next_sc(const uint8_t *p, size_t n, size_t i) { for (; i + 3 <= n; i++) if (!p[i] && !p[i + 1] && p[i + 2] == 1) return i; return n; }
 static void each_nal(const uint8_t *p, size_t n, void (*fn)(void *, const uint8_t *, size_t), void *ctx) {
+    if (!p || !fn) return;
     size_t s = next_sc(p, n, 0);
     if (s < n && s <= 1) {
         while (s < n) {
@@ -112,11 +114,12 @@ static void each_nal(const uint8_t *p, size_t n, void (*fn)(void *, const uint8_
         fn(ctx, p + i, len); i += len;
     }
 }
-static void ps_only(void *ctx, const uint8_t *nal, size_t n) { int t = nal[0] & 31; if (t == 7 || t == 8) keep_ps(ctx, nal, n); }
-void mavc_param_sets(mavc *a, const uint8_t *p, size_t n) { each_nal(p, n, ps_only, a); }
+static void ps_only(void *ctx, const uint8_t *nal, size_t n) { if (!nal || !n) return; int t = nal[0] & 31; if (t == 7 || t == 8) keep_ps(ctx, nal, n); }
+void mavc_param_sets(mavc *a, const uint8_t *p, size_t n) { if (a) each_nal(p, n, ps_only, a); }
 // AVCDecoderConfigurationRecord: version, profile, compatibility, level, NAL length size - 1, SPS count (low 5 bits) and 16-bit-length SPS, PPS count and 16-bit-length PPS
 void mavc_avcc(mavc *a, const uint8_t *p, size_t n) {
-    if (n < 7 || p[0] != 1) { if (!a->red++) LOG("[RED] movie: unrecognized avcC record (%zu bytes, version %d)", n, n ? p[0] : -1); return; }
+    if (!a) return;
+    if (!p || n < 7 || p[0] != 1) { if (!a->red++) LOG("[RED] movie: unrecognized avcC record (%zu bytes, version %d)", n, p && n ? p[0] : -1); return; }
     size_t i = 5;
     for (int set = 0; set < 2 && i < n; set++) {
         int cnt = set ? p[i] : p[i] & 31; i++;
@@ -125,11 +128,13 @@ void mavc_avcc(mavc *a, const uint8_t *p, size_t n) {
 }
 
 static void on_frame(void *ref, void *src, OSStatus st, VTDecodeInfoFlags fl, CVImageBufferRef img, CMTime pts, CMTime dur) {
-    (void)fl; (void)dur; mavc *a = ref;
+    (void)fl; (void)dur; mavc *a = ref; if (!a) return;
     if (st) { a->history.status = st; if (!a->red++) LOG("[RED] movie: AVC decode error (VideoToolbox %d, first case)", (int)st); return; }
     if (a->history.replaying || !img) return;   // replay only rebuilds reference state; its pictures were already queued once
-    if (a->nq == QMAX) { if (!a->red++) LOG("[RED] movie: AVC reorder queue full, dropping the oldest frame"); CVPixelBufferRelease(a->q[0].pb); memmove(a->q, a->q + 1, --a->nq * sizeof a->q[0]); }
-    int64_t t = pts.timescale ? pts.value * 1000000 / pts.timescale : 0;
+    if (a->nq < 0) a->nq = 0;
+    if (a->nq >= QMAX) { if (!a->red++) LOG("[RED] movie: AVC reorder queue full, dropping the oldest frame"); if (a->q[0].pb) CVPixelBufferRelease(a->q[0].pb); memmove(a->q, a->q + 1, (size_t)(QMAX - 1) * sizeof a->q[0]); a->nq = QMAX - 1; }
+    __int128 us = pts.timescale > 0 ? (__int128)pts.value * 1000000 / pts.timescale : 0;   /* r100: a negative timescale (invalid CMTime) divided as-is and queued the frame at a negative pts */
+    int64_t t = us > INT64_MAX ? INT64_MAX : us < INT64_MIN ? INT64_MIN : (int64_t)us;
     uint64_t sequence = src ? (uint64_t)(uintptr_t)src - 1 : a->sequence;
     int k = a->nq;
     while (k > 0 && (a->q[k - 1].sequence > sequence ||
@@ -144,8 +149,10 @@ static int open_session(mavc *a) {
     if (st) { if (!a->red++) LOG("[RED] movie: AVC parameter sets give no format description (%d), outputting black frames", (int)st); return 0; }
     int32_t pf = a->rgba ? kCVPixelFormatType_32BGRA : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;   // NV12, video range: what the SDK's decoder hands out; BGRA (converted by VideoToolbox with the stream's colour matrix) for RGBA output
     CFNumberRef n = CFNumberCreate(NULL, kCFNumberSInt32Type, &pf);
+    if (!n) { if (!a->red++) LOG("[RED] movie: AVC session attributes cannot be made, outputting black frames"); return 0; }   // r90: un NULL en el diccionario / CFRelease(NULL) crashea
     const void *k[] = {kCVPixelBufferPixelFormatTypeKey}, *v[] = {n};
     CFDictionaryRef attrs = CFDictionaryCreate(NULL, k, v, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks); CFRelease(n);
+    if (!attrs) { if (!a->red++) LOG("[RED] movie: AVC session attributes cannot be made, outputting black frames"); return 0; }   // r90
     VTDecompressionOutputCallbackRecord cb = {on_frame, a};
     st = movie_vt_create(&a->history, a->fd, attrs, &cb, &a->vs); CFRelease(attrs);   // waits out an inactive app / unavailable hardware decoder instead of failing the stream
     if (st == MOVIE_VT_CANCELLED) return -1;
@@ -156,12 +163,13 @@ static int open_session(mavc *a) {
 }
 typedef struct { mavc *a; size_t len; int idr, picture; } au_ctx;
 static void au_add(void *ctx, const uint8_t *nal, size_t n) {
-    au_ctx *c = ctx; mavc *a = c->a; int t = nal[0] & 31;
+    au_ctx *c = ctx; if (!c || !c->a || !nal || !n) return; mavc *a = c->a; int t = nal[0] & 31;
     if (t == 7 || t == 8) { keep_ps(a, nal, n); return; }
     if (t == 9 || t == 10 || t == 11) return;   // access unit delimiter, end of sequence, end of stream (no picture; a sample holding only one is rejected by VideoToolbox)
     if (t >= 1 && t <= 5) c->picture = 1;
     if (t == 5) c->idr = 1;
-    if (c->len + 4 + n > a->aucap) { a->aucap = (c->len + 4 + n) * 2; a->au = realloc(a->au, a->aucap); if (!a->au) die("movie: AVC buffer allocation failed"); }
+    if (n > (size_t)256 << 20 || c->len > ((size_t)256 << 20) - 4 - n) { if (!a->red++) LOG("[RED] movie: AVC access unit too large, dropped"); return; }
+    if (c->len + 4 + n > a->aucap) { size_t cap = (c->len + 4 + n) * 2; uint8_t *au = realloc(a->au, cap); if (!au) die("movie: AVC buffer allocation failed"); a->au = au; a->aucap = cap; }
     uint8_t *o = a->au + c->len; o[0] = (uint8_t)(n >> 24); o[1] = (uint8_t)(n >> 16); o[2] = (uint8_t)(n >> 8); o[3] = (uint8_t)n;
     memcpy(o + 4, nal, n); c->len += 4 + n;
 }
@@ -175,6 +183,7 @@ static void avc_picture_sequence(mavc *a, int idr) {
     a->saw_picture = 1;
 }
 int mavc_decode(mavc *a, const uint8_t *p, int n, int64_t pts_us) {
+    if (!a || !p || n <= 0) return 0;
     au_ctx c = {a, 0}; each_nal(p, (size_t)n, au_add, &c);
     if (!c.len) return 0;
     if (a->dirty || c.idr) { movie_vt_clear(&a->history); a->history.key = c.idr; }
@@ -202,11 +211,12 @@ int mavc_decode(mavc *a, const uint8_t *p, int n, int64_t pts_us) {
     if (st) { if (!a->red++) LOG("[RED] movie: AVC decode submission failed (%d, first case)", (int)st); return -1; }
     return 0;
 }
-void mavc_set_rgba(mavc *a) { if (!a->rgba) { a->rgba = 1; a->dirty = 1; } }
+void mavc_set_rgba(mavc *a) { if (a && !a->rgba) { a->rgba = 1; a->dirty = 1; } }
 // BGRA picture → RGBA rows of w pixels (stride w * 4); a smaller picture is padded with opaque black, a larger one cropped
 static void take_rgba(CVPixelBufferRef pb, uint8_t *dst, int w, int h) {
     int pw = (int)CVPixelBufferGetWidth(pb), ph = (int)CVPixelBufferGetHeight(pb), cw = pw < w ? pw : w, chh = ph < h ? ph : h;
     const uint8_t *src = CVPixelBufferGetBaseAddress(pb); size_t ss = CVPixelBufferGetBytesPerRow(pb);
+    if (!src) { for (size_t i = 0; i < (size_t)w * h; i++) ((uint32_t *)dst)[i] = 0xff000000u; return; }
     if (cw < w || chh < h) for (size_t i = 0; i < (size_t)w * h; i++) ((uint32_t *)dst)[i] = 0xff000000u;
     for (int r = 0; r < chh; r++) {
         const uint8_t *s = src + r * ss; uint8_t *o = dst + (size_t)r * w * 4; int x = 0;
@@ -215,13 +225,19 @@ static void take_rgba(CVPixelBufferRef pb, uint8_t *dst, int w, int h) {
     }
 }
 int mavc_take(mavc *a, int flush, uint8_t *dst, int w, int h, int64_t *pts_us) {
-    if (!a->nq || (!flush && a->nq <= a->depth && a->q[0].sequence == a->sequence)) return 0;
+    /* r100: each side was capped at 16384 but the area was not: a
+     * 16384x16384 take wrote 384 MiB of NV12 (1 GiB of RGBA) into a dst
+     * sized for the movie's own dimensions. 2^26 pixels is past any
+     * movie this host decodes (8K is 33 Mpx); past it, no frame. */
+    if (!a || !dst || w <= 0 || h <= 0 || w > 16384 || h > 16384 || (int64_t)w * h > (1 << 26)) return 0;
+    if (a->nq <= 0 || a->nq > QMAX || (!flush && a->nq <= a->depth && a->q[0].sequence == a->sequence)) return 0;
     CVPixelBufferRef pb = a->q[0].pb; if (pts_us) *pts_us = a->q[0].pts;
     memmove(a->q, a->q + 1, --a->nq * sizeof a->q[0]);
     CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
     if (a->rgba) { take_rgba(pb, dst, w, h); CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly); CVPixelBufferRelease(pb); return 1; }
     int pw = (int)CVPixelBufferGetWidthOfPlane(pb, 0), ph = (int)CVPixelBufferGetHeightOfPlane(pb, 0);
     const uint8_t *y = CVPixelBufferGetBaseAddressOfPlane(pb, 0), *uv = CVPixelBufferGetBaseAddressOfPlane(pb, 1);
+    if (!y || !uv) { memset(dst, 16, (size_t)w * h); memset(dst + (size_t)w * h, 128, (size_t)w * h / 2); CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly); CVPixelBufferRelease(pb); return 1; }
     size_t ys = CVPixelBufferGetBytesPerRowOfPlane(pb, 0), uvs = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
     int cw = pw < w ? pw : w, chh = ph < h ? ph : h;
     if (cw < w || chh < h) { memset(dst, 16, (size_t)w * h); memset(dst + (size_t)w * h, 128, (size_t)w * h / 2); }

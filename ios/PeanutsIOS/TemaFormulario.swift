@@ -34,10 +34,17 @@ struct TemaFormulario: ViewModifier {
             .listRowBackground(tema.tarjeta)
             .foregroundStyle(tema.texto)
             .tint(tema.acento)
+        // Clásico sigue el modo del sistema (colores
+        // dinámicos): forzar el esquema que esOscuro
+        // resolviera al nacer lo dejaba clavado en claro
+        // u oscuro al cambiar el sistema con la app
+        // abierta, contra el original (r57).
+        let esquema: ColorScheme? = tema.nombre == "Clásico"
+            ? nil : (tema.esOscuro ? .dark : .light)
         return base
-            .preferredColorScheme(tema.esOscuro ? .dark : .light)
+            .preferredColorScheme(esquema)
             .toolbarBackground(tema.fondo, for: .navigationBar, .tabBar)
-            .toolbarColorScheme(tema.esOscuro ? .dark : .light,
+            .toolbarColorScheme(esquema,
                                 for: .navigationBar, .tabBar)
     }
 }

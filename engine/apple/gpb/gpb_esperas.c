@@ -7,6 +7,11 @@
 #include <string.h>
 
 enum { ESP_MAX_COLAS = 16, ESP_GATE_LEARN = 2, ESP_TABLA = 256 };
+/* Backpressure: bytes de records traducidos retenidos en nodos
+ * aparcados. Pasado el tope, el siguiente envío fuerza lo aparcado
+ * (válvula ESP_FORZAR_PRESION, como present/timeout) antes de aparcar
+ * más: lo retenido queda acotado a tope + una sumisión. */
+#define ESP_MAX_APARCADO (128ull << 20)
 
 typedef struct esp_nodo {
     struct esp_nodo *next;
@@ -29,16 +34,51 @@ static esp_encolada g_enc[ESP_TABLA];
 static esp_gate_word g_gw[32];
 static int g_ngw, g_gw_next;
 static esp_mapa *g_mapa; static size_t g_nmapa, g_cmapa;
-static uint64_t g_ultimo_logico;
+static int g_mapa_perdido; static uint64_t g_mapa_perdido_fisico;   /* r83: ver mapa_pon */
+static _Atomic uint64_t g_ultimo_logico;   /* gpb_last_fence lo lee fuera de g_sub_mu (present) */
+static uint64_t g_aparcado_bytes;          /* retenido en nodos aparcados (cerrojo de sumisión) */
 static esp_stats g_stats;
+static uint64_t pieza_bytes(const esp_pieza *p) {
+    uint64_t usado = (uint64_t)p->n + (uint64_t)p->nsenales * sizeof *p->senales +
+                     (uint64_t)p->nsyncs * sizeof *p->syncs;
+    /* r20: manda lo retenido si el productor lo declara (capacidades) */
+    uint64_t retenido = (uint64_t)p->retenido;
+    return (retenido > usado ? retenido : usado) + sizeof(esp_nodo);
+}
 
+static void pieza_libera(esp_pieza *p);
 void esp_init(const esp_backend *backend, uint64_t park_ns) {
+    if (!backend) return;
+    /* Todo puntero salvo log se llama sin guarda: un backend incompleto
+     * saltaba a NULL en la primera espera. Sin encender, como sin init. */
+    if (!backend->reproducir || !backend->completado || !backend->ultimo_fisico ||
+        !backend->esperar_fisico || !backend->esperar_gl || !backend->ahora_ns ||
+        !backend->dormir_ns || !backend->lock || !backend->unlock) return;
+    if (g_on) {
+        /* Segunda sesión sin _exit (pendiente declarado en la pasada
+         * 80): sin reset, las colas/mapa/señales del título anterior
+         * seguían vivas y el nuevo heredaba esperas ajenas y fences
+         * lógicos que colisionaban con los suyos. Se suelta todo lo
+         * aparcado (sus records son de la sesión muerta) y se parte
+         * de cero. Cerrojo tomado por el llamante, como el resto. */
+        for (int i = 0; i < g_ncolas; i++) {
+            esp_nodo *nd = g_colas[i].head;
+            while (nd) { esp_nodo *nx = nd->next; pieza_libera(&nd->p); free(nd); nd = nx; }
+        }
+        memset(g_colas, 0, sizeof g_colas); g_ncolas = 0; g_aparcado_bytes = 0;
+        memset(g_enc, 0, sizeof g_enc);
+        memset(g_gw, 0, sizeof g_gw); g_ngw = 0; g_gw_next = 0;
+        free(g_mapa); g_mapa = NULL; g_nmapa = 0; g_cmapa = 0;
+        g_mapa_perdido = 0; g_mapa_perdido_fisico = 0;
+        atomic_store(&g_ultimo_logico, 0);
+        memset(&g_stats, 0, sizeof g_stats);
+    }
     B = *backend;
-    if (park_ns) g_park_ns = park_ns;
+    g_park_ns = park_ns ? park_ns : 200ull * 1000000ull;   /* 0 = default, not the previous session's park (esp_init reset above) */
     g_on = 1;
 }
 int esp_predicado(uint32_t actual, uint32_t mode, uint32_t valor) {
-    return mode == 0 ? actual == valor : (uint32_t)(actual - valor) < 0x80000000u;
+    return mode == 0 ? actual == valor : mode == 1 && (uint32_t)(actual - valor) < 0x80000000u;   /* r79 */
 }
 static void elog(const char *msg) { if (B.log) B.log(B.ctx, msg); }
 static uint32_t leer(const volatile uint32_t *w) {
@@ -46,25 +86,46 @@ static uint32_t leer(const volatile uint32_t *w) {
 }
 
 /* ---------- señales encoladas (qs_ev / nq_event_write) ---------- */
+/* Tumba de desalojo: una entrada desalojada no puede volverse NULL
+ * (rompería la cadena de sondeo de las claves que la cruzaban) ni
+ * reusarse en el sitio para otra palabra (esa palabra sondea desde
+ * su propio hash y puede no pasar por este hueco: la señal quedaba
+ * registrada donde nadie la buscaba, y duplicada al reinsertar).
+ * La tumba se cruza sondeando y se reusa solo si está en la cadena
+ * de la palabra nueva. */
+#define ENC_TUMBA ((volatile uint32_t *)(uintptr_t)-1)
 static esp_encolada *enc_buscar(const volatile uint32_t *w, int crear) {
     uint64_t x = ((uint64_t)(uintptr_t)w >> 2) * 0x9e3779b97f4a7c15ull;
     size_t i = (size_t)(x >> 40) & (ESP_TABLA - 1);
-    esp_encolada *libre = NULL;
+    esp_encolada *tumba = NULL;
     for (size_t k = 0; k < ESP_TABLA; k++) {
         esp_encolada *e = &g_enc[(i + k) & (ESP_TABLA - 1)];
         if (e->word == w) return e;
-        if (!e->word) { if (crear) { e->word = (volatile uint32_t *)w; return e; } return NULL; }
-        /* Candidata a desalojo: su señal ya aterrizó, la memoria manda. */
-        if (crear && !libre && e->fence <= B.completado(B.ctx)) libre = e;
+        if (e->word == ENC_TUMBA) { if (!tumba) tumba = e; continue; }
+        if (!e->word) {
+            if (!crear) return NULL;
+            esp_encolada *dst = tumba ? tumba : e;
+            dst->word = (volatile uint32_t *)w;
+            dst->value = 0; dst->fence = 0; dst->exact = 0;
+            return dst;
+        }
     }
-    if (crear && libre) {
-        /* La tabla nunca desalojaba: tras 256 palabras distintas en la
-         * vida del proceso, toda señal nueva quedaba sin registrar y
-         * cada espera aparcaba hasta el tope de 200 ms. Reusar una
-         * completada es seguro: decidir() solo mira las en vuelo. */
-        libre->word = (volatile uint32_t *)w;
-        libre->value = 0; libre->fence = 0; libre->exact = 0;
-        return libre;
+    if (crear && tumba) {
+        tumba->word = (volatile uint32_t *)w;
+        tumba->value = 0; tumba->fence = 0; tumba->exact = 0;
+        return tumba;
+    }
+    if (crear) {
+        /* Tabla llena: desalojar una completada dejándola tumba y
+         * reintentar; la nueva entra en su propia cadena. */
+        for (size_t k = 0; k < ESP_TABLA; k++) {
+            esp_encolada *e = &g_enc[k];
+            if (e->word && e->word != ENC_TUMBA &&
+                e->fence <= B.completado(B.ctx)) {
+                e->word = ENC_TUMBA; e->value = 0; e->fence = 0; e->exact = 0;
+                return enc_buscar(w, 1);
+            }
+        }
     }
     return NULL;   /* tabla llena y todo en vuelo: la espera aparcará, no pasará mal */
 }
@@ -72,7 +133,7 @@ static int enc_en_vuelo(const esp_encolada *e) {
     return e && e->fence > B.completado(B.ctx);
 }
 static void senal_reproducida(volatile uint32_t *word, uint32_t mode, uint32_t value, uint64_t fisico) {
-    if (!word || !fisico) return;
+    if (!word || !fisico || mode > 1) return;   /* r79 */
     for (int i = 0; i < g_ncolas; i++) {
         esp_nodo *h = g_colas[i].head;
         if (h && h->p.espera_kind == ESP_ESPERA_EVENTO && h->p.word == word) h->senalada = 1;
@@ -111,9 +172,29 @@ static void mapa_pon(uint64_t logico, uint64_t fisico) {
         if (g_mapa[i].logico == logico) { if (fisico > g_mapa[i].fisico) g_mapa[i].fisico = fisico; return; }
     if (g_nmapa == g_cmapa) {
         size_t c = g_cmapa ? g_cmapa * 2 : 256;
-        esp_mapa *m = realloc(g_mapa, c * sizeof *m);
-        if (!m) return;
-        g_mapa = m; g_cmapa = c;
+        esp_mapa *m = g_cmapa > SIZE_MAX / (2 * sizeof *g_mapa) ? NULL
+                      : realloc(g_mapa, c * sizeof *m);
+        if (m) { g_mapa = m; g_cmapa = c; }
+        else {
+            /* r83: sin memoria para crecer, primero se compactan los
+             * completados (la poda de abajo solo corría con >4096 y
+             * tras insertar). Si aun así no cabe, la entrada se pierde
+             * pero queda anotada: esp_esperar_logico daba por
+             * completado todo fence desconocido <= último lógico
+             * (pensando en la poda), y con la entrada perdida por OOM
+             * el juego leía datos que la GPU aún no había escrito.
+             * El físico perdido mayor cubre en la única cola a todo
+             * trabajo anterior. */
+            uint64_t done = B.completado(B.ctx); size_t k = 0;
+            for (size_t i = 0; i < g_nmapa; i++)
+                if (!g_mapa[i].fisico || g_mapa[i].fisico > done) g_mapa[k++] = g_mapa[i];
+            g_nmapa = k;
+            if (g_nmapa == g_cmapa) {
+                g_mapa_perdido = 1;
+                if (fisico > g_mapa_perdido_fisico) g_mapa_perdido_fisico = fisico;
+                return;
+            }
+        }
     }
     g_mapa[g_nmapa++] = (esp_mapa){logico, fisico};
     /* poda: los completados viejos ya no se esperan (SyncWait tardío de
@@ -147,14 +228,16 @@ static int decidir(const esp_pieza *p, uint64_t logico_propio) {
         if (esp_predicado(leer(p->word), p->mode, p->value)) return DEC_PASA;
         return gw_es_cpu(p->word) ? DEC_ESPERA_CPU : DEC_APARCA;
     }
+    if (p->espera_kind != ESP_ESPERA_SYNC) return DEC_APARCA;   /* r79 */
     /* ESP_ESPERA_SYNC: snapshot al enviar */
     if (!p->sync_fenced) return DEC_PASA;
+    if (p->sync_fenced > 3) return DEC_APARCA;   /* r79 */
     if (p->sync_fenced == 3) return DEC_ESPERA_GL;
     uint64_t f = p->sync_fence;
     if (!f || (logico_propio && f == logico_propio)) return DEC_PASA;   /* cercado en esta misma sumisión */
     uint64_t fisico;
     if (mapa_busca(f, &fisico)) return fisico ? DEC_PASA : DEC_APARCA;
-    if (f <= g_ultimo_logico) return DEC_APARCA;     /* reservado, aún sin reproducir */
+    if (f <= atomic_load(&g_ultimo_logico)) return DEC_APARCA;     /* reservado, aún sin reproducir */
     /* Fence desconocido (físico viejo/acquire): si ya se envió, el
      * orden de la cola lo cubre; si no, no es nuestro: pasa como antes */
     return DEC_PASA;
@@ -167,7 +250,10 @@ static void pieza_libera(esp_pieza *p) {
 }
 static void syncs_pon(esp_pieza *p, uint64_t logico) {
     for (unsigned i = 0; i < p->nsyncs; i++)
-        if (p->syncs[i]) { p->syncs[i]->fence = logico; p->syncs[i]->fenced = 1; }
+        if (p->syncs[i]) {   /* fence before kind, release: a SyncWait on another thread must not see kind 1 with the previous fence */
+            __atomic_store_n(&p->syncs[i]->fence, logico, __ATOMIC_RELAXED);
+            __atomic_store_n(&p->syncs[i]->fenced, 1, __ATOMIC_RELEASE);
+        }
 }
 /* Reproduce piezas[0..n) como una sumisión; anota señales y syncs. */
 static uint64_t reproducir_lote(uint64_t serial, int origin_ll,
@@ -182,14 +268,16 @@ static uint64_t reproducir_lote(uint64_t serial, int origin_ll,
         }
         fisico = nt ? B.reproducir(B.ctx, serial, origin_ll, trozos, nt)
                     : B.ultimo_fisico(B.ctx);
-        if (fisico) {
-            mapa_pon(logico, fisico);
-            for (unsigned k = i; k < j; k++) {
-                for (unsigned m = 0; m < piezas[k].nsenales; m++)
-                    senal_reproducida(piezas[k].senales[m].word, piezas[k].senales[m].mode,
-                                      piezas[k].senales[m].value, fisico);
-                syncs_pon(&piezas[k], logico);   /* mtl_exec escribió el físico */
-            }
+        /* Físico 0 (backend ausente o commit vacío): las piezas se
+         * liberaban sin anotar señales ni syncs y un sync guest quedaba
+         * sin cercar. Anotar igual con el último físico conocido. */
+        uint64_t f = fisico ? fisico : B.ultimo_fisico(B.ctx);
+        if (f) mapa_pon(logico, f);
+        for (unsigned k = i; k < j; k++) {
+            for (unsigned m = 0; m < piezas[k].nsenales; m++)
+                senal_reproducida(piezas[k].senales[m].word, piezas[k].senales[m].mode,
+                                  piezas[k].senales[m].value, f ? f : 1);
+            syncs_pon(&piezas[k], logico);
         }
         i = j;
     }
@@ -216,8 +304,12 @@ static esp_cola *cola_de(uint64_t serial, int origin_ll) {   /* origin_ll -1: co
 static void aparcar(esp_cola *q, esp_pieza *piezas, unsigned desde, unsigned n, uint64_t logico) {
     for (unsigned i = desde; i < n; i++) {
         esp_nodo *nd = calloc(1, sizeof *nd);
-        if (!nd) { pieza_libera(&piezas[i]); continue; }
+        if (!nd) {   /* trabajo perdido: que se vea y que el fence lógico no cuelgue al juego */
+            elog("[peanuts-ios] sin memoria para aparcar: pieza perdida, syncs al fence lógico");
+            syncs_pon(&piezas[i], logico); pieza_libera(&piezas[i]); continue;
+        }
         nd->p = piezas[i]; nd->logico = logico; nd->t_aparcada = B.ahora_ns(B.ctx);
+        g_aparcado_bytes += pieza_bytes(&nd->p);
         syncs_pon(&nd->p, logico);   /* el juego ve el fence lógico ya */
         if (q->tail) q->tail->next = nd; else q->head = nd;
         q->tail = nd;
@@ -236,9 +328,18 @@ static int esperar_palabra(volatile uint32_t *word, uint32_t mode, uint32_t valu
 }
 
 uint64_t esp_enviar(uint64_t serial, int origin_ll, esp_pieza *piezas, unsigned n) {
-    uint64_t logico = ++g_ultimo_logico;
+    if (!piezas) n = 0;
+    uint64_t logico = atomic_fetch_add(&g_ultimo_logico, 1) + 1;
     g_stats.envios++;
     if (!g_on || !n) { for (unsigned i = 0; i < n; i++) pieza_libera(&piezas[i]); free(piezas); return logico; }
+    if (g_aparcado_bytes > ESP_MAX_APARCADO) {
+        char buf[160];
+        snprintf(buf, sizeof buf,
+                 "[peanuts-ios] %llu MiB de records aparcados sin productor: se libera pasado por presión de memoria",
+                 (unsigned long long)(g_aparcado_bytes >> 20));
+        elog(buf);
+        esp_forzar(ESP_FORZAR_PRESION);
+    }
     esp_cola *q = cola_de(serial, origin_ll);
     if (q && q->head) {   /* su cola está aparcada: detrás, en orden */
         aparcar(q, piezas, 0, n, logico);
@@ -303,15 +404,26 @@ void esp_espera_cola(uint64_t serial, uint64_t fence_logico) {
     if (!g_on || !fence_logico) return;
     uint64_t fisico;
     if (mapa_busca(fence_logico, &fisico) && fisico) return;   /* ya reproducido: el orden cubre */
-    if (!mapa_busca(fence_logico, &fisico) && fence_logico > g_ultimo_logico) return;
+    if (!mapa_busca(fence_logico, &fisico) && fence_logico > atomic_load(&g_ultimo_logico)) return;
     esp_pieza p; memset(&p, 0, sizeof p);
     p.espera_kind = ESP_ESPERA_SYNC; p.sync_fenced = 1; p.sync_fence = fence_logico;
     esp_cola *q = cola_de(serial, -1);
     if (q) aparcar(q, &p, 0, 1, 0);   /* nodo barrera: sin fence lógico propio */
+    else {
+        /* Sin sitio de colas la barrera se tiraba en silencio y el
+         * trabajo posterior corría sin esperar al fence: forzar lo
+         * aparcado (el productor incluido) ordena al menos eso. */
+        elog("[peanuts-ios] sin sitio para la barrera de cola: se fuerza lo aparcado");
+        esp_forzar(ESP_FORZAR_FORGET);
+    }
 }
 
 /* Reproduce la cabeza de q y las siguientes que ya pasen, en lote. */
-static unsigned drenar_cola(esp_cola *q, int forzar) {
+/* solo_una: al forzar, solo las piezas de la sumisión de la cabeza
+ * (el tope de aparcado liberaba también las recién aparcadas detrás,
+ * cuyas esperas no habían agotado nada). */
+static unsigned drenar_cola_lim(esp_cola *q, int forzar, int solo_una) {
+    uint64_t logico_cabeza = q->head ? q->head->logico : 0;
     unsigned hechas = 0;
     while (q->head) {
         esp_nodo *h = q->head;
@@ -330,6 +442,7 @@ static unsigned drenar_cola(esp_cola *q, int forzar) {
         volatile uint32_t *palabra = h->p.espera_kind == ESP_ESPERA_EVENTO ? h->p.word : NULL;
         while (q->head && nl < 64) {
             esp_nodo *nd = q->head;
+            if (solo_una && nd->logico != logico_cabeza) break;
             if (nl && !forzar && decidir(&nd->p, nd->logico) == DEC_APARCA) break;
             if (nl && !forzar && decidir(&nd->p, nd->logico) == DEC_ESPERA_CPU &&
                 !esp_predicado(leer(nd->p.word), nd->p.mode, nd->p.value)) break;
@@ -338,6 +451,7 @@ static unsigned drenar_cola(esp_cola *q, int forzar) {
              * Cortar el lote; la siguiente vuelta la trata de cabeza. */
             if (nl && !forzar && decidir(&nd->p, nd->logico) == DEC_ESPERA_GL) break;
             q->head = nd->next; if (!q->head) q->tail = NULL;
+            g_aparcado_bytes -= pieza_bytes(&nd->p);
             lote[nl] = nd->p; logicos[nl] = nd->logico; nl++;
             free(nd); hechas++;
         }
@@ -352,9 +466,13 @@ static unsigned drenar_cola(esp_cola *q, int forzar) {
         for (unsigned k = 0; k < nl; k++) pieza_libera(&lote[k]);
         if (palabra && !forzar) gw_nota(palabra, por_memoria);
         g_stats.liberadas++;
+        if (solo_una && q->head && q->head->logico != logico_cabeza) break;
         if (!forzar) continue;
     }
     return hechas;
+}
+static unsigned drenar_cola(esp_cola *q, int forzar) {
+    return drenar_cola_lim(q, forzar, 0);
 }
 
 unsigned esp_drenar(void) {
@@ -384,7 +502,7 @@ unsigned esp_drenar(void) {
                 elog(buf);
                 if (p->espera_kind == ESP_ESPERA_EVENTO) gw_nota(p->word, 0);
                 g_stats.forzadas[ESP_FORZAR_TIMEOUT]++;
-                total += drenar_cola(q, 1);
+                total += drenar_cola_lim(q, 1, 1);   /* solo la sumisión vieja */
                 moved = 1;
             }
         }
@@ -426,20 +544,29 @@ void esp_forzar(int why) {
     }
 }
 
+void esp_forzar_cola(uint64_t serial, int why) {
+    if (!g_on) return;
+    for (int i = 0; i < g_ncolas; i++) {
+        if (g_colas[i].serial != serial || !g_colas[i].head) continue;
+        if (why >= 0 && why < ESP_FORZAR_N) g_stats.forzadas[why]++;
+        drenar_cola(&g_colas[i], 1);
+        return;
+    }
+}
 void esp_senal_cpu(void) {
     if (!g_on) return;
     B.lock(B.ctx);
     esp_drenar();
     B.unlock(B.ctx);
 }
-uint64_t esp_ultimo_logico(void) { return g_ultimo_logico; }
+uint64_t esp_ultimo_logico(void) { return atomic_load(&g_ultimo_logico); }
 int esp_hay_aparcadas(void) {
     for (int i = 0; i < g_ncolas; i++) if (g_colas[i].head) return 1;
     return 0;
 }
 int esp_esperar_logico(uint64_t fence, uint64_t timeout_ns, int acq) {
     if (!fence) return 1;
-    if (!g_on) return B.esperar_fisico(B.ctx, fence, timeout_ns, acq);
+    if (!g_on) return B.esperar_fisico ? B.esperar_fisico(B.ctx, fence, timeout_ns, acq) : 0;
     B.lock(B.ctx);
     uint64_t fisico = 0;
     int conocido = mapa_busca(fence, &fisico);
@@ -452,11 +579,26 @@ int esp_esperar_logico(uint64_t fence, uint64_t timeout_ns, int acq) {
         if (!fisico) return 0;
         return B.esperar_fisico(B.ctx, fisico, timeout_ns, acq);
     }
-    if (fence <= g_ultimo_logico) {
+    if (fence <= atomic_load(&g_ultimo_logico)) {
         /* Reservado y podado del mapa: ya completó. También al sondear
          * (timeout 0): antes caía a esperar_fisico con el número lógico
-         * como si fuera físico, un fence ajeno cualquiera. */
-        return 1;
+         * como si fuera físico, un fence ajeno cualquiera. r83: eso
+         * solo vale si ninguna entrada se perdió por OOM; si se
+         * perdió, se fuerza lo aparcado (con timeout) y se espera al
+         * físico perdido mayor, que en la única cola cubre a este. */
+        if (!g_mapa_perdido) return 1;
+        int aparcadas = 1;
+        if (timeout_ns) {
+            B.lock(B.ctx);
+            esp_forzar(ESP_FORZAR_CPU_WAIT);
+            conocido = mapa_busca(fence, &fisico);
+            aparcadas = esp_hay_aparcadas();
+            B.unlock(B.ctx);
+            if (conocido && fisico) return B.esperar_fisico(B.ctx, fisico, timeout_ns, acq);
+        }
+        if (g_mapa_perdido_fisico)
+            return B.esperar_fisico(B.ctx, g_mapa_perdido_fisico, timeout_ns, acq);
+        return timeout_ns && !aparcadas ? 1 : 0;
     }
     return B.esperar_fisico(B.ctx, fence, timeout_ns, acq);
 }

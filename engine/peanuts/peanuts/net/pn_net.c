@@ -75,8 +75,10 @@ static const hle_force_ent *g_tab; static unsigned g_ntab, g_mask, *g_idx; stati
 static pthread_once_t g_tab_once = PTHREAD_ONCE_INIT;
 static void pn_table_init(void) {
     g_tab = pn_table(&g_ntab);
+    if (g_ntab > (1u << 30)) { LOG("[RED] online: pnforce table too large (%u)", g_ntab); abort(); }   /* r37: cap envolvía */
     unsigned cap = 16; while (cap < g_ntab * 2) cap <<= 1;
     g_idx = calloc(cap, sizeof *g_idx); g_hit = calloc(g_ntab + 1, 1); g_mask = cap - 1;
+    if (!g_idx || !g_hit) { LOG("[RED] online: no memory for the pnforce index"); abort(); }   /* r37: la inserción escribía en NULL */
     for (unsigned i = 0; i < g_ntab; i++)
         for (unsigned j = pn_hash(g_tab[i].name) & g_mask;; j = (j + 1) & g_mask) {
             if (!g_idx[j]) { g_idx[j] = i + 1; break; }
@@ -103,6 +105,27 @@ void *pn_upstream(const char *name) {
 }
 
 // ---------- error numbers: Android's are the guest's (Linux numbering) ----------
+// Darwin numbers them as FreeBSD does (EAGAIN 35, EINPROGRESS 36: the 36
+// this file's header says made Mario Kart close its connection), so on
+// Apple every host error is translated before the guest sees it, with
+// the same table hle_coop.c's bsd_to_linux uses for the co-op module.
+// t_err and the guest's errno always hold the Linux number.
+enum { G_EAGAIN = 11 };
+static int guest_errno(int e) {
+#if defined(__APPLE__)
+    static const unsigned char lx[31] = {11, 115, 114, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 40, 36, 112, 113};
+    return e >= 35 && e <= 65 ? lx[e - 35] : e;
+#else
+    return e;
+#endif
+}
+// A guest timeval {i64 seconds, i64 microseconds} in milliseconds, clamped before the multiplication: an unbounded
+// tv_sec overflowed int64 (undefined behaviour) and a wrapped-negative result read as "no timeout" / "wait for ever"
+static int64_t guest_tv_ms(const int64_t *tv, int round_up) {
+    int64_t sec = tv[0] > 1000000000 ? 1000000000 : tv[0] < -1000000 ? -1000000 : tv[0];
+    int64_t usec = tv[1] > 1000000000 ? 1000000000 : tv[1] < -1000000 ? -1000000 : tv[1];
+    return sec * 1000 + (round_up ? (usec + 999) / 1000 : usec / 1000);
+}
 static __thread int t_err;
 static int trace_on(void) { static _Atomic int v = -1; int x = atomic_load(&v); if (x < 0) { const char *e = getenv("PN_NET_TRACE"); x = e && e[0] == '1'; atomic_store(&v, x); } return x; }
 #define TRACE(...) do { if (trace_on()) LOG("online: trace [%d] " __VA_ARGS__); } while (0)
@@ -114,9 +137,9 @@ static const char *where(void) {
 }
 static void set_errno(int e, const char *where) {
     static int *(*loc)(void); static _Atomic int logged;
-    t_err = e;
+    t_err = guest_errno(e);
     if (!loc) loc = (int *(*)(void))guest_sym("__errno_location");
-    if (loc) *loc() = e;
+    if (loc) *loc() = t_err;
     if (e != EAGAIN && e != EINPROGRESS && atomic_fetch_add(&logged, 1) < 64) LOG("online: %s failed: %s (%d)", where, strerror(e), e);
 }
 #define fail() fail_at(__func__)
@@ -256,13 +279,15 @@ static int nextendo_addr(uint32_t a) {
 }
 static int host_is(const char *host, const char *dom) {   // host is dom or one of its subdomains
     size_t h = strlen(host), d = strlen(dom);
-    return h == d ? !strcasecmp(host, dom) : h > d && host[h - d - 1] == '.' && !strcasecmp(host + h - d, dom);
+    if (h && host[h - 1] == '.') h--;   /* r83: "api.nintendo.net." es el mismo host y escapaba al redirect */
+    return h == d ? !strncasecmp(host, dom, d) : h > d && host[h - d - 1] == '.' && !strncasecmp(host + h - d, dom, d);
 }
 static const char *redirect_of(const char *host) {
     if (!host || !*host) return NULL;
     pthread_once(&g_cfg_once, cfg_init);
     size_t n = strlen(host), sfx = strlen(".n.n.srv.nintendo.net");
-    if (!strncasecmp(host, "nncs2-", 6) && n > sfx && !strcasecmp(host + n - sfx, ".n.n.srv.nintendo.net")) return g_nat;
+    if (n && host[n - 1] == '.') n--;   /* r83: idem para el host del NAT check */
+    if (!strncasecmp(host, "nncs2-", 6) && n > sfx && !strncasecmp(host + n - sfx, ".n.n.srv.nintendo.net", sfx)) return g_nat;
     static const char *const doms[] = {"nintendo.net", "nintendo.com", "nintendowifi.net", "nintendo.co.jp", "demonware.net"};
     for (unsigned i = 0; i < sizeof doms / sizeof *doms; i++) if (host_is(host, doms[i])) return g_server;
     return NULL;
@@ -272,7 +297,7 @@ static void remember(uint32_t addr, const char *host) {   // every redirected ho
     pthread_mutex_lock(&g_red_mu);
     unsigned i = 0; while (i < g_nred && g_red[i].addr != addr) i++;
     if (i == g_nred && g_nred < sizeof g_red / sizeof *g_red) g_nred++;
-    if (i < g_nred) { g_red[i].addr = addr; snprintf(g_red[i].host, sizeof g_red[i].host, "%s", host); }
+    if (i < g_nred) { g_red[i].addr = addr; snprintf(g_red[i].host, sizeof g_red[i].host, "%s", host); size_t hl = strlen(g_red[i].host); if (hl && g_red[i].host[hl - 1] == '.') g_red[i].host[hl - 1] = 0; } /* r83: SNI/cert sin el punto final */
     pthread_mutex_unlock(&g_red_mu);
 }
 const char *pn_redirected_host(uint32_t addr) {
@@ -396,7 +421,7 @@ static int sk_setsockopt_(int g, int lvl, int opt, const void *v, unsigned n) {
     if (coop_fd(g)) return (int)coop_ret(coop_vnet_setsockopt(dm_coop_node(), g, lvl, opt, v, n));
     HOST_FD(g, h); int hl, ho;
     if (lvl == 0xffff && (opt == 0x1005 || opt == 0x1006) && v && n >= 16) {   // SO_SNDTIMEO / SO_RCVTIMEO: a timeval {i64 seconds, i64 microseconds}, kept for the waits here
-        const int64_t *tv = v; int64_t ms = tv[0] * 1000 + (tv[1] + 999) / 1000;
+        int64_t ms = guest_tv_ms(v, 1);
         atomic_store(opt == 0x1005 ? &g_sto[g] : &g_rto[g], ms > 0 ? ms : 0);
     }
     if (!opt_host(lvl, opt, &hl, &ho)) {   // an option the phone has no counterpart for: taken as set, as an unknown one would hurt more than a missing tweak (logged)
@@ -409,8 +434,18 @@ static int sk_getsockopt_(int g, int lvl, int opt, void *v, unsigned *n) {
     if (coop_fd(g)) return (int)coop_ret(coop_vnet_getsockopt(dm_coop_node(), g, lvl, opt, v, n));
     HOST_FD(g, h); int hl, ho;
     if (!opt_host(lvl, opt, &hl, &ho)) { LOG("online: GetSockOpt level %#x option %#x on %d: no Android counterpart", lvl, opt, g); return fail_with(ENOPROTOOPT); }
+    if (lvl == 0xffff && (opt == 0x1005 || opt == 0x1006) && v && n && *n >= 16) {
+        // SO_SNDTIMEO / SO_RCVTIMEO: the guest's timeval is {i64, i64}; Darwin's is {time_t, suseconds_t} with padding
+        // after the 32-bit microseconds, which getsockopt leaves untouched, so the guest read whatever its buffer held
+        // in the high half of the microseconds. Answer from the timeout kept here (sk_setsockopt_), in the guest's shape
+        int64_t ms = atomic_load(opt == 0x1005 ? &g_sto[g] : &g_rto[g]);
+        int64_t tv[2] = {ms / 1000, ms % 1000 * 1000};
+        memcpy(v, tv, 16); *n = 16;
+        return 0;
+    }
     socklen_t l = n ? *n : 0;
     if (getsockopt(h, hl, ho, v, &l)) return fail();
+    if (lvl == 0xffff && opt == 0x1007 && v && l >= 4) *(int *)v = guest_errno(*(int *)v);   // SO_ERROR: the value is an error number, in the guest's numbering too
     if (n) *n = l;
     return 0;
 }
@@ -428,12 +463,28 @@ static int sk_fcntl_(int g, int cmd, long arg, const char *name) {
     }
     return fail_with(EINVAL);
 }
-static int msg_host(int f) { return (f & ~0x80) | (f & 0x80 ? MSG_DONTWAIT : 0); }   // Linux's numbers (musl); FreeBSD's MSG_DONTWAIT bit (0x80) taken too
+/* The guest's MSG_* are Linux's (musl); FreeBSD's MSG_DONTWAIT bit
+ * (0x80) is taken too. On Darwin the numbers differ (WAITALL 0x40,
+ * DONTWAIT 0x80, EOF 0x100), so passing the guest's bits through made
+ * its DONTWAIT (0x40) the host's WAITALL and its WAITALL (0x100,
+ * emulated by the receive loop below) the host's EOF on send, which
+ * half-closes the connection. Only the bits both sides mean the same
+ * by cross over; WAITALL never reaches the host. MSG_TRUNC crosses too
+ * (Linux's 0x20, FreeBSD's and Darwin's 0x10, either spelling taken): left
+ * behind, a datagram receive that asked for the datagram's full length got
+ * the truncated length instead, as if nothing had been cut. */
+static int msg_host(int f) {
+#if defined(__APPLE__)
+    return (f & 0x7) | (f & 0x30 ? MSG_TRUNC : 0) | (f & 0xc0 ? MSG_DONTWAIT : 0);   // OOB/PEEK/DONTROUTE keep their numbers; TRUNC and DONTWAIT either way they were spelled
+#else
+    return (f & ~0x80) | (f & 0x80 ? MSG_DONTWAIT : 0);
+#endif
+}
 static long count(_Atomic uint64_t *c, int g, long r) { if (r > 0) atomic_fetch_add(&c[g], (uint64_t)r); return r; }
 // Receive and send: tried without blocking; on a blocking socket, while the call would block, the thread waits for the socket (pn_wait_fd) up to its timeout, as
 // Horizon's blocking call would (a timeout is EAGAIN). A blocking send on a TCP socket sends all of it, and MSG_WAITALL (Linux's 0x100) receives all of it, as the kernel does
 static int would_block(void) { return errno == EAGAIN || errno == EWOULDBLOCK; }
-static int blocks(int g, int f) { return !atomic_load(&g_nb[g]) && !(f & (MSG_DONTWAIT | 0x80)); }
+static int blocks(int g, int f) { return !atomic_load(&g_nb[g]) && !(f & 0xc0); }   // the guest's DONTWAIT, Linux's 0x40 or FreeBSD's 0x80: the host's MSG_DONTWAIT is 0x80 on Darwin, and a guest 0x40 waited for ever
 static int io_wait(int h, short ev, int64_t end) {   // 1 ready, 0 the timeout passed (EAGAIN), -1 failed; end < 0: no timeout
     int r = pn_wait_fd(h, ev, left_ms(end));
     if (!r) errno = EAGAIN;
@@ -479,7 +530,41 @@ static long sk_send_(int g, const void *b, unsigned long n, int f) { return sk_s
 // waits are sliced and release the core too). A call that has both looks at upstream's descriptors between slices, with no wait (dm_sk_poll / dm_sk_select at 0 ms), and
 // its slices are 10 ms then, so an eventfd written meanwhile is seen within 10 ms. Decrypted ssl data waiting over a socket counts as readable (pn_ssl_pending)
 typedef struct { int32_t fd; int16_t events, revents; } g_pollfd;
+// The guest's poll events are Linux's (this file's header: POLLWRNORM 0x100, POLLWRBAND 0x200). Darwin numbers them as
+// FreeBSD does, POLLWRNORM as POLLOUT itself (0x4) and POLLWRBAND as 0x100, so the guest's bits passed through raw asked
+// Darwin for the priority band and its answer never carried the POLLWRNORM bit the game waits for after a connect (the
+// 0x104 Poll of the header, answered with POLLOUT alone, which closed Mario Kart's connection). Translate both ways with
+// the host's own constants: on Android they are Linux's and this is the identity. POLLMSG (0x400) has no host counterpart
+// and is dropped; POLLERR / POLLHUP / POLLNVAL are reported whether asked for or not, as poll does.
+enum { G_POLLIN = 0x1, G_POLLPRI = 0x2, G_POLLOUT = 0x4, G_POLLERR = 0x8, G_POLLHUP = 0x10, G_POLLNVAL = 0x20,
+       G_POLLRDNORM = 0x40, G_POLLRDBAND = 0x80, G_POLLWRNORM = 0x100, G_POLLWRBAND = 0x200 };
+static short poll_host_events(short g) {
+    int h = 0;
+    if (g & G_POLLIN) h |= POLLIN;
+    if (g & G_POLLPRI) h |= POLLPRI;
+    if (g & G_POLLOUT) h |= POLLOUT;
+    if (g & G_POLLRDNORM) h |= POLLRDNORM;
+    if (g & G_POLLRDBAND) h |= POLLRDBAND;
+    if (g & G_POLLWRNORM) h |= POLLWRNORM;   // Darwin: POLLOUT's own bit, so a WRNORM-only Poll still wakes on writable
+    if (g & G_POLLWRBAND) h |= POLLWRBAND;
+    return (short)h;
+}
+static short poll_guest_revents(short g, short h) {
+    int r = 0;   // only the bits asked for, as poll answers, but for POLLPRI / POLLERR / POLLHUP / POLLNVAL
+    if (h & POLLIN) r |= g & G_POLLIN;
+    if (h & POLLPRI) r |= G_POLLPRI;
+    if (h & POLLOUT) r |= g & G_POLLOUT;
+    if (h & POLLWRNORM) r |= g & G_POLLWRNORM;   // Darwin: the same bit as POLLOUT, so both asked-for bits answer together
+    if (h & POLLERR) r |= G_POLLERR;
+    if (h & POLLHUP) r |= G_POLLHUP;
+    if (h & POLLNVAL) r |= G_POLLNVAL;
+    if (h & POLLRDNORM) r |= g & G_POLLRDNORM;
+    if (h & POLLRDBAND) r |= g & G_POLLRDBAND;
+    if (h & POLLWRBAND) r |= g & G_POLLWRBAND;
+    return (short)r;
+}
 static int sk_poll_(void *fds, uint64_t n, int ms) {
+    if (n > 65536) n = 65536;   /* r42: n guest leía p[] sin cota antes del calloc comprobado */
     g_pollfd *p = fds; uint64_t ours = 0, other = 0;
     for (uint64_t i = 0; i < n; i++) if (p[i].fd >= 0) { if (fd_host(p[i].fd) >= 0) ours++; else other++; }
     if (!ours) return dm_sk_poll(fds, n, ms);
@@ -491,14 +576,14 @@ static int sk_poll_(void *fds, uint64_t n, int ms) {
     for (uint64_t i = 0; i < n; i++) {
         int g = p[i].fd, h = g >= 0 ? fd_get(g) : -1;   // held: a Close meanwhile waits for this call's end, and its shutdown wakes the poll
         gp[i] = h >= 0 ? g : -1;
-        hp[i] = (struct pollfd){h, h >= 0 ? p[i].events : 0, 0};   // poll events: Linux's numbers on both sides
+        hp[i] = (struct pollfd){h, h >= 0 ? poll_host_events(p[i].events) : 0, 0};   // the guest's Linux events in the host's numbers (above)
         if (h < 0 && g >= 0) op[no++] = (g_pollfd){g, p[i].events, 0};
     }
     other = no;
     int64_t end = ms < 0 ? -1 : mono_ms() + ms; int r;
     for (;;) {
         int ssl = 0;
-        for (uint64_t i = 0; i < n; i++) if (hp[i].fd >= 0 && p[i].events & (POLLIN | POLLRDNORM) && pn_ssl_pending(p[i].fd) > 0) ssl = 1;
+        for (uint64_t i = 0; i < n; i++) if (hp[i].fd >= 0 && p[i].events & (G_POLLIN | G_POLLRDNORM) && pn_ssl_pending(p[i].fd) > 0) ssl = 1;
         int64_t left = end < 0 ? 100 : end - mono_ms();
         int slice = ssl || left <= 0 ? 0 : left > (other ? 10 : 100) ? (other ? 10 : 100) : (int)left;
         r = poll_slice(hp, (nfds_t)n, slice);
@@ -508,8 +593,8 @@ static int sk_poll_(void *fds, uint64_t n, int ms) {
         for (uint64_t i = 0; i < n; i++) {
             short ev = 0;
             if (hp[i].fd >= 0) {
-                ev = atomic_load(&g_fd[gp[i]]) != hp[i].fd + 1 ? POLLNVAL : hp[i].revents;   // closed during the call: no longer the game's socket
-                if (ev != POLLNVAL && p[i].events & (POLLIN | POLLRDNORM) && pn_ssl_pending(p[i].fd) > 0) ev |= p[i].events & (POLLIN | POLLRDNORM);
+                ev = atomic_load(&g_fd[gp[i]]) != hp[i].fd + 1 ? G_POLLNVAL : poll_guest_revents(p[i].events, hp[i].revents);   // closed during the call: no longer the game's socket
+                if (ev != G_POLLNVAL && p[i].events & (G_POLLIN | G_POLLRDNORM) && pn_ssl_pending(p[i].fd) > 0) ev |= p[i].events & (G_POLLIN | G_POLLRDNORM);
             } else if (p[i].fd >= 0) ev = ro > 0 ? op[k++].revents : (k++, 0);
             p[i].revents = ev; r += ev != 0;
         }
@@ -530,13 +615,22 @@ static int sk_select_(int nfds, uint64_t *r, uint64_t *w, uint64_t *e, const int
     uint64_t (*os)[16] = calloc(3, sizeof *os);   // upstream's descriptors of the three sets, looked at between slices (also one closed after the count above)
     if (!hp || !gfd || !os) { free(hp); free(gfd); free(os); return fail_with(ENOBUFS); }
     other = 0;
+#if defined(__APPLE__)
+    // Darwin's poll sets POLLPRI on every TCP EOF (hle_ssl_apple.m says the same for its wait), so asking for it here
+    // reported the except set on an orderly close, which the game reads as an error. Except is the socket error alone
+    // on Apple, as pn_ssl.c already answers it; out-of-band data no longer wakes it (nothing here receives OOB inline
+    // unless the game set SO_OOBINLINE, and then it is readable data). Android keeps POLLPRI, Linux's OOB signal.
+    enum { EXC_EV = POLLERR };
+#else
+    enum { EXC_EV = POLLPRI };
+#endif
     for (int fd = 0; fd < nfds; fd++) {
         short ev = 0; int mine = fd_host(fd) >= 0;
-        for (int k = 0; k < 3; k++) if (sets[k] && sets[k][fd >> 6] >> (fd & 63) & 1) { if (mine) ev |= k == 0 ? POLLIN : k == 1 ? POLLOUT : POLLPRI; else { os[k][fd >> 6] |= 1ull << (fd & 63); other = 1; } }
+        for (int k = 0; k < 3; k++) if (sets[k] && sets[k][fd >> 6] >> (fd & 63) & 1) { if (mine) ev |= k == 0 ? POLLIN : k == 1 ? POLLOUT : EXC_EV; else { os[k][fd >> 6] |= 1ull << (fd & 63); other = 1; } }
         int h = ev ? fd_get(fd) : -1;   // held for the call, as in Poll
         if (h >= 0) { hp[np] = (struct pollfd){h, ev, 0}; gfd[np++] = fd; }
     }
-    int64_t ms = tv ? tv[0] * 1000 + tv[1] / 1000 : -1, end = ms < 0 ? -1 : mono_ms() + ms; int bits = 0, got = 0;
+    int64_t ms = tv ? guest_tv_ms(tv, 0) : -1, end = ms < 0 ? -1 : mono_ms() + ms; int bits = 0, got = 0;
     uint64_t oo[3][16] = {{0}}; static const int64_t zero[2] = {0, 0};
     for (;;) {
         int64_t left = end < 0 ? 100 : end - mono_ms();
@@ -552,7 +646,7 @@ static int sk_select_(int nfds, uint64_t *r, uint64_t *w, uint64_t *e, const int
         short v = hp[i].revents; int fd = gfd[i];   // a socket closed during the call reports its shutdown (POLLHUP: readable), and the game's next call on it fails
         if (r && hp[i].events & POLLIN && v & (POLLIN | POLLHUP | POLLERR)) { r[fd >> 6] |= 1ull << (fd & 63); bits++; }
         if (w && hp[i].events & POLLOUT && v & (POLLOUT | POLLERR)) { w[fd >> 6] |= 1ull << (fd & 63); bits++; }
-        if (e && hp[i].events & POLLPRI && v & POLLPRI) { e[fd >> 6] |= 1ull << (fd & 63); bits++; }
+        if (e && hp[i].events & EXC_EV && v & EXC_EV) { e[fd >> 6] |= 1ull << (fd & 63); bits++; }
     }
     if (other) for (int k = 0; k < 3; k++) if (sets[k]) for (int x = 0; x < (nfds + 63) / 64; x++) { sets[k][x] |= oo[k][x]; bits += __builtin_popcountll(oo[k][x]); }
     for (int i = 0; i < np; i++) fd_put(&gfd[i]);
@@ -581,7 +675,7 @@ static const char *peer_text(const void *a, char *buf) {   // a guest sockaddr a
 static long sk_recvfrom(int g, void *b, unsigned long n, int f, void *a, unsigned *al) {
     long r = sk_recvfrom_(g, b, n, f, a, al); char pb[40];
     if (r >= 0) TRACE("RecvFrom(%d, %lu, flags %#x) = %ld from %s", TID, g, n, f, r, peer_text(a, pb));
-    else if (t_err != EAGAIN) TRACE("RecvFrom(%d, %lu, flags %#x) = %ld errno %d", TID, g, n, f, r, t_err);
+    else if (t_err != G_EAGAIN) TRACE("RecvFrom(%d, %lu, flags %#x) = %ld errno %d", TID, g, n, f, r, t_err);
     return r;
 }
 static long sk_sendto(int g, const void *b, unsigned long n, int f, const void *a, unsigned al) { long r = sk_sendto_(g, b, n, f, a, al); char pb[40]; TRACE("SendTo(%d, %lu, flags %#x) to %s = %ld errno %d", TID, g, n, f, peer_text(a, pb), r, r < 0 ? t_err : 0); return r; }
@@ -697,12 +791,20 @@ static Result nsd_resolve(char *out, const char *in) {
         {"e97b8a9d672e4ce4845ec6947cd66ef6-sb-api.accounts.nintendo.com", "e97b8a9d672e4ce4845ec6947cd66ef6-sb.baas.nintendo.com"},
         {"e97b8a9d672e4ce4845ec6947cd66ef6-sb.accounts.nintendo.com", "e97b8a9d672e4ce4845ec6947cd66ef6-sb.baas.nintendo.com"},
     };
+    /* r40: Fqdn is char[0x100] guest storage: strcmp/LOG %s read past it
+     * when the guest left it unterminated. No NUL inside the 0x100 is not
+     * a name Horizon would take either. */
+    size_t in_len = strnlen(in, 0x100);
+    if (in_len == 0x100) return RES_FAIL;
     char b[0x100]; size_t o = 0;
-    for (unsigned i = 0; i < sizeof map / sizeof *map; i++) if (!strcmp(in, map[i][0])) { snprintf(b, sizeof b, "%s", map[i][1]); goto done; }
-    for (size_t i = 0; i < 0x100 && in[i] && o < sizeof b - 4; i++) { if (in[i] == '%') { memcpy(b + o, "lp1", 3); o += 3; } else b[o++] = in[i]; }
+    for (unsigned i = 0; i < sizeof map / sizeof *map; i++) if (in_len == strlen(map[i][0]) && !memcmp(in, map[i][0], in_len)) { snprintf(b, sizeof b, "%s", map[i][1]); goto done; }
+    /* r97: la expansión se truncaba en silencio (incluso sin '%': un nombre de 253+ bytes perdía la cola) y se resolvía otro host con RES_OK. Si no cabe entero en el Fqdn, falla. */
+    size_t need = in_len; for (size_t i = 0; i < in_len; i++) if (in[i] == '%') need += 2;
+    if (need >= sizeof b) return RES_FAIL;
+    for (size_t i = 0; i < in_len; i++) { if (in[i] == '%') { memcpy(b + o, "lp1", 3); o += 3; } else b[o++] = in[i]; }
     b[o] = 0;
 done:
-    { static _Atomic int k; if (atomic_fetch_add(&k, 1) < 32) LOG("online: nsd %s -> %s", in, b); }
+    { static _Atomic int k; if (atomic_fetch_add(&k, 1) < 32) LOG("online: nsd %.*s -> %s", (int)in_len, in, b); }
     memcpy(out, b, strlen(b) + 1);
     return RES_OK;
 }
@@ -804,7 +906,7 @@ PN_FORCE("_ZN2nn6socket8RecvFromEiPvmiP8sockaddrPj", WHY, long, pn_sk_RecvFrom, 
 PN_FORCE("_ZN2nn6socket6SendToEiPKvmiPK8sockaddrj", WHY, long, pn_sk_SendTo, int s, const void *b, unsigned long n, int f, const void *a, unsigned al) { return sk_sendto(s, b, n, f, a, al); }
 PN_FORCE("_ZN2nn6socket4ReadEiPvm", WHY, long, pn_sk_Read, int s, void *b, unsigned long n) { return sk_recv(s, b, n, 0); }
 PN_FORCE("_ZN2nn6socket5WriteEiPKvm", WHY, long, pn_sk_Write, int s, const void *b, unsigned long n) { return sk_send(s, b, n, 0); }
-PN_FORCE("_ZN2nn6socket12GetLastErrnoEv", WHY ": the last socket error", int, pn_sk_Errno, void) { if (t_err != EAGAIN) TRACE("GetLastErrno = %d", TID, t_err); return t_err; }
+PN_FORCE("_ZN2nn6socket12GetLastErrnoEv", WHY ": the last socket error", int, pn_sk_Errno, void) { if (t_err != G_EAGAIN) TRACE("GetLastErrno = %d", TID, t_err); return t_err; }
 PN_FORCE("_ZN2nn6socket12GetLastErrorEv", WHY ": the last socket error", int, pn_sk_Error, void) { return t_err; }
 PN_FORCE_BIG("_ZN2nn6socket11GetAddrInfoEPKcS2_PK8addrinfoPPS3_", WHY ": with Nextendo Network's redirect", int, pn_sk_Gai, const char *h, const char *s, const void *hi, void **r) { return sk_getaddrinfo(h, s, hi, r); }
 PN_FORCE("_ZN2nn6socket12FreeAddrInfoEP8addrinfo", WHY, void, pn_sk_FreeAi, void *ai) { sk_freeaddrinfo(ai); }

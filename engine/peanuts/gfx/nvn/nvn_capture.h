@@ -48,12 +48,13 @@ typedef struct { uint32_t tag, codec; uint64_t raw, stored; uint32_t submit, pad
 #define CAP_ADDR_TAG 0xCAull
 #define CAP_REGION_BITS 20
 #define CAP_OFF_BITS 36
-static inline uint64_t cap_addr(uint32_t region, uint64_t off) { return CAP_ADDR_TAG << 56 | (uint64_t)region << CAP_OFF_BITS | off; }
+/* r32: region/off past their fields overflowed into the tag and aliased another region; 0 is not an encoded address */
+static inline uint64_t cap_addr(uint32_t region, uint64_t off) { return region >= (1u << CAP_REGION_BITS) || off >= (1ull << CAP_OFF_BITS) ? 0 : CAP_ADDR_TAG << 56 | (uint64_t)region << CAP_OFF_BITS | off; }
 static inline int cap_is_addr(uint64_t v) { return v >> 56 == CAP_ADDR_TAG; }
 static inline uint32_t cap_addr_region(uint64_t v) { return (uint32_t)(v >> CAP_OFF_BITS) & ((1u << CAP_REGION_BITS) - 1); }
 static inline uint64_t cap_addr_off(uint64_t v) { return v & ((1ull << CAP_OFF_BITS) - 1); }
 enum { CAP_K_TEX = 1, CAP_K_TEXIN, CAP_K_PROG, CAP_K_DPOOL, CAP_K_SYNC, CAP_K_SEG, CAP_K_POOL, CAP_K_N };   // CAP_K_TEXIN: a tex_t snapshot inside the record (nvn_record.c tex_snap); index = byte offset from the payload
-static inline uint64_t cap_obj(int kind, uint64_t index) { return (0xC0ull + (uint64_t)kind) << 56 | index; }
+static inline uint64_t cap_obj(int kind, uint64_t index) { return kind <= 0 || kind >= CAP_K_N || index >= (1ull << 56) ? 0 : (0xC0ull + (uint64_t)kind) << 56 | index; }   // r32: kind/index overflowed the tag onto another kind
 static inline int cap_obj_kind(uint64_t v) { uint64_t t = v >> 56; return t > 0xC0 && t < 0xC0 + CAP_K_N ? (int)(t - 0xC0) : 0; }
 static inline uint64_t cap_obj_index(uint64_t v) { return v & ((1ull << 56) - 1); }
 
@@ -108,9 +109,9 @@ int cap_load(cap_reader *r, const char *path);
 int cap_next(cap_reader *r, cap_chunk *c, uint8_t **data);   // 1 = a chunk (*data malloc'd, free it), 0 = end, -1 = corrupt
 void cap_unload(cap_reader *r);
 // A growable byte buffer for building chunk payloads
-typedef struct { uint8_t *p; size_t n, cap; } cap_buf;
+typedef struct { uint8_t *p; size_t n, cap; int oom; } cap_buf;   // oom: a put was dropped for want of memory; the bytes kept are a prefix, never a torn write
 void cap_buf_put(cap_buf *b, const void *data, size_t n);
-static inline void cap_buf_free(cap_buf *b) { free(b->p); b->p = NULL; b->n = b->cap = 0; }
+static inline void cap_buf_free(cap_buf *b) { if (!b) return; free(b->p); b->p = NULL; b->n = b->cap = 0; b->oom = 0; }   // r32
 
 // Host hooks (vka_capture.c): nvn_present.c calls them at each submit (under the submit lock, before the replay) and each present (before it is queued)
 void nvn_cap_submit(int n, const uint64_t *handles);

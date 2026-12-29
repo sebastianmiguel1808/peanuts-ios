@@ -17,11 +17,36 @@ struct EditorTactilView: View {
     @State private var seleccionado: String?
     @State private var probando = false
     @State private var aviso: String?
+    @State private var notaExportacion: String?
     @State private var selector: SelectorEditor?
+    @State private var confirmarRestablecer = false
+    /// Deshacer del editor (EditorModel.undo del
+    /// original): foto de la disposición por cambio,
+    /// arrastre/deslizador continuo = una foto (r63).
+    @State private var pilaDeshacer: [DisposicionTactil] = []
+    @State private var ultimaFotoDeshacer: Date?
+    @State private var deshaciendo = false
+    /// Juego de la última foto: el cambio de juego
+    /// también cambia la disposición y su onChange
+    /// repoblaba la pila recién limpia con la del
+    /// juego anterior (r66).
+    @State private var fotoJuegoID: String??
+    @State private var confirmarUsarGlobal = false
     @State private var urlExportacion: URL?
+    @State private var exportandoDisposicion = false
     enum SelectorEditor { case pnc, fondo }
 
     private var tema: TemaPeanuts { TemaPeanuts.efectivo(tienda.ajustes) }
+    /// Opacidad propia de este juego: sustituye a la de
+    /// la disposición también en el lienzo, como en el
+    /// juego; antes el editor enseñaba la de la
+    /// disposición y al jugar se veía otra (r64).
+    private var opacidadJuego: Double? {
+        juegoID.flatMap { id in
+            tienda.biblioteca.first { $0.id == id }?
+                .ajustes.opacidadControles
+        }
+    }
     private var esGlobal: Bool { juegoID == nil }
     private var usaGlobal: Bool {
         guard let juegoID else { return false }
@@ -44,19 +69,41 @@ struct EditorTactilView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 if !esGlobal {
+                    // Encenderlo borra la disposición propia
+                    // de este juego; el original confirma ese
+                    // reset (TouchControls/TouchPage) y aquí
+                    // un toque la perdía sin preguntar.
                     Toggle("Usar la disposición global", isOn: Binding(
                         get: { usaGlobal },
                         set: { usar in
                             guard let juegoID else { return }
                             if usar {
-                                tienda.superficie.disposicionesPorJuego[juegoID] = nil
+                                confirmarUsarGlobal = true
                             } else {
                                 tienda.superficie.disposicionesPorJuego[juegoID] =
                                     tienda.superficie.disposicionGlobal
                             }
                         }))
+                    .confirmationDialog(
+                        "¿Usar la disposición global?",
+                        isPresented: $confirmarUsarGlobal,
+                        titleVisibility: .visible) {
+                        Button("Seguir con la de este juego",
+                               role: .cancel) {}
+                        Button("Usar la global",
+                               role: .destructive) {
+                            fotoDeshacer()
+                            if let juegoID {
+                                tienda.superficie
+                                    .disposicionesPorJuego[juegoID] = nil
+                                seleccionado = nil
+                            }
+                        }
+                    } message: {
+                        Text("Este juego vuelve a la disposición para todos los juegos y la suya propia se borra.")
+                    }
                     Text(usaGlobal
-                         ? "Este juego hereda el mando global, como en el original."
+                         ? "Este juego hereda el mando global, como en el original. Si editas algo aquí, se crea su copia propia y deja de heredar."
                          : "Este juego tiene su propia disposición.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
@@ -65,10 +112,22 @@ struct EditorTactilView: View {
                     Text(disposicion.wrappedValue.textoMostrados)
                         .font(.caption).foregroundStyle(.secondary)
                     Spacer()
+                    // Objetivo 44 pt (r91): este HStack
+                    // vive en el ScrollView del editor,
+                    // no en un Form; r90 los dio por
+                    // cubiertos por la fila y no lo están.
                     Button(probando ? "Dejar de probar" : "Probar") {
                         probando.toggle()
                     }
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+                    Button("Deshacer") { deshacer() }
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                        .disabled(pilaDeshacer.isEmpty)
                     Button("Ajustar a pantalla") { ajustarAPantalla() }
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
                 }
                 Text("Esta disposición se aplica en el juego real: "
                      + "botones, sticks, cruceta, combinados, tamaño, "
@@ -76,22 +135,21 @@ struct EditorTactilView: View {
                      + "los dejes, y los toques fuera de los controles "
                      + "van a la pantalla táctil del juego. Con un mando "
                      + "físico conectado se esconde entero y vuelve al "
-                     + "desconectarlo. Inicio abre el menú de sesión y "
+                     + "desconectarlo, salvo con Mostrar en Siempre. "
+                     + "Inicio abre el menú de sesión y "
                      + "Captura hace la captura: son de la app y no "
                      + "llegan al juego, como en el original. Aún no "
                      + "llega: el aspecto con imágenes (solo Plano/Negrita), "
                      + "turbo/macro/interruptor de un .pnc (se avisa al "
                      + "importar), deslizar el dedo entre botones de la "
                      + "cara sin levantar (cada botón queda bloqueado al "
-                     + "bajar), el toque corto sobre un stick flotante "
-                     + "como toque de pantalla, y «Ocultar tras no tocar» "
-                     + "sin el botón mostrar/ocultar (sin ojo no habría "
-                     + "cómo traerlos de vuelta).")
+                     + "bajar) y el toque corto sobre un stick flotante "
+                     + "como toque de pantalla.")
                     .font(.caption).foregroundStyle(.secondary)
                 if let seleccionado,
-                   let indice = disposicion.wrappedValue.elementos
-                       .firstIndex(where: { $0.id == seleccionado }) {
-                    editorElemento(indice: indice)
+                   disposicion.wrappedValue.elementos
+                       .contains(where: { $0.id == seleccionado }) {
+                    editorElemento(id: seleccionado)
                 } else if !probando {
                     Text("Toca un botón para moverlo y cambiarlo. Arrástralo sobre la rejilla.")
                         .font(.caption).foregroundStyle(.secondary)
@@ -99,6 +157,47 @@ struct EditorTactilView: View {
                 ajustesGenerales
             }
             .padding(16)
+        }
+        .onChange(of: juegoID) { _, _ in
+            // La pila es de esta disposición: al pasar a
+            // otro juego (o a la global) deshacer traía
+            // la disposición anterior a este juego (r64).
+            pilaDeshacer = []
+            ultimaFotoDeshacer = nil
+            deshaciendo = false
+            seleccionado = nil
+            // Y el resto del estado era de la otra
+            // disposición: probar seguía encendido, la
+            // exportación compartía el .pnc anterior y
+            // el aviso hablaba de otro juego (r65).
+            probando = false
+            aviso = nil
+            notaExportacion = nil
+            selector = nil
+            urlExportacion = nil
+            exportandoDisposicion = false
+            confirmarRestablecer = false
+            confirmarUsarGlobal = false
+        }
+        .onChange(of: disposicion.wrappedValue) { antes, despues in
+            let mismoJuego = fotoJuegoID == nil
+                || fotoJuegoID == .some(juegoID)
+            fotoJuegoID = .some(juegoID)
+            if !mismoJuego {
+                pilaDeshacer = []; ultimaFotoDeshacer = nil
+                deshaciendo = false
+            } else if deshaciendo {
+                deshaciendo = false
+            } else if antes != despues,
+                      ultimaFotoDeshacer.map({
+                          Date().timeIntervalSince($0) > 1
+                      }) ?? true {
+                pilaDeshacer.append(antes)
+                if pilaDeshacer.count > 50 {
+                    pilaDeshacer.removeFirst()
+                }
+                ultimaFotoDeshacer = Date()
+            }
         }
         .background(tema.fondo)
         .navigationTitle(esGlobal ? "Mando en pantalla" : "Editar mando táctil")
@@ -114,6 +213,10 @@ struct EditorTactilView: View {
                       allowsMultipleSelection: false) { resultado in
             let destino = selector
             selector = nil
+            // Sin destino (cambio de juego con el
+            // selector abierto) no se importa nada a
+            // este juego (r66).
+            guard let destino else { return }
             if destino == .fondo {
                 let urls: [URL]
                 switch resultado {
@@ -123,21 +226,27 @@ struct EditorTactilView: View {
                     aviso = mensajeErrorSelector(error, que: "la foto de fondo")
                     return
                 }
-                guard let url = urls.first else { return }
+                guard let url = urls.first else {
+                    aviso = "El selector no devolvió ninguna "
+                        + "foto. Inténtalo de nuevo."
+                    return
+                }
                 let accediendo = url.startAccessingSecurityScopedResource()
                 defer { if accediendo { url.stopAccessingSecurityScopedResource() } }
-                if let datos = url.datosSiNoPasaDe(5 * 1024 * 1024) {
+                if let datos = url.datosSiNoPasaDe(5 * 1024 * 1024),
+                   AmiiboBase.esFotoSegura(datos) {
                     if tienda.guardarFotoFondoEditor(datos: datos) {
                         disposicion.wrappedValue.fondoEditor =
                             "Foto propia"
                     } else {
-                        aviso = "La foto se ve ahora, pero no se "
-                            + "pudo guardar en el iPhone: al reabrir "
-                            + "la app no estará. Comprueba que queda "
-                            + "espacio libre."
+                        aviso = "La foto no se pudo guardar en el "
+                            + "iPhone y no se ha cambiado: comprueba "
+                            + "que queda espacio libre."
                     }
                 } else {
-                    aviso = "Esa imagen no se pudo leer o pesa más de 5 MB."
+                    aviso = "Esa imagen no se pudo leer, pesa más "
+                        + "de 5 MB o tiene unas dimensiones "
+                        + "imposibles."
                 }
             } else {
                 importar(resultado)
@@ -151,30 +260,53 @@ struct EditorTactilView: View {
         GeometryReader { geo in
             let fondoOjo: Color = Color.black.opacity(0.45)
             ZStack {
-                fondoLienzo
+                // Fondo, píldoras y ojo del lienzo son
+                // vista previa: VoiceOver los recorría
+                // como elementos sueltos (el ojo sin
+                // nombre en español) junto a los botones
+                // de verdad, que sí se eligen (r96).
+                fondoLienzo.accessibilityHidden(true)
                 if disposicion.wrappedValue.rejilla { rejilla(geo.size) }
                 ForEach(disposicion.wrappedValue.elementos.filter { $0.visible }) { elemento in
                     botonTactil(elemento, en: geo.size)
                 }
-                if !disposicion.wrappedValue.botonesCombinados.isEmpty {
+                // Los que caben, como en juego: con decenas
+                // de combinados la fila del editor salía por
+                // los dos lados y tapaba los botones de la
+                // franja inferior del lienzo.
+                let combinadosLienzo = GeometriaTactil
+                    .combinadosQueCaben(
+                        disposicion.wrappedValue,
+                        ancho: geo.size.width)
+                if !combinadosLienzo.isEmpty {
                     HStack(spacing: 6) {
-                        ForEach(disposicion.wrappedValue.botonesCombinados, id: \.self) {
+                        ForEach(combinadosLienzo, id: \.self) { texto in
                             let fondo: Color = Color.black.opacity(0.45)
                             let borde: Color = Color.white.opacity(0.8)
-                            Text($0).font(.caption.bold())
+                            Text(textoSeguroAcotado(texto, maximo: 64))
+                                .font(.caption.bold())
+                                .lineLimit(1)
                                 .foregroundStyle(Color.white)
-                                .padding(.horizontal, 10).padding(.vertical, 6)
+                                .frame(width: GeometriaTactil
+                                    .anchoPildora(texto))
+                                .padding(.vertical, 6)
                                 .background(fondo, in: Capsule())
                                 .overlay(Capsule().stroke(borde))
                         }
                     }
-                    .position(x: geo.size.width / 2, y: geo.size.height - 24)
+                    .opacity(opacidadJuego
+                             ?? disposicion.wrappedValue
+                                 .opacidadGlobal)
+                    .accessibilityHidden(true)
+                    .position(GeometriaTactil.centroPildoras(
+                        disposicion.wrappedValue, en: geo.size))
                 }
                 if disposicion.wrappedValue.botonMostrarOcultar {
                     Image(systemName: "eye")
                         .padding(8)
                         .background(fondoOjo, in: Circle())
                         .foregroundStyle(Color.white)
+                        .accessibilityHidden(true)
                         .position(x: geo.size.width / 2, y: 22)
                 }
             }
@@ -189,12 +321,14 @@ struct EditorTactilView: View {
         switch disposicion.wrappedValue.fondoEditor {
         case "Foto propia":
             if let fotoFondo = tienda.fotoFondoEditor,
-               let imagen = UIImage(data: fotoFondo) {
+               let imagen = AmiiboBase.imagenAcotada(
+                fotoFondo, maximoLado: 1024) {
                 Image(uiImage: imagen).resizable().scaledToFill()
             } else { Color.black }
         case "Último juego":
             if let juegoID, let datos = tienda.caratulas[juegoID],
-               let imagen = UIImage(data: datos) {
+               let imagen = AmiiboBase.imagenAcotada(
+                datos, maximoLado: 1024) {
                 Image(uiImage: imagen).resizable().scaledToFill()
                     .overlay(Color.black.opacity(0.35))
             } else {
@@ -208,15 +342,22 @@ struct EditorTactilView: View {
     }
 
     private func rejilla(_ tamano: CGSize) -> some View {
-        Path { camino in
-            let pasoX = tamano.width / 12, pasoY = tamano.height / 8
-            for i in 1..<12 {
-                camino.move(to: CGPoint(x: pasoX * CGFloat(i), y: 0))
-                camino.addLine(to: CGPoint(x: pasoX * CGFloat(i), y: tamano.height))
+        // Líneas cada tamaño de rejilla (GRID_SIZES),
+        // como drawEditor; antes 12×8 fijas (r61).
+        let paso = CGFloat(max(disposicion.wrappedValue
+                                .tamanoRejilla, 1))
+        return Path { camino in
+            var x = paso
+            while x < tamano.width {
+                camino.move(to: CGPoint(x: x, y: 0))
+                camino.addLine(to: CGPoint(x: x, y: tamano.height))
+                x += paso
             }
-            for i in 1..<8 {
-                camino.move(to: CGPoint(x: 0, y: pasoY * CGFloat(i)))
-                camino.addLine(to: CGPoint(x: tamano.width, y: pasoY * CGFloat(i)))
+            var y = paso
+            while y < tamano.height {
+                camino.move(to: CGPoint(x: 0, y: y))
+                camino.addLine(to: CGPoint(x: tamano.width, y: y))
+                y += paso
             }
         }
         .stroke(Color.white.opacity(0.14), lineWidth: 1)
@@ -226,9 +367,13 @@ struct EditorTactilView: View {
         let base: CGFloat = elemento.id.hasPrefix("stick") || elemento.id == "cruceta" ? 62 : 46
         let lado = base * CGFloat(elemento.escala)
             * CGFloat(disposicion.wrappedValue.espaciado)
-        let x = (CGFloat(elemento.x) + CGFloat(disposicion.wrappedValue.desplazamientoX) * 0.05)
+        let x = CGFloat(GeometriaTactil.desplazado(
+            elemento.x, espaciado: disposicion.wrappedValue.espaciadoX,
+            desplazamiento: disposicion.wrappedValue.desplazamientoX))
             * tamano.width
-        let y = (CGFloat(elemento.y) + CGFloat(disposicion.wrappedValue.desplazamientoY) * 0.05)
+        let y = CGFloat(GeometriaTactil.desplazado(
+            elemento.y, espaciado: disposicion.wrappedValue.espaciadoY,
+            desplazamiento: disposicion.wrappedValue.desplazamientoY))
             * tamano.height
         // Tipos explícitos y cadena partida (CI #71): la expresión
         // entera atascaba el type-checker de Swift.
@@ -240,8 +385,9 @@ struct EditorTactilView: View {
         let elegido: Bool = seleccionado == elemento.id
         let borde: Color = elegido ? tema.primario : colorElemento(elemento)
         let grosor: CGFloat = elegido ? 3 : 1.5
-        let opacidad: Double = elemento.opacidad
-            * disposicion.wrappedValue.opacidadGlobal
+        let opacidad: Double = elemento.opacidadPropia
+            ?? opacidadJuego
+            ?? disposicion.wrappedValue.opacidadGlobal
         let posX: CGFloat = min(max(x, lado / 2),
                                 max(tamano.width - lado / 2, lado / 2))
         let posY: CGFloat = min(max(y, lado / 2),
@@ -264,6 +410,17 @@ struct EditorTactilView: View {
                 .onChanged { valor in
                     if !probando { mover(elemento.id, a: valor.location, en: tamano) }
                 })
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(
+                "Botón \(elemento.etiqueta) del mando en pantalla")
+            .accessibilityAddTraits(
+                elegido
+                    ? AccessibilityTraits(
+                        [.isButton, .isSelected])
+                    : .isButton)
+            .accessibilityHint(probando
+                ? "Toca dos veces para probarlo"
+                : "Toca dos veces para elegirlo y editarlo")
     }
 
     private func colorElemento(_ elemento: ElementoTactil) -> Color {
@@ -280,82 +437,387 @@ struct EditorTactilView: View {
         guard tamano.width > 0, tamano.height > 0,
               let i = disposicion.wrappedValue.elementos.firstIndex(where: { $0.id == id })
         else { return }
-        // El dibujo suma el desplazamiento: al guardar hay
-        // que restarlo, si no cada arrastre derivaba el botón
-        // otro tanto en esa dirección.
-        var nx = Double(punto.x / tamano.width)
-            - disposicion.wrappedValue.desplazamientoX * 0.05
-        var ny = Double(punto.y / tamano.height)
-            - disposicion.wrappedValue.desplazamientoY * 0.05
+        // El snap cae sobre el centro mostrado, en
+        // múltiplos del tamaño de rejilla (EditorModel
+        // .moveTo); antes 24×16 fracciones fijas y sobre
+        // el guardado, así que con desplazamiento el
+        // botón no caía en la línea dibujada (r61). Al
+        // guardar se deshace espaciado/desplazamiento.
+        var mx = Double(punto.x / tamano.width)
+        var my = Double(punto.y / tamano.height)
         if disposicion.wrappedValue.snap {
-            nx = (nx * 24).rounded() / 24
-            ny = (ny * 16).rounded() / 16
+            let g = Double(max(disposicion.wrappedValue
+                                .tamanoRejilla, 1))
+            mx = (mx * Double(tamano.width) / g).rounded()
+                * g / Double(tamano.width)
+            my = (my * Double(tamano.height) / g).rounded()
+                * g / Double(tamano.height)
         }
+        let previo = disposicion.wrappedValue.elementos[i]
+        let nx = GeometriaTactil.inverso(
+            mx, espaciado: disposicion.wrappedValue.espaciadoX,
+            desplazamiento: disposicion.wrappedValue.desplazamientoX,
+            previo: previo.x)
+        let ny = GeometriaTactil.inverso(
+            my, espaciado: disposicion.wrappedValue.espaciadoY,
+            desplazamiento: disposicion.wrappedValue.desplazamientoY,
+            previo: previo.y)
         seleccionado = id
         disposicion.wrappedValue.elementos[i].x = min(max(nx, 0.02), 0.98)
         disposicion.wrappedValue.elementos[i].y = min(max(ny, 0.04), 0.96)
     }
 
+    /// Foto expresa antes de una acción discreta
+    /// (importar, restablecer, usar la global, quitar
+    /// un combinado…): la ventana de 1 s que junta el
+    /// arrastre/slider continuo se la tragaba si caía
+    /// justo tras otro cambio, y deshacer saltaba al
+    /// estado de antes de ese cambio, perdiendo el
+    /// intermedio (EditorModel.begin del original:
+    /// cada acción discreta, un paso).
+    private func fotoDeshacer() {
+        if pilaDeshacer.last != disposicion.wrappedValue {
+            pilaDeshacer.append(disposicion.wrappedValue)
+            if pilaDeshacer.count > 50 {
+                pilaDeshacer.removeFirst()
+            }
+        }
+        ultimaFotoDeshacer = Date()
+    }
+
+    private func deshacer() {
+        // Una foto igual a lo actual (volver a mano al
+        // valor de antes dentro de la ventana de foto)
+        // no cambia nada: onChange no salta, la marca
+        // quedaba puesta y el cambio siguiente se
+        // quedaba sin foto que deshacer (r64).
+        while let ultima = pilaDeshacer.last,
+              ultima == disposicion.wrappedValue {
+            pilaDeshacer.removeLast()
+        }
+        guard let foto = pilaDeshacer.popLast() else { return }
+        deshaciendo = true
+        ultimaFotoDeshacer = nil
+        disposicion.wrappedValue = foto
+        if let seleccionado,
+           !foto.elementos.contains(where: {
+               $0.id == seleccionado
+           }) {
+            self.seleccionado = nil
+        }
+    }
+
     private func vibrarSiToca() {
-        guard disposicion.wrappedValue.vibracion, tienda.ajustes.vibracionApp else { return }
-        let estilo: UIImpactFeedbackGenerator.FeedbackStyle =
-            disposicion.wrappedValue.fuerzaVibracion > 0.66 ? .heavy
-            : disposicion.wrappedValue.fuerzaVibracion > 0.33 ? .medium : .light
-        UIImpactFeedbackGenerator(style: estilo).impactOccurred()
+        guard disposicion.wrappedValue.vibracion,
+              tienda.ajustes.vibracionApp else { return }
+        TactoVibracion.tocar(disposicion.wrappedValue)
     }
 
     private func ajustarAPantalla() {
+        fotoDeshacer()
         disposicion.wrappedValue.espaciado = 1.0
+        disposicion.wrappedValue.espaciadoX = 0
+        disposicion.wrappedValue.espaciadoY = 0
         disposicion.wrappedValue.desplazamientoX = 0
         disposicion.wrappedValue.desplazamientoY = 0
+        // Los gemelos @portrait también: en vertical la
+        // disposición seguía desplazada tras «ajustar»
+        // (r64).
+        disposicion.wrappedValue.espaciadoXVertical = 0
+        disposicion.wrappedValue.espaciadoYVertical = 0
+        disposicion.wrappedValue.desplazamientoXVertical = 0
+        disposicion.wrappedValue.desplazamientoYVertical = 0
         aviso = "Disposición ajustada a la pantalla."
+    }
+
+    /// «+5 %» / «-5 %» / «0 %», como los pasos de
+    /// spacing() del original.
+    private func textoShift(_ fraccion: Double) -> String {
+        let pct = Int((fraccion * 100).rounded())
+        return (pct > 0 ? "+" : "") + "\(pct) %"
     }
 
     // MARK: Editor del elemento elegido
 
-    private func editorElemento(indice: Int) -> some View {
-        let elemento = disposicion.wrappedValue.elementos[indice]
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text("Botón \(elemento.etiqueta)").font(.headline)
-                Spacer()
-                Button("Restablecer") {
-                    if let original = DisposicionTactil.elementosPorDefecto
-                        .first(where: { $0.id == elemento.id }) {
-                        disposicion.wrappedValue.elementos[indice] = original
+    // Por id, no por índice capturado: si la disposición
+    // cambia por fuera (importar, usar la global, otro
+    // frente) y elementos se acorta o se reordena con el
+    // editor abierto, los bindings por índice crasheaban
+    // o editaban otro botón (r34; nombrado en r33).
+    private func indiceElemento(_ id: String) -> Int? {
+        disposicion.wrappedValue.elementos
+            .firstIndex(where: { $0.id == id })
+    }
+
+    @ViewBuilder
+    private func editorElemento(id: String) -> some View {
+        if let elemento = disposicion.wrappedValue.elementos
+            .first(where: { $0.id == id }) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text("Botón \(elemento.etiqueta)").font(.headline)
+                    Spacer()
+                    Button("Restablecer") {
+                        fotoDeshacer()
+                        if let i = indiceElemento(id) {
+                            if let original = DisposicionTactil
+                                .elementosPorDefecto
+                                .first(where: { $0.id == id }) {
+                                disposicion.wrappedValue
+                                    .elementos[i] = original
+                            } else {
+                                // Extra/combinado importado:
+                                // EditorModel.reset le da el
+                                // tamaño por defecto y lo
+                                // muestra, en su sitio; antes
+                                // el botón no hacía nada (r64).
+                                disposicion.wrappedValue
+                                    .elementos[i].escala = 1
+                                disposicion.wrappedValue
+                                    .elementos[i].visible = true
+                            }
+                        }
+                    }
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+                    Button("Ocultar") {
+                        fotoDeshacer()
+                        if let i = indiceElemento(id) {
+                            disposicion.wrappedValue
+                                .elementos[i].visible = false
+                        }
+                        seleccionado = nil
+                    }
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+                }
+                HStack {
+                    Text("Tamaño")
+                    Slider(value: Binding(
+                        get: { disposicion.wrappedValue.elementos
+                            .first(where: { $0.id == id })?.escala
+                            ?? 1.0 },
+                        set: { nuevo in
+                            if let i = indiceElemento(id) {
+                                disposicion.wrappedValue
+                                    .elementos[i].escala = nuevo
+                            }
+                        }),
+                           in: 0.5...4.0, step: 0.1)
+                        .accessibilityLabel("Tamaño del botón")
+                        .accessibilityValue(
+                            formatoJava(elemento.escala, 1) + "×")
+                    Text(formatoJava(elemento.escala, 1) + "×")
+                        .monospacedDigit()
+                }
+                HStack {
+                    Text("Opacidad")
+                    Slider(value: Binding(
+                        get: { disposicion.wrappedValue.elementos
+                            .first(where: { $0.id == id })?
+                            .opacidadPropia ?? 0 },
+                        set: { nuevo in
+                            if let i = indiceElemento(id) {
+                                disposicion.wrappedValue
+                                    .elementos[i].opacidadPropia =
+                                    nuevo < 0.05 ? nil : nuevo
+                                disposicion.wrappedValue
+                                    .elementos[i].opacidad =
+                                    nuevo < 0.05 ? 1 : nuevo
+                            }
+                        }),
+                           // Como el original (OPACITY_NAMES):
+                           // «Como los demás» y 10 a 100 % de
+                           // 10 en 10; la propia sustituye a
+                           // la global (r62).
+                           in: 0...1.0, step: 0.1)
+                        .accessibilityLabel("Opacidad del botón")
+                        .accessibilityValue(
+                            elemento.opacidadPropia.map {
+                                "\(Int(($0 * 100).rounded())) %"
+                            } ?? "Como los demás")
+                    Text(elemento.opacidadPropia.map {
+                        "\(Int(($0 * 100).rounded())) %"
+                    } ?? "Como los demás")
+                        .monospacedDigit()
+                }
+                // Mover solo se podía arrastrando sobre
+                // el lienzo: con VoiceOver o motricidad
+                // reducida el botón se elegía pero no
+                // había forma de cambiarlo de sitio
+                // (los sliders de desplazamiento son de
+                // toda la disposición, no de este botón)
+                // (r89). Mismos topes que al arrastrar.
+                HStack {
+                    Text("Posición horizontal")
+                    Slider(value: Binding(
+                        get: { disposicion.wrappedValue.elementos
+                            .first(where: { $0.id == id })?.x
+                            ?? 0.5 },
+                        set: { nuevo in
+                            if let i = indiceElemento(id) {
+                                disposicion.wrappedValue
+                                    .elementos[i].x =
+                                    min(max(nuevo, 0.02), 0.98)
+                            }
+                        }),
+                           in: 0.02...0.98, step: 0.01)
+                        .accessibilityLabel(
+                            "Posición horizontal del botón")
+                        .accessibilityValue(
+                            "\(Int((elemento.x * 100).rounded())) %")
+                    Text("\(Int((elemento.x * 100).rounded())) %")
+                        .monospacedDigit()
+                }
+                HStack {
+                    Text("Posición vertical")
+                    Slider(value: Binding(
+                        get: { disposicion.wrappedValue.elementos
+                            .first(where: { $0.id == id })?.y
+                            ?? 0.5 },
+                        set: { nuevo in
+                            if let i = indiceElemento(id) {
+                                disposicion.wrappedValue
+                                    .elementos[i].y =
+                                    min(max(nuevo, 0.04), 0.96)
+                            }
+                        }),
+                           in: 0.04...0.96, step: 0.01)
+                        .accessibilityLabel(
+                            "Posición vertical del botón")
+                        .accessibilityValue(
+                            "\(Int((elemento.y * 100).rounded())) %")
+                    Text("\(Int((elemento.y * 100).rounded())) %")
+                        .monospacedDigit()
+                }
+                Picker("Color", selection: Binding(
+                    get: { disposicion.wrappedValue.elementos
+                        .first(where: { $0.id == id })?.color
+                        ?? "Blanco" },
+                    set: { nuevo in
+                        if let i = indiceElemento(id) {
+                            disposicion.wrappedValue
+                                .elementos[i].color = nuevo
+                        }
+                    })) {
+                    ForEach(["Blanco", "Amarillo", "Verde",
+                             "Azul", "Rosa"], id: \.self) {
+                        Text($0).tag($0)
                     }
                 }
-                Button("Ocultar") {
-                    disposicion.wrappedValue.elementos[indice].visible = false
-                    seleccionado = nil
+            }
+            .padding(14)
+            .background(tema.tarjeta,
+                        in: RoundedRectangle(cornerRadius: 16))
+        }
+    }
+
+    private func filaShift(_ titulo: String,
+                           _ valor: Binding<Double>,
+                           _ rango: ClosedRange<Double>,
+                           _ paso: Double,
+                           _ escalaTexto: Double) -> some View {
+        HStack {
+            Text(titulo)
+            Slider(value: valor, in: rango, step: paso)
+                .accessibilityLabel(titulo)
+                .accessibilityValue(
+                    textoShift(valor.wrappedValue * escalaTexto))
+            Text(textoShift(valor.wrappedValue * escalaTexto))
+                .monospacedDigit()
+        }
+    }
+
+    /// La tuya (PressFeel own del original): hasta 4
+    /// pasos, tipo, fuerza 10–100 % de 10 en 10 y espera
+    /// 0–300 ms de 20 en 20 tras el primero (r63).
+    @ViewBuilder private var editorVibracionPropia: some View {
+        let pasos = SensacionVibracion.pasosPropios(
+            disposicion.wrappedValue.vibracionPropia)
+        Text("La tuya: " + SensacionVibracion.describir(
+            pasos.isEmpty
+                ? SensacionVibracion.pasosPropios("click:100:0")
+                : pasos))
+            .font(.caption).foregroundStyle(.secondary)
+        ForEach(Array(pasos.enumerated()), id: \.offset) {
+            indice, paso in
+            Picker("Paso \(indice + 1)",
+                   selection: Binding<String>(
+                    get: { paso.tipo },
+                    set: { nuevo in
+                        var lista = pasos
+                        guard lista.indices.contains(indice)
+                        else { return }
+                        lista[indice].tipo = nuevo
+                        disposicion.wrappedValue
+                            .vibracionPropia =
+                            SensacionVibracion.escribir(lista)
+                    })) {
+                ForEach(SensacionVibracion.tipos, id: \.0) {
+                    Text($0.1).tag($0.0)
                 }
             }
-            HStack {
-                Text("Tamaño")
-                Slider(value: Binding(
-                    get: { disposicion.wrappedValue.elementos[indice].escala },
-                    set: { disposicion.wrappedValue.elementos[indice].escala = $0 }),
-                       in: 0.5...4.0, step: 0.1)
-                Text(String(format: "%.1f×", locale: Locale(identifier: "es_ES"),
-                            elemento.escala)).monospacedDigit()
+            Stepper("Fuerza del paso \(indice + 1): "
+                        + "\(paso.fuerza) %",
+                    value: Binding<Int>(
+                        get: { paso.fuerza },
+                        set: { nuevo in
+                            var lista = pasos
+                            guard lista.indices
+                                .contains(indice) else { return }
+                            lista[indice].fuerza = nuevo
+                            disposicion.wrappedValue
+                                .vibracionPropia =
+                                SensacionVibracion
+                                    .escribir(lista)
+                        }),
+                    in: 10...100, step: 10)
+            if indice > 0 {
+                Stepper("Espera antes del paso "
+                            + "\(indice + 1): \(paso.espera) ms",
+                        value: Binding<Int>(
+                            get: { paso.espera },
+                            set: { nuevo in
+                                var lista = pasos
+                                guard lista.indices
+                                    .contains(indice)
+                                else { return }
+                                lista[indice].espera = nuevo
+                                disposicion.wrappedValue
+                                    .vibracionPropia =
+                                    SensacionVibracion
+                                        .escribir(lista)
+                            }),
+                        in: 0...300, step: 20)
             }
-            HStack {
-                Text("Opacidad")
-                Slider(value: Binding(
-                    get: { disposicion.wrappedValue.elementos[indice].opacidad },
-                    set: { disposicion.wrappedValue.elementos[indice].opacidad = $0 }),
-                       in: 0.2...1.0)
-            }
-            Picker("Color", selection: Binding(
-                get: { disposicion.wrappedValue.elementos[indice].color },
-                set: { disposicion.wrappedValue.elementos[indice].color = $0 })) {
-                ForEach(["Blanco", "Amarillo", "Verde", "Azul", "Rosa"], id: \.self) {
-                    Text($0).tag($0)
+            if pasos.count > 1 {
+                Button("Quitar paso \(indice + 1)",
+                       role: .destructive) {
+                    var lista = pasos
+                    guard lista.indices.contains(indice)
+                    else { return }
+                    lista.remove(at: indice)
+                    if !lista.isEmpty {
+                        lista[0].espera = 0
+                    }
+                    disposicion.wrappedValue.vibracionPropia =
+                        SensacionVibracion.escribir(lista)
                 }
+                .frame(minHeight: 44, alignment: .leading)
+                .contentShape(Rectangle())
             }
         }
-        .padding(14)
-        .background(tema.tarjeta, in: RoundedRectangle(cornerRadius: 16))
+        if pasos.count < 4 {
+            Button("Añadir paso") {
+                var lista = pasos
+                lista.append(.init(tipo: "tick",
+                                   fuerza: 100, espera: 40))
+                disposicion.wrappedValue.vibracionPropia =
+                    SensacionVibracion.escribir(lista)
+            }
+            .frame(minHeight: 44, alignment: .leading)
+            .contentShape(Rectangle())
+        }
     }
 
     // MARK: Ajustes generales del mando
@@ -390,17 +852,75 @@ struct EditorTactilView: View {
                        isOn: disposicion.sticksNacenBajoPulgar)
                 Toggle("El stick derecho gira la cámara al deslizar",
                        isOn: disposicion.stickDerechoCamara)
-                Toggle("Invertir stick derecho", isOn: disposicion.invertirStickDerecho)
+                Toggle("Invertir stick derecho arriba/abajo", isOn: disposicion.invertirStickDerecho)
+                Toggle("Invertir stick derecho izquierda/derecha", isOn: disposicion.invertirStickDerechoX)
+                Toggle("Toque junto a los botones va al juego", isOn: disposicion.toqueJuntoBotones)
                 HStack {
                     Text("Sensibilidad de deslizar")
-                    Slider(value: disposicion.sensibilidadDeslizar, in: 0.25...2.0)
+                    // ControllerSettings.SWIPE: 25 a 300 %
+                    // de 5 en 5 (TouchPage.SLIDER_STEP;
+                    // r60 lo dejó de uno en uno, r61).
+                    Slider(value: disposicion.sensibilidadDeslizar,
+                           in: 0.25...3.0, step: 0.05)
+                        .accessibilityLabel("Sensibilidad de deslizar")
+                        .accessibilityValue(
+                            "\(Int((disposicion.wrappedValue.sensibilidadDeslizar * 100).rounded())) %")
+                    Text("\(Int((disposicion.wrappedValue.sensibilidadDeslizar * 100).rounded())) %")
+                        .monospacedDigit()
                 }
             }
             Section("Aspecto y háptica") {
+                // Mostrar (AutoHide.mode del original):
+                // automático se esconde con mando físico,
+                // siempre no, nunca no sale (r62).
+                Picker("Mostrar", selection: disposicion.mostrarMando) {
+                    ForEach(["Automático", "Siempre", "Nunca"],
+                            id: \.self) { Text($0).tag($0) }
+                }
                 HStack {
                     Text("Opacidad general")
-                    Slider(value: disposicion.opacidadGlobal, in: 0.2...1.0)
+                    // ControllerSettings.OPACITY: 10 a
+                    // 100 % de 5 en 5 (SLIDER_STEP, r61).
+                    Slider(value: Binding(
+                        get: { disposicion.wrappedValue
+                            .opacidadGlobal },
+                        set: { nuevo in
+                            disposicion.wrappedValue
+                                .opacidadGlobal = nuevo
+                            disposicion.wrappedValue
+                                .opacidadGlobalFijada = true
+                        }),
+                           in: 0.1...1.0, step: 0.05)
+                        .accessibilityLabel("Opacidad general")
+                        .accessibilityValue(
+                            "\(Int((disposicion.wrappedValue.opacidadGlobal * 100).rounded())) %")
+                    Text("\(Int((disposicion.wrappedValue.opacidadGlobal * 100).rounded())) %")
+                        .monospacedDigit()
                 }
+                if let opacidadJuego {
+                    Text("En este juego manda su opacidad del "
+                         + "\(Int((opacidadJuego * 100).rounded())) % "
+                         + "(Controles de su página o menú en el "
+                         + "juego); esta es la de la disposición.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                HStack {
+                    Text("Tamaño")
+                    // ControllerSettings.SIZE: 60–250 %
+                    // de 5 en 5; era «Espaciado» 70–140 %
+                    // escalando el lado (r61).
+                    Slider(value: disposicion.espaciado,
+                           in: 0.6...2.5, step: 0.05)
+                        .accessibilityLabel("Tamaño de los controles")
+                        .accessibilityValue(
+                            "\(Int((disposicion.wrappedValue.espaciado * 100).rounded())) %")
+                    Text("\(Int((disposicion.wrappedValue.espaciado * 100).rounded())) %")
+                        .monospacedDigit()
+                }
+                // Fit del original: encoge en ventana
+                // corta; antes no existía (r63).
+                Toggle("Ajustar a pantalla",
+                       isOn: disposicion.ajustarPantalla)
                 Picker("Aspecto", selection: disposicion.skin) {
                     ForEach(["Plano", "Negrita"], id: \.self) { Text($0).tag($0) }
                 }
@@ -412,16 +932,50 @@ struct EditorTactilView: View {
                     .font(.caption).foregroundStyle(.secondary)
                 Toggle("Vibración al pulsar", isOn: disposicion.vibracion)
                 if disposicion.wrappedValue.vibracion {
+                    // PressFeel del original: preset o la
+                    // tuya de hasta 4 pasos (r63).
+                    Picker("Vibración",
+                           selection: disposicion
+                               .sensacionVibracion) {
+                        ForEach(SensacionVibracion.presets,
+                                id: \.0) { preset in
+                            Text(preset.1).tag(preset.0)
+                        }
+                    }
+                    if disposicion.wrappedValue
+                        .sensacionVibracion == "own" {
+                        editorVibracionPropia
+                    }
+                    Button("Probar vibración") {
+                        TactoVibracion.tocar(
+                            disposicion.wrappedValue)
+                    }
+                    .frame(minHeight: 44, alignment: .leading)
+                    .contentShape(Rectangle())
                     HStack {
                         Text("Fuerza")
-                        Slider(value: disposicion.fuerzaVibracion, in: 0...1)
+                        // PressFeel.STRENGTH: 10 a 100 %
+                        // de 5 en 5 (SLIDER_STEP, r61).
+                        Slider(value: disposicion.fuerzaVibracion,
+                               in: 0.1...1.0, step: 0.05)
+                            .accessibilityLabel("Fuerza de vibración")
+                            .accessibilityValue(
+                                "\(Int((disposicion.wrappedValue.fuerzaVibracion * 100).rounded())) %")
+                        Text("\(Int((disposicion.wrappedValue.fuerzaVibracion * 100).rounded())) %")
+                            .monospacedDigit()
                     }
                 }
+                // AutoHide.AFTER del original: 0, 5, 10, 30.
+                // El 3 solo sale si ya estaba guardado de la
+                // versión anterior, para no cambiarlo solo.
                 Picker("Ocultar tras no tocar", selection: disposicion.ocultarTrasSegundos) {
                     Text("Nunca").tag(0)
-                    Text("3 segundos").tag(3)
+                    if disposicion.wrappedValue.ocultarTrasSegundos == 3 {
+                        Text("3 segundos (guardado)").tag(3)
+                    }
                     Text("5 segundos").tag(5)
                     Text("10 segundos").tag(10)
+                    Text("30 segundos").tag(30)
                 }
             }
             Section("Editor") {
@@ -431,23 +985,110 @@ struct EditorTactilView: View {
                     }
                 }
                 Button("Elegir foto de fondo") { selector = .fondo }
+                    .frame(minHeight: 44, alignment: .leading)
+                    .contentShape(Rectangle())
                 Toggle("Rejilla", isOn: disposicion.rejilla)
                 Toggle("Ajustar a la rejilla (snap)", isOn: disposicion.snap)
+                Picker("Tamaño de la rejilla",
+                       selection: disposicion.tamanoRejilla) {
+                    ForEach([8, 12, 16, 24, 32], id: \.self) {
+                        Text("\($0) dp").tag($0)
+                    }
+                }
+                // Spacing and offset del original: ±20 %
+                // de 1 en 1; el espaciado separa centros
+                // desde el medio (shifted) y el
+                // desplazamiento mueve todos (r61). Solo
+                // apaisado: el juego iPhone va en apaisado.
                 HStack {
-                    Text("Espaciado")
-                    Slider(value: disposicion.espaciado, in: 0.7...1.4)
+                    Text("Espaciado horizontal")
+                    Slider(value: disposicion.espaciadoX,
+                           in: -0.2...0.2, step: 0.01)
+                        .accessibilityLabel("Espaciado horizontal")
+                        .accessibilityValue(
+                            textoShift(disposicion.wrappedValue.espaciadoX))
+                    Text(textoShift(disposicion.wrappedValue.espaciadoX))
+                        .monospacedDigit()
+                }
+                HStack {
+                    Text("Espaciado vertical")
+                    Slider(value: disposicion.espaciadoY,
+                           in: -0.2...0.2, step: 0.01)
+                        .accessibilityLabel("Espaciado vertical")
+                        .accessibilityValue(
+                            textoShift(disposicion.wrappedValue.espaciadoY))
+                    Text(textoShift(disposicion.wrappedValue.espaciadoY))
+                        .monospacedDigit()
                 }
                 HStack {
                     Text("Desplazamiento horizontal")
-                    Slider(value: disposicion.desplazamientoX, in: -1...1)
+                    Slider(value: disposicion.desplazamientoX,
+                           in: -4...4, step: 0.2)
+                        .accessibilityLabel("Desplazamiento horizontal")
+                        .accessibilityValue(
+                            textoShift(disposicion.wrappedValue.desplazamientoX * 0.05))
+                    Text(textoShift(disposicion.wrappedValue.desplazamientoX * 0.05))
+                        .monospacedDigit()
                 }
                 HStack {
                     Text("Desplazamiento vertical")
-                    Slider(value: disposicion.desplazamientoY, in: -1...1)
+                    Slider(value: disposicion.desplazamientoY,
+                           in: -4...4, step: 0.2)
+                        .accessibilityLabel("Desplazamiento vertical")
+                        .accessibilityValue(
+                            textoShift(disposicion.wrappedValue.desplazamientoY * 0.05))
+                    Text(textoShift(disposicion.wrappedValue.desplazamientoY * 0.05))
+                        .monospacedDigit()
                 }
+                // Los mismos en vertical (@portrait del
+                // original): mandan si la ventana va en
+                // vertical y viajan en el .pnc (r63).
+                Text("En vertical")
+                    .font(.caption).foregroundStyle(.secondary)
+                filaShift("Espaciado horizontal (vertical)",
+                          disposicion.espaciadoXVertical,
+                          -0.2...0.2, 0.01, 1)
+                filaShift("Espaciado vertical (vertical)",
+                          disposicion.espaciadoYVertical,
+                          -0.2...0.2, 0.01, 1)
+                filaShift("Desplazamiento horizontal (vertical)",
+                          disposicion.desplazamientoXVertical,
+                          -4...4, 0.2, 0.05)
+                filaShift("Desplazamiento vertical (vertical)",
+                          disposicion.desplazamientoYVertical,
+                          -4...4, 0.2, 0.05)
+                Text("El lienzo de arriba es apaisado: estos cuatro mandan al jugar en vertical y aquí no se ven mover.")
+                    .font(.caption).foregroundStyle(.secondary)
+                // TouchControls confirma el reset de la
+                // disposición; aquí un toque devolvía todo
+                // (botones, combinados, fondo, ajustes) a
+                // los valores por defecto sin preguntar.
                 Button("Restablecer disposición", role: .destructive) {
-                    disposicion.wrappedValue = DisposicionTactil()
-                    seleccionado = nil
+                    confirmarRestablecer = true
+                }
+                .frame(minHeight: 44, alignment: .leading)
+                .contentShape(Rectangle())
+                .confirmationDialog(
+                    "¿Restablecer la disposición?",
+                    isPresented: $confirmarRestablecer,
+                    titleVisibility: .visible) {
+                    Button("Seguir sin restablecer",
+                           role: .cancel) {}
+                    Button("Restablecer", role: .destructive) {
+                        // Solo el layout, como resetAll del
+                        // original: antes caían también
+                        // opacidad, vibración, skin, fondo,
+                        // combinados y demás ajustes, que
+                        // el diálogo ni prometía (r65).
+                        fotoDeshacer()
+                        disposicion.wrappedValue.elementos =
+                            DisposicionTactil.elementosPorDefecto
+                        seleccionado = nil
+                    }
+                } message: {
+                    Text(esGlobal
+                         ? "Cada control vuelve a su sitio y tamaño por defecto, para todos los juegos; los juegos con disposición propia la conservan. Tus ajustes, combinados, skin y fondo se quedan."
+                         : "Cada control de este juego vuelve a su sitio y tamaño por defecto. Tus ajustes, combinados, skin y fondo se quedan.")
                 }
             }
             Section("Botones combinados") {
@@ -455,29 +1096,95 @@ struct EditorTactilView: View {
                     Text("Ninguno. Un botón combinado pulsa varios a la vez.")
                         .foregroundStyle(.secondary)
                 } else {
-                    ForEach(disposicion.wrappedValue.botonesCombinados, id: \.self) {
-                        Text($0)
-                    }
-                    .onDelete { disposicion.wrappedValue.botonesCombinados
-                        .remove(atOffsets: $0) }
-                }
-                Menu("Añadir botón combinado") {
-                    ForEach(["ZL+ZR", "L+R", "−++", "A+B", "X+Y"], id: \.self) { combo in
-                        Button(combo) {
-                            if !disposicion.wrappedValue.botonesCombinados.contains(combo) {
-                                disposicion.wrappedValue.botonesCombinados.append(combo)
+                    // Por posición, no por texto: una
+                    // disposición importada con el mismo
+                    // combinado dos veces rompía la identidad
+                    // y el borrado debe seguir cayendo en la
+                    // fila tocada (r33). Botón explícito, no
+                    // .onDelete: esto vive en un ScrollView,
+                    // no en un List, y el deslizamiento para
+                    // borrar nunca existió — un combinado no
+                    // se podía quitar sin restablecer todo
+                    // (r34; nombrado en r33).
+                    ForEach(Array(disposicion.wrappedValue
+                        .botonesCombinados.enumerated()),
+                            id: \.offset) { posicion, combo in
+                        HStack {
+                            Text(combo)
+                            Spacer()
+                            Button(role: .destructive) {
+                                // Y que en esa posición siga
+                                // el combinado tocado: si la
+                                // lista cambió entre el render
+                                // y el toque, caía otra fila
+                                // (r35). Con duplicados sigue
+                                // cayendo la tocada (r33).
+                                if disposicion.wrappedValue
+                                    .botonesCombinados.indices
+                                    .contains(posicion),
+                                   disposicion.wrappedValue
+                                    .botonesCombinados[posicion]
+                                    == combo {
+                                    fotoDeshacer()
+                                    disposicion.wrappedValue
+                                        .botonesCombinados
+                                        .remove(at: posicion)
+                                }
+                            } label: {
+                                // Objetivo 44 pt (r89): el
+                                // icono solo medía ~20 y es
+                                // el botón de quitar.
+                                Image(systemName: "trash")
+                                    .frame(minWidth: 44,
+                                           minHeight: 44)
+                                    .contentShape(Rectangle())
                             }
+                            .accessibilityLabel(
+                                "Quitar botón combinado \(combo)")
                         }
                     }
                 }
-            }
-            Section("Compartir disposición (.pnc)") {
-                if let urlExportacion {
-                    ShareLink(item: urlExportacion) {
-                        Label("Compartir como .pnc", systemImage: "square.and.arrow.up")
+                Menu("Añadir botón combinado") {
+                    ForEach(["ZL+ZR", "L+R", "−++", "A+B", "X+Y"], id: \.self) { combo in
+                        // Ya añadido (r94): tocarlo no
+                        // hacía nada y el menú no decía
+                        // cuáles estaban ya; marca y
+                        // deshabilitado, como Ordenar/Vista.
+                        let yaEsta = disposicion.wrappedValue
+                            .botonesCombinados.contains(combo)
+                        Button {
+                            if !yaEsta {
+                                disposicion.wrappedValue.botonesCombinados.append(combo)
+                            }
+                        } label: {
+                            if yaEsta {
+                                Label(combo,
+                                      systemImage: "checkmark")
+                            } else { Text(combo) }
+                        }
+                        .disabled(yaEsta)
                     }
                 }
+                .frame(minHeight: 44, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            Section("Compartir disposición (.pnc)") {
+                // Bajo demanda: antes cada cambio de la
+                // disposición (cada tick de arrastre/slider)
+                // reempaquetaba el .pnc y reescribía el
+                // temporal en el hilo principal.
+                Button {
+                    prepararExportacion()
+                    exportandoDisposicion = true
+                } label: {
+                    Label("Compartir como .pnc",
+                          systemImage: "square.and.arrow.up")
+                }
+                .frame(minHeight: 44, alignment: .leading)
+                .contentShape(Rectangle())
                 Button("Importar disposición (.pnc, RetroArch o ARMSX2)") { selector = .pnc }
+                    .frame(minHeight: 44, alignment: .leading)
+                    .contentShape(Rectangle())
                 Text("El .pnc es el del original: zip v2 con controls.json, "
                      + "el mismo que exporta e importa Peanuts Native en Android. "
                      + "También se lee el .pnc de texto de la versión 1, un "
@@ -486,9 +1193,36 @@ struct EditorTactilView: View {
                      + "disposición como en el original.")
                     .font(.caption).foregroundStyle(.secondary)
             }
-            .onAppear { prepararExportacion() }
-            .onChange(of: disposicion.wrappedValue) { _, _ in
-                prepararExportacion()
+            .sheet(isPresented: $exportandoDisposicion) {
+                NavigationStack {
+                    Form {
+                        if let urlExportacion {
+                            ShareLink(item: urlExportacion) {
+                                Label("Compartir como .pnc",
+                                      systemImage:
+                                        "square.and.arrow.up")
+                            }
+                            if let notaExportacion {
+                                Text(notaExportacion)
+                                    .foregroundStyle(.secondary)
+                            }
+                        } else {
+                            Text("No se pudo preparar el .pnc: "
+                                 + "comprueba que queda espacio "
+                                 + "libre.")
+                                .foregroundStyle(.secondary)
+                        }
+                    }.temaFormulario()
+                    .navigationTitle("Compartir disposición")
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("Cerrar") {
+                                exportandoDisposicion = false
+                            }
+                        }
+                    }
+                }
+                .presentationDetents([.medium])
             }
         }
         .padding(14)
@@ -498,11 +1232,27 @@ struct EditorTactilView: View {
     /// El .pnc v2 listo para compartir, en un archivo temporal con su
     /// nombre; se rehace cuando la disposición cambia.
     private func prepararExportacion() {
+        let noCaben = FormatoPncV2.extrasQueNoCaben(
+            disposicion.wrappedValue)
+        notaExportacion = noCaben > 0
+            ? "El .pnc del original admite 24 controles "
+                + "por pantalla: \(noCaben) botón(es) "
+                + "combinado(s) no caben y no viajan en "
+                + "este archivo (en la app se quedan)."
+            : nil
         let paquete = FormatoPncV2.paquete(de: disposicion.wrappedValue)
-        guard let datos = try? FormatoPncV2.escribir(paquete) else { return }
+        guard let datos = try? FormatoPncV2.escribir(paquete) else {
+            // Sin esto Compartir seguía ofreciendo la
+            // disposición anterior como si fuera la de ahora.
+            urlExportacion = nil
+            return
+        }
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("Mi disposición.pnc")
-        guard (try? datos.write(to: url, options: .atomic)) != nil else { return }
+        guard (try? datos.write(to: url, options: .atomic)) != nil else {
+            urlExportacion = nil
+            return
+        }
         urlExportacion = url
     }
 
@@ -515,18 +1265,22 @@ struct EditorTactilView: View {
             aviso = mensajeErrorSelector(error, que: "la disposición")
             return
         }
-        guard let url = urls.first else { return }
+        guard let url = urls.first else {
+            aviso = "El selector no devolvió ningún archivo. "
+                + "Inténtalo de nuevo."
+            return
+        }
         let accediendo = url.startAccessingSecurityScopedResource()
         defer { if accediendo { url.stopAccessingSecurityScopedResource() } }
-        let tamano = (try? url.resourceValues(
-            forKeys: [.fileSizeKey]))?.fileSize ?? 0
-        guard tamano <= 64 << 20,
-              let datos = try? Data(contentsOf: url) else {
+        // Lectura por trozos con tope: sin tamaño en disco
+        // el «?? 0» dejaba cargar entero un archivo enorme.
+        guard let datos = url.datosSiNoPasaDe(64 << 20) else {
             aviso = "No se pudo leer ese archivo o pesa más de "
                 + "64 MB: una disposición no pesa eso."
             return
         }
         if let convertido = ImportarMandos.convertir(datos) {
+            fotoDeshacer()
             disposicion.wrappedValue = convertido.disposicion
             seleccionado = nil
             aviso = convertido.fuera.isEmpty
@@ -534,25 +1288,39 @@ struct EditorTactilView: View {
                 : "Disposición de \(convertido.origen) importada y convertida. "
                     + "Queda fuera, porque no tiene botón de Switch o esta "
                     + "traducción aún no lo tiene: "
-                    + convertido.fuera.joined(separator: "; ") + "."
+                    + convertido.fuera.prefix(20).map {
+                        textoSeguroAcotado($0, maximo: 256)
+                    }.joined(separator: "; ")
+                    + (convertido.fuera.count > 20
+                       ? "; y \(convertido.fuera.count - 20) cosas más"
+                       : "") + "."
             return
         }
         do {
             let paquete = try FormatoPncV2.leer(datos)
             let (nueva, quedaFuera) = FormatoPncV2.disposicion(de: paquete)
+            fotoDeshacer()
             disposicion.wrappedValue = nueva
             seleccionado = nil
             aviso = quedaFuera.isEmpty
                 ? "Disposición importada."
                 : "Disposición importada. Queda fuera, porque esta "
                     + "traducción aún no lo tiene: "
-                    + quedaFuera.joined(separator: "; ") + "."
+                    + quedaFuera.prefix(20).map {
+                        textoSeguroAcotado($0, maximo: 256)
+                    }.joined(separator: "; ")
+                    + (quedaFuera.count > 20
+                       ? "; y \(quedaFuera.count - 20) cosas más"
+                       : "") + "."
             return
         } catch let error as FormatoPncV2.ErrorPnc {
             // Legado: el JSON propio que compartía esta traducción
             // antes del .pnc v2 se sigue leyendo.
-            if let nueva = try? JSONDecoder().decode(DisposicionTactil.self,
-                                                     from: datos) {
+            if !ValorJSON.anidamientoExcesivo(
+                    String(decoding: datos, as: UTF8.self)),
+               let nueva = try? JSONDecoder().decode(
+                    DisposicionTactil.self, from: datos) {
+                fotoDeshacer()
                 disposicion.wrappedValue = nueva
                 seleccionado = nil
                 aviso = "Disposición importada (formato propio anterior)."
@@ -571,27 +1339,175 @@ struct EditorTactilView: View {
 /// su lienzo 16:9 con la base sin factor de pantalla; en pantalla
 /// completa el factor crece con el alto (nunca encoge bajo la
 /// base del editor), como el `u` del front (DmGamepad.m).
+/// Tocar la sensación elegida (PressFeel/PressHaptics
+/// del original, con el motor de iOS): preset o pasos
+/// propios, fuerza general escalando cada paso y su
+/// espera antes de sonar (r63).
+enum TactoVibracion {
+    /// Generación de la última pulsación: una nueva
+    /// tira los pasos de la anterior aún por sonar,
+    /// como PressHaptics.play del original; sin esto
+    /// pulsaciones rápidas solapaban pasos viejos
+    /// con los nuevos (r65). Solo hilo principal.
+    private static var generacion = 0
+    static func tocar(_ disposicion: DisposicionTactil) {
+        generacion += 1
+        let mia = generacion
+        guard let pasos = SensacionVibracion.pasos(
+            sensacion: disposicion.sensacionVibracion,
+            propia: disposicion.vibracionPropia) else {
+            let estilo: UIImpactFeedbackGenerator
+                .FeedbackStyle =
+                disposicion.fuerzaVibracion > 0.66 ? .heavy
+                : disposicion.fuerzaVibracion > 0.33
+                    ? .medium : .light
+            UIImpactFeedbackGenerator(style: estilo)
+                .impactOccurred()
+            return
+        }
+        var cuando = 0.0
+        for (i, paso) in pasos.enumerated() {
+            // Cada paso dura (PREDEFINED_MS del
+            // original): la espera va tras el paso
+            // anterior, no desde la pulsación; el doble
+            // clic sonaba a 60 ms y el pop a la vez
+            // consigo mismo (r64).
+            cuando += (Double(paso.espera)
+                       + (i > 0 ? 50 : 0)) / 1000
+            let estilo: UIImpactFeedbackGenerator
+                .FeedbackStyle =
+                paso.tipo == "thud" || paso.tipo == "spin"
+                    ? .heavy
+                    : paso.tipo == "click"
+                        || paso.tipo == "quick_fall"
+                        ? .medium : .light
+            let intensidad = CGFloat(min(1, max(0.01,
+                Double(paso.fuerza) / 100
+                    * disposicion.fuerzaVibracion)))
+            // asyncAfter cuenta uptime: suspendida la
+            // app entre pasos, el resto sonaba al
+            // volver, minutos después de la pulsación.
+            // Plazo de pared con margen: tarde = fuera.
+            let plazo = Date().addingTimeInterval(cuando)
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + cuando) {
+                guard mia == generacion,
+                      Date() <= plazo
+                          .addingTimeInterval(0.25)
+                else { return }
+                UIImpactFeedbackGenerator(style: estilo)
+                    .impactOccurred(intensity: intensidad)
+            }
+        }
+    }
+}
+
 enum GeometriaTactil {
     static func lado(_ elemento: ElementoTactil,
                      disposicion: DisposicionTactil,
                      en tamano: CGSize) -> CGFloat {
         let base: CGFloat = elemento.id.hasPrefix("stick")
             || elemento.id == "cruceta" ? 62 : 46
-        let factor: CGFloat = min(max(tamano.height / 360, 1), 1.4)
+        // Fit del original (unitSize): ventana corta
+        // (<340 pt) encoge todo con ella si ajustar está
+        // encendido; apagado, la base de siempre (r63).
+        // La dimensión corta manda: en vertical el alto
+        // (874) inflaba el lado a 1,4× y los botones
+        // crecían un 25 % al girar, contra el tamaño
+        // físico del original (r64).
+        let corta = min(tamano.width, tamano.height)
+        let factor: CGFloat = disposicion.ajustarPantalla
+            && corta < 340
+            ? max(corta, 1) / 340
+            : min(max(corta / 360, 1), 1.4)
         return base * CGFloat(elemento.escala)
             * CGFloat(disposicion.espaciado) * factor
+    }
+
+    /// ControllerSettings.shifted: el centro se aleja
+    /// del medio el espaciado (signo según el lado; en
+    /// el medio no se mueve) y luego el desplazamiento
+    /// (guardado en unidades de 5 %, r61).
+    static func desplazado(_ v: Double, espaciado: Double,
+                           desplazamiento: Double) -> Double {
+        let signo: Double = v > 0.5 ? 1 : v < 0.5 ? -1 : 0
+        return v + signo * espaciado + desplazamiento * 0.05
+    }
+
+    /// El guardado que se muestra en `mostrado`: con
+    /// espaciado negativo hay dos candidatos y manda el
+    /// cercano al previo (arrastre continuo).
+    static func inverso(_ mostrado: Double, espaciado: Double,
+                        desplazamiento: Double,
+                        previo: Double) -> Double {
+        let base = mostrado - desplazamiento * 0.05
+        var candidatos: [Double] = []
+        if base - espaciado > 0.5 { candidatos.append(base - espaciado) }
+        if base + espaciado < 0.5 { candidatos.append(base + espaciado) }
+        if abs(base - 0.5) < 1e-9 { candidatos.append(0.5) }
+        return candidatos.min {
+            abs($0 - previo) < abs($1 - previo)
+        } ?? base
     }
 
     static func centro(_ elemento: ElementoTactil,
                        disposicion: DisposicionTactil,
                        en tamano: CGSize) -> CGPoint {
         let lado = lado(elemento, disposicion: disposicion, en: tamano)
-        let x = (CGFloat(elemento.x)
-            + CGFloat(disposicion.desplazamientoX) * 0.05) * tamano.width
-        let y = (CGFloat(elemento.y)
-            + CGFloat(disposicion.desplazamientoY) * 0.05) * tamano.height
+        // En vertical mandan spacing/offset @portrait
+        // del original; en apaisado, los de siempre (r63).
+        let vertical = tamano.height > tamano.width
+        let x = CGFloat(desplazado(
+            elemento.x,
+            espaciado: vertical
+                ? disposicion.espaciadoXVertical
+                : disposicion.espaciadoX,
+            desplazamiento: vertical
+                ? disposicion.desplazamientoXVertical
+                : disposicion.desplazamientoX))
+            * tamano.width
+        let y = CGFloat(desplazado(
+            elemento.y,
+            espaciado: vertical
+                ? disposicion.espaciadoYVertical
+                : disposicion.espaciadoY,
+            desplazamiento: vertical
+                ? disposicion.desplazamientoYVertical
+                : disposicion.desplazamientoY))
+            * tamano.height
         return CGPoint(x: min(max(x, lado / 2), max(tamano.width - lado / 2, lado / 2)),
                        y: min(max(y, lado / 2), max(tamano.height - lado / 2, lado / 2)))
+    }
+
+    /// Centro de la fila de píldoras combinadas: su sitio
+    /// (centro abajo) con spacing/offset de la orientación,
+    /// como un control más; antes la fila ignoraba ambos
+    /// y dibujo/toque no seguían al resto (r63).
+    static func centroPildoras(
+        _ disposicion: DisposicionTactil,
+        en tamano: CGSize) -> CGPoint {
+        let vertical = tamano.height > tamano.width
+        let x = CGFloat(desplazado(
+            0.5,
+            espaciado: vertical
+                ? disposicion.espaciadoXVertical
+                : disposicion.espaciadoX,
+            desplazamiento: vertical
+                ? disposicion.desplazamientoXVertical
+                : disposicion.desplazamientoX)) * tamano.width
+        let baseY = tamano.height > 0
+            ? Double((tamano.height - 24) / tamano.height) : 0.5
+        let y = CGFloat(desplazado(
+            baseY,
+            espaciado: vertical
+                ? disposicion.espaciadoYVertical
+                : disposicion.espaciadoY,
+            desplazamiento: vertical
+                ? disposicion.desplazamientoYVertical
+                : disposicion.desplazamientoY)) * tamano.height
+        return CGPoint(
+            x: min(max(x, 24), max(tamano.width - 24, 24)),
+            y: min(max(y, 18), max(tamano.height - 18, 18)))
     }
 
     static func color(_ elemento: ElementoTactil) -> Color {
@@ -627,8 +1543,33 @@ enum GeometriaTactil {
         }
     }
 
+    /// Vivo en juego: pulsa algo o es de los que no
+    /// pulsan por diseño (Inicio/Captura/sticks/cruceta).
+    /// Un extra con etiqueta desconocida se dibujaba y
+    /// robaba toques sin pulsar nada (r75).
+    static func vivo(_ elemento: ElementoTactil) -> Bool {
+        ["home", "capture", "stickL", "stickR", "cruceta"]
+            .contains(elemento.id)
+            || bits(id: elemento.id,
+                    etiqueta: elemento.etiqueta) != 0
+    }
+
     static func bitsCombinado(_ texto: String) -> UInt64 {
         var mascara: UInt64 = 0
+        // El «+» como botón solo se escribe «+» a secas o
+        // pegado a otro separador («−++», «A++»): una parte
+        // vacía suelta es una etiqueta vacía o un «A+»
+        // truncado, y antes pulsaba + igualmente (un extra
+        // importado sin pulsaciones pausaba el juego).
+        let limpio = texto.trimmingCharacters(in: .whitespaces)
+        // «+A» también es Plus+A: el «+» inicial pegado a
+        // un nombre es el botón, no el separador (el
+        // separador va entre nombres). Sin esto la
+        // píldora importada pulsaba solo A.
+        if limpio == "+" || limpio.contains("++")
+            || (limpio.hasPrefix("+") && limpio.count > 1) {
+            mascara |= 1 << 10
+        }
         for parte in texto.split(separator: "+",
                                  omittingEmptySubsequences: false) {
             let nombre = parte.trimmingCharacters(in: .whitespaces)
@@ -644,7 +1585,7 @@ enum GeometriaTactil {
             case "R": mascara |= 1 << 7
             case "ZL": mascara |= 1 << 8
             case "ZR": mascara |= 1 << 9
-            case "", "PLUS": mascara |= 1 << 10
+            case "PLUS": mascara |= 1 << 10
             case "−", "-", "MINUS": mascara |= 1 << 11
             case "LEFT", "←": mascara |= 1 << 12
             case "UP", "↑": mascara |= 1 << 13
@@ -664,8 +1605,48 @@ enum GeometriaTactil {
         _ disposicion: DisposicionTactil) -> [String] {
         let etiquetasExtra = Set(disposicion.elementos
             .filter { $0.id.hasPrefix("extra") }.map(\.etiqueta))
-        return disposicion.botonesCombinados
-            .filter { !etiquetasExtra.contains($0) }
+        // Sin repetidos: una disposición importada con el
+        // mismo combinado dos veces rompía la identidad
+        // del ForEach (id: \.self) en lienzo, vista previa
+        // y juego, y duplicaba su zona de toque (r33).
+        // El decode ya deduplica; la importación en
+        // memoria, no siempre.
+        // Sin pulsación (« », «XYZ») no se dibuja ni
+        // roba toques; sigue en el editor para quitarlo
+        // (r75).
+        return sinDuplicados(disposicion.botonesCombinados
+            .filter { !etiquetasExtra.contains($0)
+                && bitsCombinado($0) != 0 })
+    }
+
+    /// Ancho estimado de una píldora, el mismo al dibujar y
+    /// al tocar: el texto se recorta a 16 caracteres en
+    /// pantalla y la estimación sigue ese recorte.
+    static func anchoPildora(_ texto: String) -> CGFloat {
+        CGFloat(min(texto.count, 16)) * 8 + 26
+    }
+
+    /// Combinados que caben en la fila de abajo con ese
+    /// ancho: con una disposición importada de decenas, la
+    /// fila centrada salía por los dos lados, las píldoras
+    /// visibles no coincidían con sus zonas de toque y la
+    /// franja inferior robaba toques a la pantalla del
+    /// juego. Los que no caben siguen en el editor, donde
+    /// se pueden quitar; en juego entran los primeros que
+    /// caben (al menos uno, centrado).
+    static func combinadosQueCaben(
+        _ disposicion: DisposicionTactil, ancho: CGFloat) -> [String] {
+        var salida: [String] = []
+        var ocupado: CGFloat = 0
+        for texto in combinadosSinSitio(disposicion) {
+            let suma = ocupado
+                + (salida.isEmpty ? 0 : 6) + anchoPildora(texto)
+            if suma > ancho - 8, !salida.isEmpty { break }
+            salida.append(texto)
+            ocupado = suma
+            if suma > ancho - 8 { break }
+        }
+        return salida
     }
 }
 
@@ -688,7 +1669,7 @@ struct ElementoTactilDibujo: View {
     let disposicion: DisposicionTactil
     let elemento: ElementoTactil
     let tamano: CGSize
-    var opacidadJuego: Double = 1
+    var opacidadJuego: Double? = nil
     var pulsado = false
     var eje: CGPoint = .zero        // stick: -1…1, y hacia arriba
     var centroExtra: CGPoint? = nil // stick flotante bajo el pulgar
@@ -700,8 +1681,11 @@ struct ElementoTactilDibujo: View {
                                         en: tamano)
         let centro = centroExtra ?? GeometriaTactil.centro(
             elemento, disposicion: disposicion, en: tamano)
-        let opacidad = elemento.opacidad * disposicion.opacidadGlobal
-            * opacidadJuego
+        // La propia sustituye a la del juego y esta a la
+        // de la disposición, como el original; antes la
+        // del juego multiplicaba (r62/r63).
+        let opacidad = elemento.opacidadPropia
+            ?? opacidadJuego ?? disposicion.opacidadGlobal
         return contenido(lado: lado)
             .opacity(pulsado ? min(1, opacidad * 1.8 + 0.25) : opacidad)
             .position(centro)
@@ -773,12 +1757,20 @@ struct ElementoTactilDibujo: View {
 /// estos botones responden aquí.
 struct MandoTactilVista: View {
     let disposicion: DisposicionTactil
-    var opacidadJuego: Double = 1
+    var opacidadJuego: Double? = nil
 
     var body: some View {
         GeometryReader { geo in
             ZStack {
-                ForEach(disposicion.elementos.filter { $0.visible }) { elemento in
+                // Como al jugar: el stick derecho en modo
+                // cámara no se dibuja en su sitio; la
+                // previa lo enseñaba quieto donde en el
+                // juego no hay nada (r65).
+                ForEach(disposicion.elementos.filter {
+                    $0.visible && GeometriaTactil.vivo($0)
+                        && !($0.id == "stickR"
+                            && disposicion.stickDerechoCamara)
+                }) { elemento in
                     ElementoTactilDibujo(
                         disposicion: disposicion, elemento: elemento,
                         tamano: geo.size, opacidadJuego: opacidadJuego)
@@ -793,21 +1785,34 @@ struct MandoTactilVista: View {
                 }
             }
         }
+        // Sin fingir que responden, tampoco a
+        // VoiceOver: cada etiqueta (A, L, ▲…) y el ojo
+        // eran paradas sueltas en la vista previa (r96).
         .allowsHitTesting(false)
+        .accessibilityHidden(true)
     }
 
     private func combinados(_ tamano: CGSize) -> some View {
-        let lista = GeometriaTactil.combinadosSinSitio(disposicion)
+        let lista = GeometriaTactil.combinadosQueCaben(
+            disposicion, ancho: tamano.width)
         return HStack(spacing: 6) {
             ForEach(lista, id: \.self) { texto in
-                Text(texto).font(.caption.bold())
+                // Ancho fijo el de anchoPildora: con el
+                // ancho real del texto, los centros dibujados
+                // no eran los centros de toque calculados.
+                Text(textoSeguroAcotado(texto, maximo: 64)).font(.caption.bold())
+                    .lineLimit(1)
                     .foregroundStyle(Color.white)
-                    .padding(.horizontal, 10).padding(.vertical, 6)
+                    .frame(width: GeometriaTactil.anchoPildora(texto))
+                    .padding(.vertical, 6)
                     .background(Color.black.opacity(0.45), in: Capsule())
                     .overlay(Capsule().stroke(Color.white.opacity(0.8)))
             }
         }
-        .position(x: tamano.width / 2, y: tamano.height - 24)
+        .opacity(opacidadJuego ?? disposicion.opacidadGlobal)
+        .accessibilityHidden(true)
+        .position(GeometriaTactil.centroPildoras(
+            disposicion, en: tamano))
     }
 }
 
@@ -828,12 +1833,13 @@ struct MandoTactilVista: View {
 /// lo inclina por velocidad y vuelve al centro al parar.
 struct MandoTactilEnJuegoView: View {
     let disposicion: DisposicionTactil
-    let opacidadJuego: Double
+    let opacidadJuego: Double?
     let vibracionApp: Bool
     /// false con un menú/panel abierto o en pausa: se esconde y
     /// suelta todo, para que nada quede pulsado tras el menú.
     var activo = true
     var abrirSesion: () -> Void = {}
+    @Environment(\.scenePhase) private var faseEscena
 
     @State private var cuentas: [String: Int] = [:]
     @State private var ejeL: CGPoint = .zero
@@ -841,10 +1847,34 @@ struct MandoTactilEnJuegoView: View {
     @State private var crucetaBits: UInt64 = 0
     @State private var centrosFlotantes: [String: CGPoint] = [:]
     @State private var visible = true
+    /// Ocultos por «Ocultar tras no tocar», no por el ojo:
+    /// el siguiente toque solo los trae de vuelta y no va
+    /// al juego (AutoHide.down del original). Ocultos a
+    /// mano con el ojo, un toque en la pantalla sigue
+    /// siendo del juego y solo el ojo los trae.
+    @State private var ocultaPorTiempo = false
     @State private var mandoFisico = false
+    @State private var generacionSuelta = 0
     @State private var ultimoToque = Date()
+    /// Dedos que la vista de toques tiene agarrados, tal
+    /// cual (AutoHide.down del original): un stick o la
+    /// cámara swipe con el dedo puesto y el eje a cero
+    /// —centrado o quieto— no salía en cuentas/eje/
+    /// cruceta y el auto-ocultado escondía y soltaba
+    /// bajo el dedo (r36/r37 nombrado).
+    @State private var dedosPuestos = 0
 
-    private var mostrado: Bool { activo && visible && !mandoFisico }
+    /// Mostrar del original (AutoHide.shown): Siempre
+    /// aguanta con mando físico, Nunca no sale y
+    /// Automático se esconde con él (r62).
+    private var puedeMostrar: Bool {
+        disposicion.mostrarMando != "Nunca"
+            && (disposicion.mostrarMando == "Siempre"
+                || !mandoFisico)
+    }
+    private var mostrado: Bool {
+        activo && visible && puedeMostrar
+    }
 
     var body: some View {
         GeometryReader { geo in
@@ -859,23 +1889,57 @@ struct MandoTactilEnJuegoView: View {
                                 : elemento.id == "stickR" ? ejeR : .zero,
                             centroExtra: centrosFlotantes[elemento.id],
                             crucetaBits: crucetaBits)
+                        // Dibujo bajo la representable de
+                        // toques: no es activable y VoiceOver
+                        // lo recorría etiqueta a etiqueta
+                        // sobre el juego (r96). El ojo sí es
+                        // botón y va etiquetado aparte.
+                        .accessibilityHidden(true)
                     }
                     combinados(geo.size)
                     ToquesTactilesRepresentable(
+                        generacionSuelta: generacionSuelta,
                         controles: controles(geo.size),
                         flotantes: disposicion.sticksNacenBajoPulgar,
                         camaraDerecha: disposicion.stickDerechoCamara,
                         sensibilidad: disposicion.sensibilidadDeslizar,
                         invertirDerecho: disposicion.invertirStickDerecho,
+                        invertirDerechoX: disposicion.invertirStickDerechoX,
+                        juntoBotones: disposicion.toqueJuntoBotones,
                         alPulsar: pulsar,
                         alEje: moverEje,
                         alCruceta: moverCruceta,
-                        alAccion: accion)
+                        alAccion: accion,
+                        alDedos: { dedosPuestos = $0 })
                 }
-                if activo && !mandoFisico
+                if activo && puedeMostrar && ocultaPorTiempo {
+                    // Capa de despertar bajo el ojo: sin
+                    // botón mostrar/ocultar también hay
+                    // auto-ocultado (wouldShow del
+                    // original incluye !button) y sin esta
+                    // capa no había forma de traerlos de
+                    // vuelta. El toque se consume, como el
+                    // waking touch del original.
+                    Color.clear
+                        .contentShape(Rectangle())
+                        // Cualquier toque abajo despierta
+                        // (AutoHide.down), no solo el tap:
+                        // empezar arrastrando sobre la
+                        // pantalla dejaba los controles
+                        // escondidos y el arrastre se lo
+                        // comía esta capa sin traerlos
+                        // (r37 nombrado). El toque se
+                        // consume igual que el tap.
+                        .gesture(DragGesture(minimumDistance: 0)
+                            .onChanged { _ in despertar() }
+                            .onEnded { _ in despertar() })
+                        .accessibilityHidden(true)
+                }
+                if activo && puedeMostrar
                     && disposicion.botonMostrarOcultar {
                     Button {
                         visible.toggle()
+                        ocultaPorTiempo = false
                         ultimoToque = Date()
                         if !visible { soltarTodo() }
                     } label: {
@@ -884,18 +1948,54 @@ struct MandoTactilEnJuegoView: View {
                             .background(Color.black.opacity(0.45),
                                         in: Circle())
                             .foregroundStyle(Color.white)
+                            // Objetivo táctil 44 pt (r86), círculo
+                            // visual igual: fallar el ojo tocaba
+                            // el mando táctil de debajo.
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
                     }
-                    .position(x: geo.size.width / 2, y: 22)
+                    .accessibilityLabel(visible
+                        ? "Ocultar controles táctiles"
+                        : "Mostrar controles táctiles")
+                    // En vertical la Dynamic Island tapa el
+                    // centro superior: el botón baja tras ella.
+                    .position(x: geo.size.width / 2,
+                              y: 22 + AreaSeguraVentana.insets.top)
                 }
             }
         }
         .onAppear {
             PuenteTactil.gobernar()
             publicar()
+            // El reloj nace al crear la vista: si esta
+            // tardaba en aparecer (menú, ventana), los
+            // controles se auto-ocultaban nada más salir.
+            ultimoToque = Date()
         }
         .onDisappear { soltarTodo() }
         .onChange(of: activo) { _, ahora in
             if !ahora { soltarTodo() }
+            // El reloj de auto-ocultado no corre con un
+            // menú/panel abierto ni en pausa: al volver
+            // al juego los controles se escondían al
+            // instante por el tiempo pasado en el menú.
+            if ahora { ultimoToque = Date() }
+        }
+        .onChange(of: faseEscena) { _, nueva in
+            // El reloj no corre en fondo: al volver,
+            // el tiempo fuera contaba como sin tocar
+            // y los controles se auto-ocultaban al
+            // instante (como con el menú, r36).
+            if nueva == .active {
+                ultimoToque = Date()
+            } else {
+                // Botón/stick mantenido al salir: si el
+                // touchesCancelled no llega (o el cero
+                // del swipe queda suspendido con la
+                // app), al volver seguía pulsado sin
+                // dedo. Como con menú/pausa: soltar.
+                soltarTodo()
+            }
         }
         .onChange(of: disposicion) { _, _ in
             // Editar la disposición en el menú rápido manda ya:
@@ -907,13 +2007,32 @@ struct MandoTactilEnJuegoView: View {
                 let fisico = dm_touch_ext_pad_connected()
                 if fisico != mandoFisico {
                     mandoFisico = fisico
+                    // Al desconectar el mando físico el
+                    // reloj seguía contando desde el
+                    // último toque táctil: los controles
+                    // reaparecían y se auto-ocultaban al
+                    // instante (el menú sí reinicia, r36).
+                    ultimoToque = Date()
                     if fisico { soltarTodo() }
                 }
-                if visible && disposicion.botonMostrarOcultar
+                // Independiente del botón mostrar/ocultar
+                // (wouldShow: shown || !button) y nunca con
+                // un dedo puesto (AutoHide.tick: down > 0
+                // no oculta): antes, sin ojo no se
+                // ocultaban nunca, y con ojo se ocultaban
+                // y soltaban el botón/stick que se estaba
+                // manteniendo quieto más de los segundos.
+                let dedoPuesto = dedosPuestos > 0
+                    || cuentas.values.contains { $0 > 0 }
+                    || ejeL != .zero || ejeR != .zero
+                    || crucetaBits != 0
+                if activo && visible && puedeMostrar
+                    && !dedoPuesto
                     && disposicion.ocultarTrasSegundos > 0
                     && Date().timeIntervalSince(ultimoToque)
                         > Double(disposicion.ocultarTrasSegundos) {
                     visible = false
+                    ocultaPorTiempo = true
                     soltarTodo()
                 }
                 try? await Task.sleep(for: .milliseconds(500))
@@ -925,7 +2044,7 @@ struct MandoTactilEnJuegoView: View {
     /// (el original tampoco lo dibuja en swipe).
     private var elementosDibujados: [ElementoTactil] {
         disposicion.elementos.filter {
-            $0.visible
+            $0.visible && GeometriaTactil.vivo($0)
                 && !($0.id == "stickR" && disposicion.stickDerechoCamara)
         }
     }
@@ -938,21 +2057,25 @@ struct MandoTactilEnJuegoView: View {
     }
 
     private func combinados(_ tamano: CGSize) -> some View {
-        let lista = GeometriaTactil.combinadosSinSitio(disposicion)
+        let lista = GeometriaTactil.combinadosQueCaben(
+            disposicion, ancho: tamano.width)
         return HStack(spacing: 6) {
             ForEach(lista, id: \.self) { texto in
                 let pulsado = (cuentas["combo:" + texto] ?? 0) > 0
-                Text(texto).font(.caption.bold())
+                Text(textoSeguroAcotado(texto, maximo: 64)).font(.caption.bold())
+                    .lineLimit(1)
                     .foregroundStyle(pulsado ? Color.black : Color.white)
-                    .padding(.horizontal, 10).padding(.vertical, 6)
+                    .frame(width: GeometriaTactil.anchoPildora(texto))
+                    .padding(.vertical, 6)
                     .background(pulsado ? Color.white.opacity(0.75)
                                 : Color.black.opacity(0.45),
                                 in: Capsule())
                     .overlay(Capsule().stroke(Color.white.opacity(0.8)))
             }
         }
-        .opacity(disposicion.opacidadGlobal * opacidadJuego)
-        .position(x: tamano.width / 2, y: tamano.height - 24)
+        .opacity(opacidadJuego ?? disposicion.opacidadGlobal)
+        .position(GeometriaTactil.centroPildoras(
+            disposicion, en: tamano))
     }
 
     /// Controles con su geometría en puntos para la vista de
@@ -960,7 +2083,7 @@ struct MandoTactilEnJuegoView: View {
     /// fila de píldoras de abajo, centrada como se dibuja).
     private func controles(_ tamano: CGSize) -> [ControlTactilReal] {
         var lista: [ControlTactilReal] = disposicion.elementos
-            .filter { $0.visible }
+            .filter { $0.visible && GeometriaTactil.vivo($0) }
             .map { elemento in
                 ControlTactilReal(
                     id: elemento.id,
@@ -991,14 +2114,19 @@ struct MandoTactilEnJuegoView: View {
                     stickR, disposicion: disposicion, en: tamano) / 2,
                 tipo: .stickR))
         }
-        let combinados = GeometriaTactil.combinadosSinSitio(disposicion)
-        let anchos = combinados.map { CGFloat($0.count) * 8 + 26 }
-        var x = tamano.width / 2
+        let combinados = GeometriaTactil.combinadosQueCaben(
+            disposicion, ancho: tamano.width)
+        let anchos = combinados.map {
+            GeometriaTactil.anchoPildora($0)
+        }
+        let centroFila = GeometriaTactil.centroPildoras(
+            disposicion, en: tamano)
+        var x = centroFila.x
             - (anchos.reduce(0, +) + CGFloat(max(combinados.count - 1, 0)) * 6) / 2
         for (texto, ancho) in zip(combinados, anchos) {
             lista.append(ControlTactilReal(
                 id: "combo:" + texto,
-                centro: CGPoint(x: x + ancho / 2, y: tamano.height - 24),
+                centro: CGPoint(x: x + ancho / 2, y: centroFila.y),
                 radio: 22, tipo: .boton))
             x += ancho + 6
         }
@@ -1019,15 +2147,38 @@ struct MandoTactilEnJuegoView: View {
                                                 etiqueta: elemento.etiqueta)
             }
         }
+        // Eje finito y dentro de -1...1 antes de convertir:
+        // un NaN (sensibilidad guardada rota) crasheaba en
+        // Int32(NaN) al primer toque del stick.
+        func ejeC(_ valor: CGFloat) -> Int32 {
+            guard valor.isFinite else { return 0 }
+            return Int32((min(max(valor, -1), 1) * 32767).rounded())
+        }
         dm_touch_ext_set(
             mascara,
-            Int32((ejeL.x * 32767).rounded()),
-            Int32((ejeL.y * 32767).rounded()),
-            Int32((ejeR.x * 32767).rounded()),
-            Int32((ejeR.y * 32767).rounded()))
+            ejeC(ejeL.x), ejeC(ejeL.y), ejeC(ejeR.x), ejeC(ejeR.y))
+    }
+
+    private func despertar() {
+        visible = true
+        ocultaPorTiempo = false
+        ultimoToque = Date()
     }
 
     private func soltarTodo() {
+        // La vista de toques olvida sus dueños: un dedo que
+        // sigue puesto tras soltar (menú, ojo, mando físico,
+        // disposición editada) no descuenta al levantarse
+        // la pulsación siguiente del mismo botón.
+        generacionSuelta += 1
+        // La vista olvida a sus dueños con la generación
+        // y vuelve a avisar de los dedos que siguen
+        // puestos aunque ya no manden (olvidados):
+        // cuentan para el auto-ocultado, como el dedo
+        // físico del original, hasta levantarse. Si la
+        // vista se va (menú, ojo, mando físico), la
+        // cuenta queda a cero aquí.
+        dedosPuestos = 0
         cuentas = [:]
         ejeL = .zero
         ejeR = .zero
@@ -1076,10 +2227,7 @@ struct MandoTactilEnJuegoView: View {
 
     private func vibrar() {
         guard disposicion.vibracion, vibracionApp else { return }
-        let estilo: UIImpactFeedbackGenerator.FeedbackStyle =
-            disposicion.fuerzaVibracion > 0.66 ? .heavy
-            : disposicion.fuerzaVibracion > 0.33 ? .medium : .light
-        UIImpactFeedbackGenerator(style: estilo).impactOccurred()
+        TactoVibracion.tocar(disposicion)
     }
 }
 
@@ -1102,15 +2250,19 @@ struct ControlTactilReal: Equatable {
 /// derecha en modo cámara; el resto cae a la vista del front y
 /// va a la pantalla táctil del juego.
 private struct ToquesTactilesRepresentable: UIViewRepresentable {
+    let generacionSuelta: Int
     let controles: [ControlTactilReal]
     let flotantes: Bool
     let camaraDerecha: Bool
     let sensibilidad: Double
     let invertirDerecho: Bool
+    let invertirDerechoX: Bool
+    let juntoBotones: Bool
     let alPulsar: (String, Bool) -> Void
     let alEje: (String, CGPoint, CGPoint?) -> Void
     let alCruceta: (UInt64) -> Void
     let alAccion: (String) -> Void
+    let alDedos: (Int) -> Void
 
     func makeUIView(context: Context) -> VistaToquesTactiles {
         let vista = VistaToquesTactiles()
@@ -1123,15 +2275,22 @@ private struct ToquesTactilesRepresentable: UIViewRepresentable {
     }
 
     private func aplicar(_ vista: VistaToquesTactiles) {
+        if vista.generacionAplicada != generacionSuelta {
+            vista.generacionAplicada = generacionSuelta
+            vista.olvidarDuenos()
+        }
         vista.controles = controles
         vista.flotantes = flotantes
         vista.camaraDerecha = camaraDerecha
         vista.sensibilidad = sensibilidad
         vista.invertirDerecho = invertirDerecho
+        vista.invertirDerechoX = invertirDerechoX
+        vista.juntoBotones = juntoBotones
         vista.alPulsar = alPulsar
         vista.alEje = alEje
         vista.alCruceta = alCruceta
         vista.alAccion = alAccion
+        vista.alDedos = alDedos
     }
 }
 
@@ -1141,16 +2300,34 @@ private final class VistaToquesTactiles: UIView {
     var camaraDerecha = false
     var sensibilidad: Double = 1
     var invertirDerecho = false
+    var invertirDerechoX = false
+    var juntoBotones = true
     var alPulsar: (String, Bool) -> Void = { _, _ in }
     var alEje: (String, CGPoint, CGPoint?) -> Void = { _, _, _ in }
     var alCruceta: (UInt64) -> Void = { _ in }
     var alAccion: (String) -> Void = { _ in }
+    var alDedos: (Int) -> Void = { _ in }
 
+    var generacionAplicada = 0
     private var duenos: [ObjectIdentifier: (id: String,
                                             tipo: ControlTactilReal.Tipo)] = [:]
+    /// Dedos olvidados por soltarTodo que siguen
+    /// puestos: ya no mandan, pero cuentan como dedo
+    /// para el auto-ocultado hasta levantarse (antes
+    /// la cuenta caía a cero y los controles se
+    /// escondían bajo un dedo quieto, r39 nombrado).
+    private var olvidados: Set<ObjectIdentifier> = []
     private var inicios: [ObjectIdentifier: CGPoint] = [:]
     private var ultimoSwipe: [ObjectIdentifier: (CGPoint, Date)] = [:]
     private var generacionSwipe: [ObjectIdentifier: Int] = [:]
+    /// Monótona de la vista, no por dedo: al soltar se
+    /// borra la entrada del dedo y un UITouch nuevo
+    /// puede reusar el mismo ObjectIdentifier; con la
+    /// cuenta por dedo el cero tardío de antes (60 ms,
+    /// o suspendido con la app) casaba con la
+    /// generación 1 del dedo nuevo y le centraba el
+    /// eje en pleno arrastre.
+    private var generacionSwipeGlobal = 0
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -1161,6 +2338,24 @@ private final class VistaToquesTactiles: UIView {
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("sin storyboard") }
+
+    func olvidarDuenos() {
+        olvidados.formUnion(duenos.keys)
+        duenos = [:]
+        inicios = [:]
+        ultimoSwipe = [:]
+        generacionSwipe = [:]
+        // Avisar fuera del update de SwiftUI (esto
+        // corre en updateUIView y mutar el @State
+        // ahí se pierde o avisa): la cuenta se
+        // recalcula al entregar, así un dedo que se
+        // levanta o baja entre tanto no la deja mal.
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.alDedos(self.duenos.count
+                         + self.olvidados.count)
+        }
+    }
 
     private func control(_ id: String) -> ControlTactilReal? {
         controles.first { $0.id == id }
@@ -1214,15 +2409,24 @@ private final class VistaToquesTactiles: UIView {
 
     override func hitTest(_ point: CGPoint,
                           with event: UIEvent?) -> UIView? {
-        controlEn(point) != nil ? self : nil
+        // Touch beside apagado: el toque sin control
+        // se consume aquí y no va a la pantalla del
+        // juego (dropped del original, r61).
+        controlEn(point) != nil || !juntoBotones ? self : nil
     }
 
     override func touchesBegan(_ touches: Set<UITouch>,
                                with event: UIEvent?) {
         for toque in touches {
             let p = toque.location(in: self)
-            guard let control = controlEn(p) else { continue }
+            guard let control = controlEn(p) else {
+                if !juntoBotones {
+                    olvidados.insert(ObjectIdentifier(toque))
+                }
+                continue
+            }
             let clave = ObjectIdentifier(toque)
+            olvidados.remove(clave)
             duenos[clave] = (control.id, control.tipo)
             inicios[clave] = p
             switch control.tipo {
@@ -1237,6 +2441,7 @@ private final class VistaToquesTactiles: UIView {
                 moverStick(control, clave: clave, en: p)
             }
         }
+        alDedos(duenos.count + olvidados.count)
     }
 
     override func touchesMoved(_ touches: Set<UITouch>,
@@ -1271,6 +2476,10 @@ private final class VistaToquesTactiles: UIView {
     private func soltar(_ touches: Set<UITouch>) {
         for toque in touches {
             let clave = ObjectIdentifier(toque)
+            // Dedo olvidado que se levanta: solo deja
+            // de contar, no descuenta ninguna
+            // pulsación (ya se soltó todo al olvidar).
+            if olvidados.remove(clave) != nil { continue }
             // El tipo guardado al bajar: si el control ya no
             // está en la lista (disposición editada con el
             // dedo puesto), soltar sigue avisando y nada
@@ -1279,7 +2488,11 @@ private final class VistaToquesTactiles: UIView {
             else { continue }
             inicios[clave] = nil
             ultimoSwipe[clave] = nil
-            generacionSwipe[clave] = (generacionSwipe[clave] ?? 0) + 1
+            // Fuera la generación: el aviso tardío del
+            // swipe ya no casa (nil != generación) y
+            // el diccionario no guarda una entrada por
+            // cada dedo de la sesión.
+            generacionSwipe[clave] = nil
             switch dueno.tipo {
             case .boton:
                 alPulsar(dueno.id, false)
@@ -1291,6 +2504,7 @@ private final class VistaToquesTactiles: UIView {
                 break
             }
         }
+        alDedos(duenos.count + olvidados.count)
     }
 
     /// Cruceta de 8 vías (diagonales = dos bits), centro muerto
@@ -1320,6 +2534,7 @@ private final class VistaToquesTactiles: UIView {
         var eje = ejeDesde(dx: p.x - centro.x, dy: p.y - centro.y,
                            radio: control.radio)
         if control.tipo == .stickR && invertirDerecho { eje.y = -eje.y }
+        if control.tipo == .stickR && invertirDerechoX { eje.x = -eje.x }
         alEje(control.id, eje, flotantes ? centro : nil)
     }
 
@@ -1355,8 +2570,10 @@ private final class VistaToquesTactiles: UIView {
             eje.y /= magnitud
         }
         if invertirDerecho { eje.y = -eje.y }
+        if invertirDerechoX { eje.x = -eje.x }
         alEje(control.id, eje, nil)
-        let generacion = (generacionSwipe[clave] ?? 0) + 1
+        generacionSwipeGlobal += 1
+        let generacion = generacionSwipeGlobal
         generacionSwipe[clave] = generacion
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
             [weak self] in

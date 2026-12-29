@@ -173,7 +173,11 @@ void SetModuleCacheDirectory(const std::filesystem::path& directory) {
     for (const auto& entry : std::filesystem::directory_iterator(directory, error)) {
         const auto name = entry.path().filename().string();
         std::error_code entry_error;
-        if (!name.starts_with("module-") || !entry.is_directory(entry_error) ||
+        // r89: is_directory follows symlinks: a planted link named module-* passed as a
+        // staging dir. remove_all on the link itself is stdlib-defined to spare the target,
+        // but the sweep should only ever remove real staging directories.
+        if (!name.starts_with("module-") || entry.is_symlink(entry_error) ||
+            !entry.is_directory(entry_error) ||
             entry.last_write_time(entry_error) > cutoff || entry_error) {
             continue;
         }
@@ -215,7 +219,9 @@ std::unique_ptr<GameModule> GameModule::Load(FileSys::VirtualDir assets, u64 tit
             throw std::runtime_error("module title ID does not match the running game");
         }
         const auto& module = manifest.at("module");
-        if (module.at("abi").get<u32>() != EDEN_DSMOD_MODULE_ABI_VERSION) {
+        // r89: get<u32> truncated an abi of 2^32+version to the version and passed the gate
+        if (!module.at("abi").is_number_unsigned() ||
+            module.at("abi").get<u64>() != EDEN_DSMOD_MODULE_ABI_VERSION) {
             throw std::runtime_error("unsupported dual-screen module ABI; update the package");
         }
         const std::string build = Upper(std::string{build_id});

@@ -197,6 +197,7 @@ static void scan_new(const char *t, uint64_t want, uint64_t lo, uint64_t hi, int
     range_t r[512]; int nr = scan_ranges(r, 512);
     size_t ts = type_size(t);
     uint8_t *buf = malloc(CHUNK + 16);
+    if (!buf) { snprintf(g_scan_state, sizeof g_scan_state, "%s: out of memory", g_scan_cmd); return; }
     if (!g_cand) g_cand = malloc(sizeof(cand_t) * MAX_CAND);
     g_ncand = 0;
     uint64_t scanned = 0;
@@ -409,13 +410,20 @@ static void rt_orig_load(uint64_t main_base) {
     const char *d = dm_main_dir(); if (!d || g_nor) return;
     char p[900]; snprintf(p, sizeof p, "%s/main.changed.tsv", d);
     FILE *f = fopen(p, "r"); if (!f) return;
-    int cap = 0, n = 0; orig_run *r = NULL; uint32_t pos = 0; char line[128];
+    int cap = 0, n = 0; orig_run *r = NULL; uint32_t pos = 0; char line[128]; uint64_t prev_end = 0;
     while (fgets(line, sizeof line, f)) {
-        if (line[0] == '#') continue;
-        char *e; uint64_t off = strtoull(line, &e, 16); if (e == line) continue;
-        uint64_t len = strtoull(e, NULL, 16); if (!len || len > (1u << 24)) continue;
-        if (n == cap) { cap = cap ? cap * 2 : 1024; orig_run *nr = realloc(r, (size_t)cap * sizeof *r); if (!nr) { free(r); fclose(f); return; } r = nr; }
-        r[n++] = (orig_run){main_base + off, (uint32_t)len, pos}; pos += (uint32_t)len;
+        if (line[0] == '#' || line[0] == '\n' || line[0] == '\r') continue;
+        // The runs are read by binary search (orig_first_after) and their bytes by offset into main.orig.bin, so the list is taken only as the rewriter writes
+        // it: two hex numbers and nothing else, sorted and disjoint, and a total that fits the u32 positions. A list that is not that -- a wrapped total above
+        // all, which would size the buffer small and read past it -- is refused whole, and the runtime reads main as rewritten, as with no list at all
+        char *e, *e2; errno = 0; uint64_t off = strtoull(line, &e, 16);
+        char *q = line; while (*q && *q != ' ' && *q != '\t') q++; while (*q == ' ' || *q == '\t') q++;
+        uint64_t len = e > line && (*e == ' ' || *e == '\t') && *q != '-' && *q != '+' ? strtoull(e, &e2, 16) : 0;
+        while (len && (*e2 == ' ' || *e2 == '\t' || *e2 == '\r' || *e2 == '\n')) e2++;
+        if (e == line || line[0] == '-' || line[0] == '+' || !len || len > (1u << 24) || errno || (len && *e2) || off < prev_end || off > UINT64_MAX - main_base
+            || (uint64_t)pos + len > UINT32_MAX) { free(r); fclose(f); return; }
+        if (n == cap) { if (cap > (1 << 28)) { free(r); fclose(f); return; } cap = cap ? cap * 2 : 1024; orig_run *nr = realloc(r, (size_t)cap * sizeof *r); if (!nr) { free(r); fclose(f); return; } r = nr; }
+        r[n++] = (orig_run){main_base + off, (uint32_t)len, pos}; pos += (uint32_t)len; prev_end = off + len;
     }
     fclose(f);
     snprintf(p, sizeof p, "%s/main.orig.bin", d);
@@ -660,6 +668,11 @@ static void rt_pad_button(void *u, size_t player, int button, int pressed) {
 static void rt_pad_stick(void *u, size_t player, int stick, float x, float y) {
     (void)u; if (player != 0 || stick < 0 || stick > 1) return;
     pthread_mutex_lock(&g_vpad_mu);
+    /* r38: el companion puede mandar NaN/enorme; el cast a int32 era UB. NaN a 0, resto a [-1,1] como el contrato -1..1 */
+    /* r81: test de bits, no x!=x (con finite-math-only el compilador lo borra) */
+    { uint32_t bx, by; memcpy(&bx, &x, 4); memcpy(&by, &y, 4);
+      x = (bx & 0x7fffffff) > 0x7f800000 ? 0 : x < -1 ? -1 : x > 1 ? 1 : x;
+      y = (by & 0x7fffffff) > 0x7f800000 ? 0 : y < -1 ? -1 : y > 1 ? 1 : y; }
     g_vpad[stick * 2] = (int32_t)(x * DM_STICK_MAX); g_vpad[stick * 2 + 1] = (int32_t)(y * DM_STICK_MAX);
     dm_companion_pad_set(g_vpad_btn, g_vpad[0], g_vpad[1], g_vpad[2], g_vpad[3]);
     pthread_mutex_unlock(&g_vpad_mu);
@@ -917,9 +930,15 @@ static void rt_ui_rect(uint32_t w, uint32_t h, const uint32_t *px, int x0, int y
     pthread_mutex_lock(&g_frame_mu);
     if (w != g_frame_w || h != g_frame_h) { free(g_frame); g_frame = malloc((size_t)w * h * 4); g_frame_w = g_frame ? w : 0; g_frame_h = g_frame ? h : 0; x0 = 0;   /* a failed allocation is tried again at the next publish */ y0 = 0; rw = (int)w; rh = (int)h; }
     if (g_frame) {
-        if (x0 < 0) { rw += x0; x0 = 0; } if (y0 < 0) { rh += y0; y0 = 0; }
-        if (x0 + rw > (int)w) rw = (int)w - x0; if (y0 + rh > (int)h) rh = (int)h - y0;
-        for (int y = y0; y < y0 + rh; y++) for (int x = x0; x < x0 + rw; x++) g_frame[(size_t)y * w + x] = swz(px[(size_t)y * w + x]);
+        /* r96: x0+rw / y0+rh desbordaban int con un rect extremo del
+         * runtime (UB, y el clamp dejaba pasar filas fuera del frame).
+         * Intersección en 64 bits y bucles en uint32. */
+        int64_t xa = x0 < 0 ? 0 : x0, ya = y0 < 0 ? 0 : y0;
+        int64_t xb = (int64_t)x0 + rw, yb = (int64_t)y0 + rh;
+        if (xb > w) xb = w; if (yb > h) yb = h;
+        if (xb < xa) xb = xa; if (yb < ya) yb = ya;
+        for (uint32_t y = (uint32_t)ya; y < (uint32_t)yb; y++)
+            for (uint32_t x = (uint32_t)xa; x < (uint32_t)xb; x++) g_frame[(size_t)y * w + x] = swz(px[(size_t)y * w + x]);
         g_frame_new = 1;
     }
     pthread_mutex_unlock(&g_frame_mu);
@@ -1034,7 +1053,7 @@ int nxhost_peanuts_frame(void *out_rgba, int w, int h) {
     atomic_fetch_add(&g_frame_polls, 1);
     atomic_store(&g_page_asked_ms, mono_ns() / 1000000);
     pthread_mutex_lock(&g_frame_mu);
-    if (g_frame && g_frame_new && (uint32_t)w == g_frame_w && (uint32_t)h == g_frame_h) {
+    if (out_rgba && g_frame && g_frame_new && w > 0 && h > 0 && (uint32_t)w == g_frame_w && (uint32_t)h == g_frame_h) {   /* r100: a null out_rgba was memcpy'd through */
         memcpy(out_rgba, g_frame, (size_t)w * h * 4);   // already R, G, B, A bytes (swizzled on publish)
         g_frame_new = 0; got = 1;
     }
@@ -1044,7 +1063,14 @@ int nxhost_peanuts_frame(void *out_rgba, int w, int h) {
 
 void nxhost_peanuts_frame_again(void) { pthread_mutex_lock(&g_frame_mu); if (g_frame) g_frame_new = 1; pthread_mutex_unlock(&g_frame_mu); }   // (peanuts.h)
 
-void nxhost_peanuts_touch(int id, float x, float y, int down) { if (g_rt && x >= 0 && y >= 0) pn_rt_touch(g_rt, (uint32_t)id, (uint32_t)x, (uint32_t)y, down); }
+void nxhost_peanuts_touch(int id, float x, float y, int down) {
+    /* r100: x/y are launcher floats; +inf (and any value past UINT32_MAX)
+     * passed x >= 0 and the (uint32_t) cast was UB, and a negative id
+     * became a huge finger id that no release could match. Panel pixels
+     * are far below 2^24; anything past that is not a touch. NaN fails
+     * the >= tests as before. */
+    if (g_rt && id >= 0 && x >= 0 && y >= 0 && x < 16777216.0f && y < 16777216.0f) pn_rt_touch(g_rt, (uint32_t)id, (uint32_t)x, (uint32_t)y, down);
+}
 
 // The page view's size in pixels (the launcher, when the view is laid out and when it changes). From then on touches are in these pixels (pn_rt_touch scales panel
 // pixels to the page), where before they were in page pixels over the fixed 1240 x 1080

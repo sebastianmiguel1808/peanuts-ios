@@ -20,6 +20,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <stdint.h>
 #include <mach-o/getsect.h>
 #include <mach-o/ldsyms.h>
 #include <mach/mach.h>
@@ -55,6 +56,7 @@
  * la dependencia explícita que pedía el compilador en CI #34. */
 extern const struct mach_header_64 __dso_handle;
 const void *plat_table(const char *name, unsigned long *size) {
+    if (!name) { if (size) *size = 0; return NULL; }
     unsigned long n = 0;
     uint8_t *p = getsectiondata(&__dso_handle, "__DATA", name, &n);
     if (size) *size = n;
@@ -64,6 +66,7 @@ const void *plat_table(const char *name, unsigned long *size) {
 /* ---- Tiempo ---- */
 uint64_t plat_abs_time(void) { return mach_absolute_time(); }
 void plat_timebase(plat_timebase_t *tb) {
+    if (!tb) return;
     mach_timebase_info_data_t info;
     mach_timebase_info(&info);
     tb->numer = info.numer; tb->denom = info.denom;
@@ -71,7 +74,7 @@ void plat_timebase(plat_timebase_t *tb) {
 void plat_wait_until(uint64_t abs) { mach_wait_until(abs); }
 uint64_t plat_clock_ns(clockid_t c) {
     struct timespec ts;
-    if (clock_gettime(c, &ts) != 0) return 0;
+    if (clock_gettime(c, &ts) != 0 || ts.tv_sec < 0) return 0;
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
 int64_t plat_process_age_ns(void) {
@@ -82,8 +85,13 @@ int64_t plat_process_age_ns(void) {
     static _Atomic int64_t inicio;
     int64_t ahora = (int64_t)tv.tv_sec * 1000000000ll + tv.tv_usec * 1000ll;
     int64_t ini = atomic_load(&inicio);
-    if (!ini) { atomic_store(&inicio, ahora); return 0; }
-    return ahora - ini;
+    if (!ini) {
+        /* CAS: dos hilos a la vez ponían cada uno su inicio y el
+         * segundo pisaba el primero (edad que retrocede). */
+        if (atomic_compare_exchange_strong(&inicio, &ini, ahora)) return 0;
+    }
+    /* Reloj de pared: un ajuste hacia atrás daba edad negativa. */
+    return ahora > ini ? ahora - ini : 0;
 }
 
 /* ---- Memoria ---- */
@@ -114,7 +122,7 @@ int plat_mem_region(uint64_t addr, uint64_t *start, uint64_t *size, int *prot) {
     kern_return_t kr = vm_region_64(mach_task_self(), &a, &n, VM_REGION_BASIC_INFO_64,
                                     (vm_region_info_t)&info, &cnt, &obj);
     if (obj != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), obj);
-    if (kr != KERN_SUCCESS || addr < a || addr >= a + n) return -1;
+    if (kr != KERN_SUCCESS || addr < a || addr - a >= n) return -1;   /* a+n envolvía */
     if (start) *start = a;
     if (size) *size = n;
     if (prot) *prot = ((info.protection & VM_PROT_READ) ? PROT_READ : 0) |
@@ -199,6 +207,13 @@ void *plat_zone_memalign(plat_zone_t *z, size_t align, size_t n) {
     /* aligned_alloc exige n múltiplo de align (UB si no, y la zona no
      * lo exige): redondear el tamaño en la caída a malloc. */
     if (align < sizeof(void *)) align = sizeof(void *);
+    /* aligned_alloc exige potencia de dos: un align que no lo es
+     * (la zona sí lo tolera) dejaba la máscara de redondeo mal y UB.
+     * Se sube a la siguiente potencia de dos, con tope. */
+    size_t a2 = sizeof(void *);
+    while (a2 < align) { if (a2 > SIZE_MAX / 2) return NULL; a2 <<= 1; }
+    align = a2;
+    if (n > SIZE_MAX - (align - 1)) return NULL;
     size_t redondo = (n + align - 1) & ~(align - 1);
     return aligned_alloc(align, redondo ? redondo : align);
 }
@@ -218,19 +233,37 @@ plat_ptrmap_t *plat_ptrmap_create(void) {
              pthread_mutex_init(&m->mu, NULL); if (!m->k || !m->v) { free(m->k); free(m->v); free(m); return NULL; } }
     return m;
 }
-static size_t ptr_hash(const void *p, size_t cap) { return ((uintptr_t)p >> 4) & (cap - 1); }
+/* Finalizador splitmix64: con (p >> 4) las claves que no son punteros
+ * —los seriales de programa NVN, clave serial+2 (nvn_progkeys.h), densos
+ * y crecientes— caían 16 por cubeta y el sondeo lineal las dejaba en un
+ * bloque contiguo: buscar costaba ~n/2 sondas de media bajo el mutex, y
+ * pk_copy/ps_bind lo hacen por BindProgram y por tabla (medido: 938
+ * sondas medias con 2.000 programas, 1,5 con la mezcla). */
+static size_t ptr_hash(const void *p, size_t cap) {
+    uint64_t x = (uint64_t)(uintptr_t)p;
+    x ^= x >> 30; x *= 0xbf58476d1ce4e5b9ull;
+    x ^= x >> 27; x *= 0x94d049bb133111ebull;
+    x ^= x >> 31;
+    return (size_t)x & (cap - 1);
+}
 void *plat_ptrmap_get(plat_ptrmap_t *m, const void *k) {
-    if (!m || !k) return NULL;
+    if (!m || !k || !m->k || !m->v || !m->cap || (m->cap & (m->cap - 1))) return NULL;   // r35: cap 0/non-power-of-two masked wrong / divided the hash
     pthread_mutex_lock(&m->mu);
     size_t i = ptr_hash(k, m->cap); void *r = NULL;
-    while (m->k[i]) { if (m->k[i] == k) { r = m->v[i]; break; } i = (i + 1) & (m->cap - 1); }
+    /* Tope de vueltas como en set: con la tabla llena (crecimiento
+     * fallido por OOM) buscar una clave ausente giraba para siempre
+     * con el mutex tomado. */
+    for (size_t vueltas = 0; m->k[i] && vueltas < m->cap; vueltas++) {
+        if (m->k[i] == k) { r = m->v[i]; break; }
+        i = (i + 1) & (m->cap - 1);
+    }
     pthread_mutex_unlock(&m->mu); return r;
 }
 void plat_ptrmap_set(plat_ptrmap_t *m, const void *k, void *v) {
-    if (!m || !k) return;
+    if (!m || !k || !m->k || !m->v || !m->cap || (m->cap & (m->cap - 1))) return;   // r35
     pthread_mutex_lock(&m->mu);
     if ((m->n + 1) * 2 >= m->cap) { /* crecer */
-        size_t ncap = m->cap * 2; const void **nk = calloc(ncap, sizeof *nk); void **nv = calloc(ncap, sizeof *nv);
+        size_t ncap = m->cap > SIZE_MAX / 2 ? 0 : m->cap * 2; const void **nk = ncap ? calloc(ncap, sizeof *nk) : NULL; void **nv = ncap ? calloc(ncap, sizeof *nv) : NULL;   // r35: cap doubling wrap
         if (nk && nv) { for (size_t j = 0; j < m->cap; j++) if (m->k[j]) { size_t i = ptr_hash(m->k[j], ncap);
             while (nk[i]) i = (i + 1) & (ncap - 1); nk[i] = m->k[j]; nv[i] = m->v[j]; }
             free(m->k); free(m->v); m->k = nk; m->v = nv; m->cap = ncap; } else { free(nk); free(nv); }
@@ -249,15 +282,21 @@ void plat_ptrmap_set(plat_ptrmap_t *m, const void *k, void *v) {
     pthread_mutex_unlock(&m->mu);
 }
 void plat_ptrmap_remove(plat_ptrmap_t *m, const void *k) {
-    if (!m || !k) return;
+    if (!m || !k || !m->k || !m->v || !m->cap || (m->cap & (m->cap - 1))) return;   // r74: gemelo de la guarda r35 de get/set
     pthread_mutex_lock(&m->mu);
     size_t i = ptr_hash(k, m->cap);
-    while (m->k[i] && m->k[i] != k) i = (i + 1) & (m->cap - 1);
+    size_t vueltas = 0;
+    while (m->k[i] && m->k[i] != k && vueltas < m->cap) {
+        i = (i + 1) & (m->cap - 1);
+        vueltas++;
+    }
     if (m->k[i] == k) { /* rehash del clúster */
         m->k[i] = NULL; m->v[i] = NULL; m->n--;
         size_t j = (i + 1) & (m->cap - 1);
-        while (m->k[j]) { const void *kk = m->k[j]; void *vv = m->v[j]; m->k[j] = NULL; m->v[j] = NULL; m->n--;
-            size_t t = ptr_hash(kk, m->cap); while (m->k[t]) t = (t + 1) & (m->cap - 1);
+        /* Sin tope, una tabla llena (crecimiento fallido) giraba con el mutex tomado. */
+        for (size_t vueltas2 = 0; m->k[j] && vueltas2 <= 2 * m->cap; vueltas2++) { const void *kk = m->k[j]; void *vv = m->v[j]; m->k[j] = NULL; m->v[j] = NULL; m->n--;
+            size_t t = ptr_hash(kk, m->cap); size_t sondas = 0; while (m->k[t] && sondas < m->cap) { t = (t + 1) & (m->cap - 1); sondas++; }
+            if (m->k[t]) { m->n++; break; }   /* sin hueco: la entrada se pierde, no se cuelga */
             m->k[t] = kk; m->v[t] = vv; m->n++; j = (j + 1) & (m->cap - 1); }
     }
     pthread_mutex_unlock(&m->mu);
@@ -294,6 +333,7 @@ void *plat_slot_value(unsigned slot) {
      * de tpidrro_el0 es de la biblioteca (tsd_check de nxnative). */
     uint64_t base;
     __asm__ volatile("mrs %0, tpidrro_el0" : "=r"(base));
+    if (!(base & ~7ull)) return NULL;   /* hilo sin TSD: no desreferenciar 0 */
     return ((void **)(uintptr_t)(base & ~7ull))[g_slot_keys[slot]];
 }
 int plat_slot_store(unsigned slot, void *v) {
@@ -313,6 +353,7 @@ void plat_slot_check(uint64_t k18_entry) {
     pthread_setspecific(g_slot_keys[PLAT_SLOT_K18], (void *)0x1234);
     uint64_t base;
     __asm__ volatile("mrs %0, tpidrro_el0" : "=r"(base));
+    if (!(base & ~7ull)) abort();   /* hilo sin TSD: no desreferenciar 0 */
     if (((uint64_t *)(uintptr_t)(base & ~7ull))[k18_entry / 8] != 0x1234) abort();
     pthread_setspecific(g_slot_keys[PLAT_SLOT_K18], previo);
 }
@@ -324,6 +365,7 @@ void plat_thread_self_release(plat_thread_t t) { mach_port_deallocate(mach_task_
 void plat_thread_set_name(const char *name) { if (name) pthread_setname_np(name); }
 int plat_thread_suspend(plat_thread_t t) { return thread_suspend((thread_act_t)t) == KERN_SUCCESS ? 0 : -1; }
 int plat_thread_get_regs(plat_thread_t t, plat_regs_t *r) {
+    if (!r) return -1;
     arm_thread_state64_t st; mach_msg_type_number_t cnt = ARM_THREAD_STATE64_COUNT;
     if (thread_get_state((thread_act_t)t, ARM_THREAD_STATE64, (thread_state_t)&st, &cnt) != KERN_SUCCESS) return -1;
     memcpy(r->x, st.__x, sizeof r->x);
@@ -348,11 +390,13 @@ int64_t plat_thread_cpu_us(plat_thread_t t) {
            (int64_t)info.system_time.seconds * 1000000 + info.system_time.microseconds;
 }
 int plat_threads(plat_thread_t **list, unsigned *n) {
+    if (!list || !n) return -1;
     thread_act_array_t arr = NULL; mach_msg_type_number_t cnt = 0;
     if (task_threads(mach_task_self(), &arr, &cnt) != KERN_SUCCESS) return -1;
     *list = (plat_thread_t *)arr; *n = cnt; return 0;
 }
 void plat_threads_release(plat_thread_t *list, unsigned n) {
+    if (!list) return;
     for (unsigned i = 0; i < n; i++) mach_port_deallocate(mach_task_self(), (mach_port_t)list[i]);
     vm_deallocate(mach_task_self(), (vm_address_t)list, n * sizeof *list);
 }
@@ -377,6 +421,7 @@ void plat_qos_override_end(void *ov) {
 
 struct plat_sem { dispatch_semaphore_t s; };
 plat_sem_t *plat_sem_create(long value) {
+    if (value < 0) return NULL;   /* dispatch_semaphore_create con negativo: comportamiento no definido */
     plat_sem_t *s = calloc(1, sizeof *s);
     if (s) {
         s->s = dispatch_semaphore_create(value);
@@ -396,22 +441,43 @@ void plat_sem_destroy(plat_sem_t *s) {
     free(s);
 }
 int plat_cond_timedwait_rel(pthread_cond_t *cv, pthread_mutex_t *mu, const struct timespec *rel) {
-    struct timespec abs; clock_gettime(CLOCK_REALTIME, &abs);
-    abs.tv_sec += rel->tv_sec; abs.tv_nsec += rel->tv_nsec;
-    if (abs.tv_nsec >= 1000000000L) { abs.tv_sec++; abs.tv_nsec -= 1000000000L; }
-    return pthread_cond_timedwait(cv, mu, &abs);
+    if (!cv || !mu || !rel) return EINVAL;
+    /* Normalizar: tv_nsec fuera de [0,1e9) o un rel negativo daban
+     * un abstime inválido (EINVAL) o ya pasado sin decir ETIMEDOUT.
+     * tv_sec enorme desbordaba el producto: capar a ~1 año. */
+    int64_t sec = rel->tv_sec > 31536000 ? 31536000 :
+                  rel->tv_sec < -31536000 ? -31536000 : (int64_t)rel->tv_sec;
+    /* tv_nsec sin cota desbordaba la suma aunque tv_sec estuviera capado. */
+    int64_t nsec = rel->tv_nsec > 1000000000000ll ? 1000000000000ll :
+                   rel->tv_nsec < -1000000000000ll ? -1000000000000ll : (int64_t)rel->tv_nsec;
+    int64_t ns = sec * 1000000000ll + nsec;
+    /* r83: la espera es relativa y Darwin tiene la forma relativa
+     * (pthread_cond_timedwait_relative_np, la que ya usa el
+     * hle_movie Apple y plat_cond_timedwait_mono): convertirla a un
+     * abstime de reloj de pared dejaba que un salto de hora (NTP,
+     * suspensión) acortara o alargara la espera, la clase que r81
+     * cerró en los demás temporizadores. */
+    struct timespec rel = {0, 0};
+    if (ns > 0) {
+        rel.tv_sec = (time_t)(ns / 1000000000ll);
+        rel.tv_nsec = (long)(ns % 1000000000ll);
+    }
+    return pthread_cond_timedwait_relative_np(cv, mu, &rel);
 }
 struct plat_queue { dispatch_queue_t q; };
 plat_queue_t *plat_queue_create(const char *name) {
     plat_queue_t *q = calloc(1, sizeof *q);
-    if (q) q->q = dispatch_queue_create(name ? name : "peanuts", DISPATCH_QUEUE_SERIAL);
+    if (q) {
+        q->q = dispatch_queue_create(name ? name : "peanuts", DISPATCH_QUEUE_SERIAL);
+        if (!q->q) { free(q); return NULL; }   /* sin cola, async/drain caían en NULL */
+    }
     return q;
 }
 void plat_queue_async(plat_queue_t *q, void (*fn)(void *), void *ctx) {
-    if (q) dispatch_async_f(q->q, ctx, fn);
+    if (q && q->q && fn) dispatch_async_f(q->q, ctx, fn);
 }
 void plat_queue_drain(plat_queue_t *q) {
-    if (!q) return;
+    if (!q || !q->q) return;
     /* dispatch_sync sobre la cola serial desde un trabajo de esa misma
      * cola es deadlock seguro; dispatch_get_current_queue está
      * deprecado pero sigue siendo la única forma de detectarlo. */
@@ -422,13 +488,17 @@ void plat_queue_drain(plat_queue_t *q) {
     dispatch_sync_f(q->q, NULL, (dispatch_function_t)plat_queue_drain);
 }
 void plat_after_ns(uint64_t ns, void (*fn)(void *), void *ctx) {
+    if (!fn) return;
+    if (ns > (uint64_t)INT64_MAX) ns = INT64_MAX;   /* el cast lo volvía pasado */
     dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, (int64_t)ns),
                      dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ctx, fn);
 }
 void plat_on_signal(int sig, void (*fn)(void *), void *ctx) {
+    if (!fn) return;   /* sin handler no se ignora la señal en silencio */
     signal(sig, SIG_IGN);
     dispatch_source_t src = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, (uintptr_t)sig, 0,
                                                    dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0));
+    if (!src) return;   /* sin fuente, set_event_handler/resume caían en NULL */
     dispatch_source_set_event_handler_f(src, fn);
     dispatch_set_context(src, ctx);
     dispatch_resume(src); /* vive lo que vive el proceso, como el original */
@@ -436,13 +506,17 @@ void plat_on_signal(int sig, void (*fn)(void *), void *ctx) {
 
 /* ---- Contextos de señal ---- */
 struct fpsimd_context *plat_uc_fpsimd(ucontext_t *uc) { (void)uc; return NULL; }
-uint64_t plat_uc_esr(ucontext_t *uc) { return uc ? uc->uc_mcontext->__es.__esr : 0; }
+uint64_t plat_uc_esr(ucontext_t *uc) { return uc && uc->uc_mcontext ? uc->uc_mcontext->__es.__esr : 0; }
 
 /* ---- Archivos ---- */
 int plat_fd_path(int fd, char *out, size_t n) {
     char buf[PATH_MAX];
+    if (!out || !n) return -1;
     if (fcntl(fd, F_GETPATH, buf) != 0) return -1;
-    if (n) { strncpy(out, buf, n - 1); out[n - 1] = 0; }
+    /* Truncar en silencio devolvía éxito con una ruta que apunta a
+     * otra cosa: si no cabe entera, es fallo. */
+    if (strlen(buf) >= n) return -1;
+    memcpy(out, buf, strlen(buf) + 1);
     return 0;
 }
 int plat_clone_tree(const char *from, const char *to) { return clonefile(from, to, 0); }
@@ -466,15 +540,16 @@ int plat_removexattr(const char *path, const char *name) {
 
 /* ---- Dispositivo ---- */
 void plat_device_model(char *out, size_t n) {
-    if (!n) return;
+    if (!out || !n) return;
     size_t len = n;
     if (sysctlbyname("hw.machine", out, &len, NULL, 0) != 0) out[0] = 0;
 }
 void plat_build_commit(char *out, size_t n) { (void)out; (void)n; }
 
 /* ---- SHA-256 ---- */
-void plat_sha256_init(plat_sha256_t *c) { CC_SHA256_Init((CC_SHA256_CTX *)c); }
+void plat_sha256_init(plat_sha256_t *c) { if (c) CC_SHA256_Init((CC_SHA256_CTX *)c); }
 void plat_sha256_update(plat_sha256_t *c, const void *p, size_t n) {
+    if (!c || (!p && n)) return;
     /* CC_LONG es de 32 bits: trocear para no hashear solo n mod 2^32. */
     const uint8_t *b = p;
     while (n) {
@@ -483,7 +558,7 @@ void plat_sha256_update(plat_sha256_t *c, const void *p, size_t n) {
         b += trozo; n -= trozo;
     }
 }
-void plat_sha256_final(uint8_t out[32], plat_sha256_t *c) { CC_SHA256_Final(out, (CC_SHA256_CTX *)c); }
+void plat_sha256_final(uint8_t out[32], plat_sha256_t *c) { if (out && c) CC_SHA256_Final(out, (CC_SHA256_CTX *)c); }
 void plat_sha256(const void *p, size_t n, uint8_t out[32]) {
     plat_sha256_t c;
     plat_sha256_init(&c);
@@ -492,5 +567,6 @@ void plat_sha256(const void *p, size_t n, uint8_t out[32]) {
 }
 
 int plat_sort_stable(void *base, size_t n, size_t size, int (*cmp)(const void *, const void *)) {
+    if (!cmp || (n && (!base || !size))) return -1;
     return mergesort(base, n, size, cmp);
 }

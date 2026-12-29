@@ -10,6 +10,7 @@ import UniformTypeIdentifiers
 /// sin fingir el render de consola.
 struct UsuariosView: View {
     @EnvironmentObject var tienda: Tienda
+    private var tema: TemaPeanuts { TemaPeanuts.efectivo(tienda.ajustes) }
     @State private var nombreNuevo = ""
     @State private var aviso: String?
     @State private var confirmarBorrar: Usuario?
@@ -18,28 +19,53 @@ struct UsuariosView: View {
     private static let maxUsuarios = 8
 
     var body: some View {
-        Form {
+        // Activo y nombres de Mii una vez por
+        // render (r95): usuarioActivo() se
+        // preguntaba por fila y otra vez para
+        // accesibilidad, y subtitulo escaneaba
+        // los Miis (hasta 100) por usuario.
+        // El primer Mii con cada id manda,
+        // como first(where:).
+        let activoID = tienda.superficie
+            .usuarioActivo()?.id
+        var nombresMii: [String: String] = [:]
+        for mii in tienda.superficie.miis
+        where nombresMii[mii.id] == nil {
+            nombresMii[mii.id] = mii.nombre
+        }
+        return Form {
             Section("¿Quién juega?") {
                 Toggle("Preguntar «¿Quién juega?» al abrir",
                        isOn: $tienda.superficie.preguntarQuienJuega)
-                ForEach(tienda.superficie.usuarios) { usuario in
+                // Identidad por posición: con id repetido
+                // SwiftUI reutilizaba la fila de otro usuario.
+                ForEach(Array(tienda.superficie.usuarios
+                                .enumerated()),
+                        id: \.offset) { _, usuario in
                     NavigationLink {
-                        UsuarioEditorView(usuarioID: usuario.id)
+                        UsuarioEditorView(usuarioID: usuario.id).id(usuario.id) // (r67)
                     } label: {
                         HStack(spacing: 12) {
                             AvatarUsuario(usuario: usuario, tamano: 44)
                             VStack(alignment: .leading) {
                                 Text(usuario.nombre)
-                                Text(subtitulo(usuario))
+                                Text(subtitulo(
+                                    usuario,
+                                    nombresMii: nombresMii))
                                     .font(.caption).foregroundStyle(.secondary)
                             }
                             Spacer()
-                            if tienda.superficie.usuarioActivo()?.id == usuario.id {
+                            if activoID == usuario.id {
                                 Image(systemName: "checkmark.circle.fill")
-                                    .foregroundStyle(.green)
+                                    .foregroundStyle(tema.hoja)
                             }
                         }
                     }
+                    // Activo solo por el checkmark verde:
+                    // VoiceOver no lo decía (r44).
+                    .accessibilityValue(
+                        activoID == usuario.id
+                            ? "Usuario activo" : "")
                     // El primer usuario es el de la partida de siempre:
                     // no se puede borrar.
                     .deleteDisabled(
@@ -61,7 +87,19 @@ struct UsuariosView: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
             Section("Añadir usuario") {
+                // CAP_WORDS del nameDialog original: cada
+                // palabra con mayúscula, no solo la primera
+                // de la frase que pone SwiftUI (r58).
                 TextField("Nombre", text: $nombreNuevo)
+                    .textInputAutocapitalization(.words)
+                    // Intro = OK, como el Done del
+                    // nameDialog original (r60).
+                    .onSubmit { crearUsuario() }
+                    .onChange(of: nombreNuevo) { _, nuevo in
+                        if nuevo.utf8.count > 128 {
+                            nombreNuevo = textoAcotado(nuevo, maximo: 128)
+                        }
+                    }
                 HStack {
                     Text("Los juegos enseñan hasta 10 caracteres; "
                          + "más largo se guarda igual (32 bytes como "
@@ -72,29 +110,9 @@ struct UsuariosView: View {
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(
                             Usuario.nombreLargoParaJuegos(nombreNuevo)
-                                ? .orange : .secondary)
+                                ? TemaPeanuts.aviso : .secondary)
                 }
-                Button("Crear usuario") {
-                    let nombre = Usuario.nombreLimpio(nombreNuevo)
-                    guard !nombre.isEmpty else {
-                        aviso = "Escribe un nombre primero."
-                        return
-                    }
-                    guard !tienda.superficie.nombreUsuarioEnUso(nombre)
-                    else {
-                        aviso = "Ya hay un usuario llamado «\(nombre)»: "
-                            + "dos con el mismo nombre no se distinguen."
-                        return
-                    }
-                    guard tienda.superficie.usuarios.count
-                            < Self.maxUsuarios else {
-                        aviso = "Ya tienes \(Self.maxUsuarios) usuarios, "
-                            + "el tope de la consola."
-                        return
-                    }
-                    tienda.superficie.usuarios.append(Usuario(nombre: nombre))
-                    nombreNuevo = ""
-                }
+                Button("Crear usuario") { crearUsuario() }
                 .disabled(tienda.superficie.usuarios.count
                           >= Self.maxUsuarios)
                 if tienda.superficie.usuarios.count >= Self.maxUsuarios {
@@ -115,6 +133,9 @@ struct UsuariosView: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
         }.temaFormulario()
+        // Desplazar pliega el teclado (r91): este Form
+        // tiene campos y no lo hacía.
+        .scrollDismissesKeyboard(.interactively)
         .navigationTitle("Usuarios")
         .alert("Usuarios", isPresented: Binding(
                     get: { aviso != nil }, set: { if !$0 { aviso = nil } })) {
@@ -139,10 +160,34 @@ struct UsuariosView: View {
         }
     }
 
-    private func subtitulo(_ usuario: Usuario) -> String {
+    private func crearUsuario() {
+        let nombre = Usuario.nombreLimpio(nombreNuevo)
+        guard !nombre.isEmpty else {
+            aviso = "Escribe un nombre primero."
+            return
+        }
+        guard !tienda.superficie.nombreUsuarioEnUso(nombre)
+        else {
+            aviso = "Ya hay un usuario llamado «\(nombre)»: "
+                + "dos con el mismo nombre no se distinguen."
+            return
+        }
+        guard tienda.superficie.usuarios.count
+                < Self.maxUsuarios else {
+            aviso = "Ya tienes \(Self.maxUsuarios) usuarios, "
+                + "el tope de la consola."
+            return
+        }
+        tienda.superficie.usuarios.append(Usuario(nombre: nombre))
+        nombreNuevo = ""
+    }
+
+    private func subtitulo(
+        _ usuario: Usuario,
+        nombresMii: [String: String]) -> String {
         if let miiID = usuario.miiID,
-           let mii = tienda.superficie.miis.first(where: { $0.id == miiID }) {
-            return "Mii: \(mii.nombre)"
+           let nombre = nombresMii[miiID] {
+            return "Mii: \(nombre)"
         }
         return usuario.tieneFoto ? "Foto propia" : "Sin foto"
     }
@@ -153,22 +198,50 @@ struct UsuariosView: View {
             aviso = "El primer usuario no se puede borrar."
             return
         }
-        tienda.superficie.usuarios.removeAll { $0.id == usuario.id }
-        if PartidasJuegoView.componenteSeguro(usuario.id) {
-            tienda.borrarFotoUsuario(id: usuario.id)
+        // Una sola fila, la confirmada: con un id repetido
+        // en datos viejos, buscar por id borraba la primera
+        // fila con ese id aunque el diálogo nombrara a la
+        // otra (la clase de la confirmación amiibo de r29),
+        // y removeAll borraba también al otro usuario que
+        // lo comparte. Foto, activo y registros solo se
+        // limpian si no queda nadie con ese id.
+        if let indice = tienda.superficie.usuarios
+            .firstIndex(of: usuario)
+            ?? tienda.superficie.usuarios
+            .firstIndex(where: { $0.id == usuario.id }) {
+            tienda.superficie.usuarios.remove(at: indice)
         }
-        if tienda.superficie.usuarioActivoID == usuario.id {
+        let quedaOtro = tienda.superficie.usuarios
+            .contains { $0.id == usuario.id }
+        // La foto se promete borrada en el diálogo: si no
+        // se pudo, se dice en vez de dejarla en disco en
+        // silencio tras quitar al usuario.
+        var fotoQueda = false
+        if !quedaOtro,
+           PartidasJuegoView.componenteSeguro(usuario.id) {
+            fotoQueda = !tienda.borrarFotoUsuario(id: usuario.id)
+        }
+        if !quedaOtro,
+           tienda.superficie.usuarioActivoID == usuario.id {
             tienda.superficie.usuarioActivoID =
                 tienda.superficie.usuarios.first?.id
         }
-        tienda.superficie.usuarioPorJuego = tienda.superficie.usuarioPorJuego
-            .filter { $0.value != usuario.id }
-        // Sus registros de copias se van con él (el archivo no se toca).
-        tienda.superficie.copiasPartida.removeAll {
-            $0.usuarioID == usuario.id
+        if !quedaOtro {
+            tienda.superficie.usuarioPorJuego =
+                tienda.superficie.usuarioPorJuego
+                .filter { $0.value != usuario.id }
+            // Sus registros de copias se van con él
+            // (el archivo no se toca).
+            tienda.superficie.copiasPartida.removeAll {
+                $0.usuarioID == usuario.id
+            }
         }
         if tienda.superficie.usuarios.isEmpty {
             tienda.superficie.usuarios = [Usuario(nombre: "Jugador 1")]
+        }
+        if fotoQueda {
+            aviso = "Se borró el usuario, pero su foto no se "
+                + "pudo borrar del iPhone."
         }
     }
 }
@@ -181,7 +254,8 @@ struct AvatarUsuario: View {
     var body: some View {
         Group {
             if let datos = tienda.fotosUsuarios[usuario.id],
-               let imagen = UIImage(data: datos) {
+               let imagen = AmiiboBase.imagenAcotada(
+                datos, maximoLado: 256) {
                 Image(uiImage: imagen).resizable().scaledToFill()
             } else if let miiID = usuario.miiID,
                       let mii = tienda.superficie.miis.first(where: { $0.id == miiID }) {
@@ -214,9 +288,12 @@ struct AvatarUsuario: View {
 
 struct UsuarioEditorView: View {
     @EnvironmentObject var tienda: Tienda
+    private var tema: TemaPeanuts { TemaPeanuts.efectivo(tienda.ajustes) }
+    @Environment(\.scenePhase) private var faseEscena
     let usuarioID: String
     @State private var eligiendoFoto = false
     @State private var eligiendoFotoFirmware = false
+    @State private var destinoFoto: String? // (r67)
     @State private var aviso: String?
     /// Borrador del nombre: se confirma al salir o con
     /// Intro, limpio y sin vacío ni duplicado; si no vale,
@@ -235,7 +312,13 @@ struct UsuarioEditorView: View {
                         AvatarUsuario(usuario: tienda.superficie.usuarios[indice],
                                       tamano: 64)
                         TextField("Nombre", text: $nombreBorrador)
+                            .textInputAutocapitalization(.words)
                             .onSubmit { confirmarNombre() }
+                            .onChange(of: nombreBorrador) { _, nuevo in
+                                if nuevo.utf8.count > 128 {
+                                    nombreBorrador = textoAcotado(nuevo, maximo: 128)
+                                }
+                            }
                     }
                     HStack {
                         Text("Los juegos enseñan hasta 10 caracteres; "
@@ -248,31 +331,58 @@ struct UsuarioEditorView: View {
                             .foregroundStyle(
                                 Usuario.nombreLargoParaJuegos(
                                     nombreBorrador)
-                                    ? .orange : .secondary)
+                                    ? TemaPeanuts.aviso : .secondary)
                     }
                     Button("Usar como usuario activo") {
                         tienda.superficie.usuarioActivoID = usuarioID
                     }
                     if tienda.superficie.usuarioActivo()?.id == usuarioID {
                         Label("Usuario activo", systemImage: "checkmark.circle.fill")
-                            .foregroundStyle(.green)
+                            .foregroundStyle(tema.hoja)
                     }
                 }
                 Section("Imagen") {
-                    Button("Elegir foto") { eligiendoFoto = true }
+                    Button("Elegir foto") { destinoFoto = usuarioID; eligiendoFoto = true }
                     Button("Foto de mi firmware (.szs de chara/)") {
+                        destinoFoto = usuarioID
                         eligiendoFotoFirmware = true
                     }
                     if tienda.superficie.usuarios[indice].tieneFoto {
                         Button("Quitar foto", role: .destructive) {
-                            tienda.borrarFotoUsuario(id: usuarioID)
-                            tienda.superficie.usuarios[indice].tieneFoto = false
+                            if tienda.borrarFotoUsuario(id: usuarioID) {
+                                // Por id al tocar, no el índice
+                                // del render: borrado en otra
+                                // ventana, ese índice era de
+                                // otro usuario o fuera de rango.
+                                if let i = tienda.superficie.usuarios
+                                    .firstIndex(where: {
+                                        $0.id == usuarioID
+                                    }) {
+                                    tienda.superficie.usuarios[i]
+                                        .tieneFoto = false
+                                }
+                            } else {
+                                aviso = "La foto no se pudo borrar "
+                                    + "del iPhone y sigue puesta: "
+                                    + "comprueba que queda espacio "
+                                    + "libre y vuelve a intentarlo."
+                            }
                         }
                     }
                     Picker("Color de fondo", selection: Binding(
                         get: { Usuario.colorValido(
-                            tienda.superficie.usuarios[indice].color) },
-                        set: { tienda.superficie.usuarios[indice].color = $0 })) {
+                            tienda.superficie.usuarios
+                                .first { $0.id == usuarioID }?.color
+                                ?? "") },
+                        set: { nuevo in
+                            if let i = tienda.superficie.usuarios
+                                    .firstIndex(where: {
+                                        $0.id == usuarioID
+                                    }) {
+                                tienda.superficie.usuarios[i]
+                                    .color = nuevo
+                            }
+                        })) {
                         ForEach(Usuario.colores.map { $0.nombre },
                                 id: \.self) { nombre in
                             Text(nombre).tag(nombre)
@@ -281,11 +391,21 @@ struct UsuarioEditorView: View {
                 }
                 Section("Mii") {
                     Picker("Mii de este usuario", selection: Binding(
-                        get: { tienda.superficie.usuarios[indice].miiID ?? "" },
-                        set: { tienda.superficie.usuarios[indice].miiID =
-                            $0.isEmpty ? nil : $0 })) {
+                        get: { tienda.superficie.usuarios
+                            .first { $0.id == usuarioID }?.miiID ?? "" },
+                        set: { nuevo in
+                            if let i = tienda.superficie.usuarios
+                                    .firstIndex(where: {
+                                        $0.id == usuarioID
+                                    }) {
+                                tienda.superficie.usuarios[i].miiID =
+                                    nuevo.isEmpty ? nil : nuevo
+                            }
+                        })) {
                         Text("Ninguno").tag("")
-                        ForEach(tienda.superficie.miis) { mii in
+                        ForEach(Array(tienda.superficie.miis
+                                        .enumerated()),
+                                id: \.offset) { _, mii in
                             Text(mii.nombre).tag(mii.id)
                         }
                     }
@@ -298,14 +418,44 @@ struct UsuarioEditorView: View {
                 Text("Este usuario ya no existe.").foregroundStyle(.secondary)
             }
         }.temaFormulario()
+        // Desplazar pliega el teclado (r91): este Form
+        // tiene campos y no lo hacía.
+        .scrollDismissesKeyboard(.interactively)
         .navigationTitle("Usuario")
         .onAppear {
             nombreBorrador = tienda.superficie.usuarios
                 .first { $0.id == usuarioID }?.nombre ?? ""
         }
-        .onDisappear { confirmarNombre() }
+        .onDisappear { confirmarNombre(alSalir: true) }
+        .onChange(of: usuarioID) { antes, nuevo in
+            // Confirmar el borrador del anterior: resembrar
+            // lo descartaba en silencio (r67).
+            confirmarNombre(alSalir: true, id: antes)
+            destinoFoto = nil
+            // Vista reusada con otro usuario: el borrador
+            // era del anterior y al salir se lo ponía a
+            // este (gemelo del editor táctil r64) (r65).
+            nombreBorrador = tienda.superficie.usuarios
+                .first { $0.id == nuevo }?.nombre ?? ""
+            aviso = nil
+            eligiendoFoto = false
+            eligiendoFotoFirmware = false
+        }
+        .onChange(of: faseEscena) { _, nueva in
+            // Como en Local: sin esto, editar el nombre y
+            // que el sistema mate la app en segundo plano
+            // lo perdía (onDisappear no llega).
+            if nueva == .background {
+                confirmarNombre(alSalir: true)
+                tienda.guardarEstadoAhora()
+            }
+        }
         .fileImporter(isPresented: $eligiendoFoto, allowedContentTypes: [.image],
                       allowsMultipleSelection: false) { resultado in
+            // Selector abierto al cambiar de usuario: la
+            // foto no va al nuevo (r67).
+            guard destinoFoto == usuarioID else { return }
+            destinoFoto = nil
             let urls: [URL]
             switch resultado {
             case .success(let elegidas): urls = elegidas
@@ -313,11 +463,16 @@ struct UsuarioEditorView: View {
                 aviso = mensajeErrorSelector(error, que: "la foto")
                 return
             }
-            guard let url = urls.first, indice != nil else { return }
+            guard let url = urls.first, indice != nil else {
+                aviso = "El selector no devolvió ningún "
+                    + "archivo. Inténtalo de nuevo."
+                return
+            }
             let accediendo = url.startAccessingSecurityScopedResource()
             defer { if accediendo { url.stopAccessingSecurityScopedResource() } }
             if let datos = url.datosSiNoPasaDe(5 * 1024 * 1024),
-               UIImage(data: datos) != nil {
+               AmiiboBase.esFotoSegura(datos),
+               AmiiboBase.imagenAcotada(datos, maximoLado: 64) != nil {
                 if guardarFotoVerificada(datos) {
                     aviso = nil
                 } else {
@@ -325,12 +480,15 @@ struct UsuarioEditorView: View {
                         + "no se ha marcado como foto del usuario."
                 }
             } else {
-                aviso = "Esa imagen no se pudo leer o pesa más de 5 MB."
+                aviso = "Esa imagen no se pudo leer, pesa más de "
+                    + "5 MB o tiene unas dimensiones imposibles."
             }
         }
         .fileImporter(isPresented: $eligiendoFotoFirmware,
                       allowedContentTypes: [.item],
                       allowsMultipleSelection: false) { resultado in
+            guard destinoFoto == usuarioID else { return }
+            destinoFoto = nil
             let urls: [URL]
             switch resultado {
             case .success(let elegidas): urls = elegidas
@@ -339,7 +497,11 @@ struct UsuarioEditorView: View {
                     error, que: "la foto del firmware")
                 return
             }
-            guard let url = urls.first, indice != nil else { return }
+            guard let url = urls.first, indice != nil else {
+                aviso = "El selector no devolvió ningún "
+                    + "archivo. Inténtalo de nuevo."
+                return
+            }
             let accediendo = url.startAccessingSecurityScopedResource()
             defer { if accediendo { url.stopAccessingSecurityScopedResource() } }
             // AvatarImage del firmware propio: 256x256 RGBA en
@@ -365,21 +527,30 @@ struct UsuarioEditorView: View {
 
     /// Confirma el borrador: limpio (32 bytes), ni vacío ni
     /// repetido. Si no vale, el nombre guardado no cambia.
-    private func confirmarNombre() {
-        guard let indice else { return }
+    /// Al salir, el aviso va al global: el de esta pantalla
+    /// se iba con ella y el nombre rechazado volvía en
+    /// silencio al anterior.
+    private func confirmarNombre(alSalir: Bool = false,
+                                 id: String? = nil) {
+        let destino = id ?? usuarioID
+        guard let indice = tienda.superficie.usuarios
+            .firstIndex(where: { $0.id == destino })
+        else { return }
         let limpio = Usuario.nombreLimpio(nombreBorrador)
         let actual = tienda.superficie.usuarios[indice].nombre
         guard limpio != actual else { return }
         guard !limpio.isEmpty else {
-            aviso = "El nombre no puede quedar vacío: se queda "
+            let texto = "El nombre no puede quedar vacío: se queda "
                 + "«\(actual)»."
+            if alSalir { tienda.aviso = texto } else { aviso = texto }
             nombreBorrador = actual
             return
         }
         guard !tienda.superficie.nombreUsuarioEnUso(
-            limpio, excepto: usuarioID) else {
-            aviso = "Ya hay un usuario llamado «\(limpio)»: se "
+            limpio, excepto: destino) else {
+            let texto = "Ya hay un usuario llamado «\(limpio)»: se "
                 + "queda «\(actual)»."
+            if alSalir { tienda.aviso = texto } else { aviso = texto }
             nombreBorrador = actual
             return
         }
@@ -394,15 +565,20 @@ struct UsuarioEditorView: View {
     private func guardarFotoVerificada(_ datos: Data) -> Bool {
         guard PartidasJuegoView.componenteSeguro(usuarioID)
         else { return false }
+        // Borrado con el selector abierto: escribir la
+        // foto y no encontrar la fila dejaba el archivo
+        // huérfano en disco diciendo que no se guardó.
+        guard tienda.superficie.usuarios
+            .contains(where: { $0.id == usuarioID })
+        else { return false }
         let guardada = tienda.guardarFotoUsuario(
             id: usuarioID, datos: datos)
         let indice = tienda.superficie.usuarios
             .firstIndex { $0.id == usuarioID }
         guard guardada, let indice else {
-            tienda.borrarFotoUsuario(id: usuarioID)
-            if let indice {
-                tienda.superficie.usuarios[indice].tieneFoto = false
-            }
+            // No borrar: la escritura atómica falló y la foto
+            // anterior sigue en disco y en memoria; borrarla
+            // aquí la perdía y el aviso decía que nada cambió.
             return false
         }
         tienda.superficie.usuarios[indice].tieneFoto = true
@@ -420,16 +596,80 @@ struct MiisView: View {
     @State private var aviso: String?
     @State private var confirmarBorrar: Mii?
 
+    /// La base del motor se reescribe y, si no se pudo, se
+    /// dice: antes el fallo se tragaba y el juego seguía
+    /// viendo la lista vieja sin que nadie lo supiera.
+    private func crearMii() {
+        // trim() de Java (r59), como cleanName:
+        // un nombre de solo NBSP no es vacío.
+        let nombre = ModKits.recortarJava(nombreNuevo)
+        guard !nombre.isEmpty else {
+            aviso = "Escribe un nombre primero."
+            return
+        }
+        guard tienda.superficie.miis.count < MiiCharInfo.maxMiis
+        else {
+            aviso = "Ya tienes \(MiiCharInfo.maxMiis) Miis, el "
+                + "tope de la consola."
+            return
+        }
+        tienda.superficie.miis.append(MiiCharInfo.nuevo(
+            nombre: nombre,
+            defecto: tienda.superficie.miis.count % 6))
+        _ = guardarBaseYAvisar()
+        nombreNuevo = ""
+    }
+
+    private func guardarBaseYAvisar() -> Bool {
+        if MiiCharInfo.guardarBase(tienda.superficie.miis) == nil {
+            aviso = "La lista se ha guardado en la app, pero la "
+                + "base que lee el motor no se pudo escribir: "
+                + "comprueba que queda espacio libre."
+            return false
+        }
+        return true
+    }
+
+    /// Duplicar, como el original (MiiActivity.duplicate):
+    /// misma cara, nombre con « 2» e ID de creación nuevo;
+    /// sin él no había forma de copiar un Mii (r62).
+    private func duplicar(_ mii: Mii) {
+        guard tienda.superficie.miis.count < MiiCharInfo.maxMiis
+        else {
+            aviso = "Ya tienes \(MiiCharInfo.maxMiis) Miis. "
+                + "Borra uno primero."
+            return
+        }
+        var copia = mii
+        copia.id = UUID().uuidString
+        copia.nombre = MiiCharInfo.nombreCopia(mii.nombre)
+        copia.createID = MiiCharInfo.createIDNuevo()
+        tienda.superficie.miis.append(copia)
+        _ = guardarBaseYAvisar()
+    }
+
     var body: some View {
         Form {
             Section("Tus Miis") {
                 if tienda.superficie.miis.isEmpty {
                     Text("Ningún Mii todavía. Crea uno o importa uno tuyo.")
                         .foregroundStyle(.secondary)
+                } else {
+                    // Duplicar solo salía en el menú
+                    // contextual, sin pista (r92).
+                    Text("Mantén pulsado un Mii para "
+                         + "duplicarlo.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
-                ForEach(tienda.superficie.miis) { mii in
+                // Identidad por posición, como usuarios.
+                // Por índices (r93): Array(enumerated())
+                // copiaba los 100 Miis en cada render.
+                ForEach(tienda.superficie.miis.indices,
+                        id: \.self) { i in
+                    let mii = tienda.superficie.miis[i]
                     NavigationLink {
-                        MiiEditorView(miiID: mii.id)
+                        MiiEditorView(miiID: mii.id).id(mii.id) // (r67)
                     } label: {
                         HStack(spacing: 12) {
                             MiiVista(mii: mii).frame(width: 44, height: 44)
@@ -439,6 +679,12 @@ struct MiisView: View {
                                 Text(mii.origen).font(.caption)
                                     .foregroundStyle(.secondary)
                             }
+                        }
+                    }
+                    // Duplicar, como el original (r62).
+                    .contextMenu {
+                        Button("Duplicar \(mii.nombre)") {
+                            duplicar(mii)
                         }
                     }
                 }
@@ -452,24 +698,15 @@ struct MiisView: View {
             }
             Section("Añadir") {
                 TextField("Nombre del Mii", text: $nombreNuevo)
-                Button("Crear Mii") {
-                    let nombre = nombreNuevo.trimmingCharacters(in: .whitespaces)
-                    guard !nombre.isEmpty else {
-                        aviso = "Escribe un nombre primero."
-                        return
+                    // Como el nombre de usuario (r84).
+                    .textInputAutocapitalization(.words)
+                    .onSubmit { crearMii() }
+                    .onChange(of: nombreNuevo) { _, nuevo in
+                        if nuevo.utf8.count > 64 {
+                            nombreNuevo = textoAcotado(nuevo, maximo: 64)
+                        }
                     }
-                    guard tienda.superficie.miis.count < MiiCharInfo.maxMiis
-                    else {
-                        aviso = "Ya tienes \(MiiCharInfo.maxMiis) Miis, el "
-                            + "tope de la consola."
-                        return
-                    }
-                    tienda.superficie.miis.append(MiiCharInfo.nuevo(
-                        nombre: nombre,
-                        defecto: tienda.superficie.miis.count % 6))
-                    MiiCharInfo.guardarBase(tienda.superficie.miis)
-                    nombreNuevo = ""
-                }
+                Button("Crear Mii") { crearMii() }
                 Button("Importar Miis (MiiDatabase.dat, zip, StoreData o CharInfo)") {
                     importando = true
                 }
@@ -491,6 +728,9 @@ struct MiisView: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
         }.temaFormulario()
+        // Desplazar pliega el teclado (r91): este Form
+        // tiene campos y no lo hacía.
+        .scrollDismissesKeyboard(.interactively)
         .navigationTitle("Miis")
         .fileImporter(isPresented: $importando, allowedContentTypes: [.item],
                       allowsMultipleSelection: false) { resultado in
@@ -501,12 +741,21 @@ struct MiisView: View {
                 aviso = mensajeErrorSelector(error, que: "los Miis")
                 return
             }
-            guard let url = urls.first else { return }
+            guard let url = urls.first else {
+                aviso = "El selector no devolvió ningún "
+                    + "archivo. Inténtalo de nuevo."
+                return
+            }
             let accediendo = url.startAccessingSecurityScopedResource()
             defer { if accediendo { url.stopAccessingSecurityScopedResource() } }
-            guard let datos = url.datosSiNoPasaDe(64 * 1024 * 1024)
+            // 20 MiB basta: fuera de zip el tope es 1 MiB y
+            // el zip descomprime como mucho 16 MiB. Cargar
+            // 64 MiB para rechazarlos después era memoria
+            // regalada en LiveContainer.
+            guard let datos = url.datosSiNoPasaDe(20 * 1024 * 1024)
             else {
-                aviso = "Ese archivo no se pudo leer."
+                aviso = "Ese archivo no se pudo leer o es "
+                    + "demasiado grande para traer Miis."
                 return
             }
             let encontrados = MiiCharInfo.leer(datos)
@@ -518,8 +767,8 @@ struct MiisView: View {
             let nuevos = MiiCharInfo.nuevos(
                 mios: tienda.superficie.miis, encontrados: encontrados.miis)
             tienda.superficie.miis.append(contentsOf: nuevos)
-            MiiCharInfo.guardarBase(tienda.superficie.miis)
-            aviso = nuevos.isEmpty
+            let baseGuardada = guardarBaseYAvisar()
+            aviso = !baseGuardada ? aviso : nuevos.isEmpty
                 ? "Era \(encontrados.queEs), pero esos Miis ya los tienes "
                     + "o ya estás en el tope de \(MiiCharInfo.maxMiis)."
                 : textoCantidad(nuevos.count, "Mii importado",
@@ -541,7 +790,11 @@ struct MiisView: View {
                     error, que: "la carpeta de piezas")
                 return
             }
-            guard let url = urls.first else { return }
+            guard let url = urls.first else {
+                aviso = "El selector no devolvió ningún "
+                    + "archivo. Inténtalo de nuevo."
+                return
+            }
             let accediendo = url.startAccessingSecurityScopedResource()
             defer { if accediendo { url.stopAccessingSecurityScopedResource() } }
             if let piezas = MiiCharInfo.comprobarPiezas(carpeta: url) {
@@ -577,8 +830,21 @@ struct MiisView: View {
     }
 
     private func borrar(_ mii: Mii) {
-        tienda.superficie.miis.removeAll { $0.id == mii.id }
-        MiiCharInfo.guardarBase(tienda.superficie.miis)
+        // Una sola fila, la confirmada: un id repetido en
+        // datos viejos borraba también al otro Mii con
+        // removeAll, y buscando por id caía la primera fila
+        // con ese id aunque el diálogo nombrara a la otra.
+        // Los usuarios que lo usan solo quedan sin Mii si
+        // no queda otro con ese id.
+        if let indice = tienda.superficie.miis
+            .firstIndex(of: mii)
+            ?? tienda.superficie.miis
+            .firstIndex(where: { $0.id == mii.id }) {
+            tienda.superficie.miis.remove(at: indice)
+        }
+        _ = guardarBaseYAvisar()
+        guard !tienda.superficie.miis
+            .contains(where: { $0.id == mii.id }) else { return }
         for i in tienda.superficie.usuarios.indices
         where tienda.superficie.usuarios[i].miiID == mii.id {
             tienda.superficie.usuarios[i].miiID = nil
@@ -588,6 +854,8 @@ struct MiisView: View {
 
 struct MiiEditorView: View {
     @EnvironmentObject var tienda: Tienda
+    private var tema: TemaPeanuts { TemaPeanuts.efectivo(tienda.ajustes) }
+    @Environment(\.scenePhase) private var faseEscena
     let miiID: String
     /// Pestaña elegida, en el orden del original
     /// (MiiEditor.TABS): Pelo, Ojos, Boca, Cejas, Nariz,
@@ -595,6 +863,89 @@ struct MiiEditorView: View {
     /// campos CharInfo, no todo el editor de una vez.
     @State private var pestana: String = "Pelo"
     @State private var nombreBorrador = ""
+    @State private var aviso: String?
+    @State private var tareaGuardadoBase: Task<Void, Never>?
+    @State private var guardadoBasePendiente = false
+    /// Deshacer del original (MiiEditor.undo): una foto
+    /// por cambio; el arrastre de un deslizador, una sola
+    /// (r62).
+    @State private var pilaDeshacer: [Mii] = []
+    @State private var ultimoEmpujeDeslizador = Date.distantPast
+    @State private var exportandoMii = false
+
+    private func empujarDeshacer() {
+        guard let i = indice else { return }
+        pilaDeshacer.append(tienda.superficie.miis[i])
+        if pilaDeshacer.count > 50 {
+            pilaDeshacer.removeFirst()
+        }
+    }
+
+    private func deshacer() {
+        guard let i = indice else { return }
+        // La foto es de campos (snapshot del original):
+        // id, nombre, createID y origen son de este Mii
+        // y deshacer no los revierte; una foto igual a
+        // lo de ahora se descarta sin tragarse el paso
+        // bueno de debajo (gemelo r64) (r65).
+        while let foto = pilaDeshacer.popLast() {
+            var restaurado = foto
+            let actual = tienda.superficie.miis[i]
+            restaurado.id = actual.id
+            restaurado.nombre = actual.nombre
+            restaurado.createID = actual.createID
+            restaurado.origen = actual.origen
+            if restaurado == actual { continue }
+            tienda.superficie.miis[i] = restaurado
+            guardarBaseYAvisar()
+            return
+        }
+    }
+
+    private func aleatorio() {
+        guard let i = indice else { return }
+        let antes = tienda.superficie.miis[i]
+        empujarDeshacer()
+        MiiCharInfo.aleatorizar(&tienda.superficie.miis[i])
+        if tienda.superficie.miis[i] == antes,
+           !pilaDeshacer.isEmpty {
+            pilaDeshacer.removeLast()
+        }
+        guardarBaseYAvisar()
+    }
+
+    /// Al salir, el aviso va al global: el volcado final
+    /// (onDisappear) avisaba en una pantalla que ya se iba
+    /// y el fallo de la base quedaba en silencio.
+    private func guardarBaseYAvisar(alSalir: Bool = false) {
+        tareaGuardadoBase?.cancel()
+        tareaGuardadoBase = nil
+        guardadoBasePendiente = false
+        if MiiCharInfo.guardarBase(tienda.superficie.miis) == nil {
+            let texto = "El cambio se ha guardado en la app, pero la "
+                + "base que lee el motor no se pudo escribir: "
+                + "comprueba que queda espacio libre."
+            if alSalir {
+                if tienda.aviso == nil { tienda.aviso = texto }
+            } else if aviso == nil {
+                aviso = texto
+            }
+        }
+    }
+
+    /// Para los sliders: cada tick reescribía miis.tsv y
+    /// database.bin (con relectura de lo anterior) en el
+    /// hilo principal. Se agrupa a 400 ms y se vuelca al
+    /// salir del editor.
+    private func programarGuardadoBase() {
+        guardadoBasePendiente = true
+        tareaGuardadoBase?.cancel()
+        tareaGuardadoBase = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(400))
+            guard !Task.isCancelled else { return }
+            guardarBaseYAvisar()
+        }
+    }
     private static let pestanas: [String] = [
         "Pelo", "Ojos", "Boca", "Cejas", "Nariz", "Cara",
         "Extras", "Cuerpo",
@@ -613,17 +964,19 @@ struct MiiEditorView: View {
             get: { tienda.superficie.miis.first { $0.id == miiID }?[keyPath: clave] ?? "" },
             set: { nuevo in
                 guard let i = indice else { return }
+                if tienda.superficie.miis[i][keyPath: clave]
+                    != nuevo {
+                    empujarDeshacer()
+                }
                 tienda.superficie.miis[i][keyPath: clave] = nuevo
                 MiiCharInfo.asegurarCharInfo(
                     &tienda.superficie.miis[i])
                 switch clave {
                 case \Mii.piel:
                     tienda.superficie.miis[i].campos["faceline_color"] =
-                        ["Muy clara": 0, "Clara": 2, "Media": 4,
-                         "Morena": 6, "Oscura": 8][nuevo] ?? 2
+                        MiiCharInfo.pielACampo[nuevo] ?? 7
                 case \Mii.peloColor:
-                    let color = ["Negro": 8, "Castaño": 6,
-                        "Rubio": 3, "Rojo": 1, "Gris": 7][nuevo]
+                    let color = MiiCharInfo.peloACampo[nuevo]
                     if let color {
                         tienda.superficie.miis[i]
                             .campos["hair_color"] = color
@@ -642,16 +995,15 @@ struct MiiEditorView: View {
                     tienda.superficie.miis[i].campos["mustache_type"] =
                         nuevo == "Bigote" ? 1 : 0
                 case \Mii.colorFavorito:
-                    if let j = Usuario.colores.firstIndex(where: {
-                        $0.nombre == nuevo
-                    }) {
+                    if let j = MiiCharInfo.coloresFavoritos
+                        .firstIndex(of: nuevo) {
                         tienda.superficie.miis[i]
                             .campos["favorite_color"] = j
                     }
                 default:
                     break
                 }
-                MiiCharInfo.guardarBase(tienda.superficie.miis)
+                guardarBaseYAvisar()
             })
     }
 
@@ -660,7 +1012,26 @@ struct MiiEditorView: View {
             get: { tienda.superficie.miis.first { $0.id == miiID }?[keyPath: clave] ?? 0.5 },
             set: { nuevo in
                 guard let i = indice else { return }
-                let limitado = min(max(nuevo, 0), 1)
+                // NaN no se acota con min/max (r85): en
+                // Swift min(max(NaN,0),1) es NaN y el
+                // Int((NaN*127).rounded()) de abajo
+                // crasheaba; asegurarCharInfo sanea el
+                // campo guardado, no esta variable.
+                let limitado = nuevo.isFinite
+                    ? min(max(nuevo, 0), 1) : 0.5
+                // Un arrastre, una foto de Deshacer (r62);
+                // sin cambio no hay foto (r65). Edad
+                // negativa (reloj movido atrás, r96)
+                // también empuja: si no, el primer
+                // arrastre tras el cambio de hora no
+                // dejaba foto y no se podía deshacer.
+                let desdeEmpuje = Date().timeIntervalSince(
+                    ultimoEmpujeDeslizador)
+                if limitado != tienda.superficie.miis[i][keyPath: clave],
+                   desdeEmpuje > 0.8 || desdeEmpuje < 0 {
+                    empujarDeshacer()
+                }
+                ultimoEmpujeDeslizador = Date()
                 tienda.superficie.miis[i][keyPath: clave] = limitado
                 MiiCharInfo.asegurarCharInfo(
                     &tienda.superficie.miis[i])
@@ -671,7 +1042,7 @@ struct MiiEditorView: View {
                     tienda.superficie.miis[i].campos["build"] =
                         Int((limitado * 127).rounded())
                 }
-                MiiCharInfo.guardarBase(tienda.superficie.miis)
+                programarGuardadoBase()
             })
     }
 
@@ -679,12 +1050,15 @@ struct MiiEditorView: View {
     /// caracteres, como el CharInfo) y base reescrita. Antes
     /// el campo escribía directo: vacío o larguísimo quedaba
     /// en la lista y la base del motor ni se enteraba.
-    private func confirmarNombreMii() {
-        guard let i = indice else { return }
+    private func confirmarNombreMii(alSalir: Bool = false,
+                                    id: String? = nil) {
+        guard let i = tienda.superficie.miis
+            .firstIndex(where: { $0.id == (id ?? miiID) })
+        else { return }
         let limpio = MiiCharInfo.nombreLimpio(nombreBorrador)
         tienda.superficie.miis[i].nombre = limpio
         nombreBorrador = limpio
-        MiiCharInfo.guardarBase(tienda.superficie.miis)
+        guardarBaseYAvisar(alSalir: alSalir)
     }
 
     var body: some View {
@@ -696,7 +1070,13 @@ struct MiiEditorView: View {
                             .frame(width: 88, height: 88)
                             .clipShape(Circle())
                         TextField("Nombre", text: $nombreBorrador)
+                            .textInputAutocapitalization(.words)
                             .onSubmit { confirmarNombreMii() }
+                            .onChange(of: nombreBorrador) { _, nuevo in
+                                if nuevo.utf8.count > 64 {
+                                    nombreBorrador = textoAcotado(nuevo, maximo: 64)
+                                }
+                            }
                     }
                     Text("Vista previa dibujada por la app. El dibujo exacto "
                          + "sale de las piezas MiiModel de tu firmware, "
@@ -713,13 +1093,22 @@ struct MiiEditorView: View {
                                     .padding(.vertical, 6)
                                     .background(
                                         pestana == nombre
-                                            ? Color.accentColor.opacity(0.18)
+                                            ? tema.acento.opacity(0.18)
                                             : Color.secondary.opacity(0.12),
                                         in: Capsule())
                                     .foregroundStyle(
                                         pestana == nombre
-                                            ? Color.accentColor : .primary)
+                                            ? tema.acento : .primary)
+                                    // Objetivo 44 pt (r89):
+                                    // la píldora medía ~32.
+                                    .frame(minHeight: 44)
+                                    .contentShape(Rectangle())
                                     .buttonStyle(.plain)
+                                    .accessibilityAddTraits(
+                                        pestana == nombre
+                                            ? AccessibilityTraits(
+                                                [.isButton, .isSelected])
+                                            : .isButton)
                             }
                         }
                     }
@@ -728,13 +1117,24 @@ struct MiiEditorView: View {
                 Section(pestana) {
                     ForEach(camposPestana, id: \.clave) { campo in
                         Stepper(
-                            "\(campo.etiqueta): \(valorCampo(campo))",
-                            value: enlaceCampo(campo),
+                            "\(campo.etiqueta): \(valorCampo(campo, indice: indice))",
+                            value: enlaceCampo(campo, indice: indice),
                             in: campo.minimo...campo.maximo)
                     }
                 }
                 Section {
-                    ShareLink(item: textoMii(tienda.superficie.miis[indice])) {
+                    // Aleatorio y Deshacer, como el
+                    // original (MiiEditor, r62).
+                    Button("Aleatorio") { aleatorio() }
+                    Button("Deshacer") { deshacer() }
+                        .disabled(pilaDeshacer.isEmpty)
+                    // Bajo demanda (r94): ShareLink
+                    // construía la exportación JSON en
+                    // cada render del editor, también
+                    // en cada tick de slider.
+                    Button {
+                        exportandoMii = true
+                    } label: {
                         Label("Compartir Mii", systemImage: "square.and.arrow.up")
                     }
                     Text("Cada campo es el del CharInfo de consola, con su "
@@ -749,12 +1149,80 @@ struct MiiEditorView: View {
                 Text("Este Mii ya no existe.").foregroundStyle(.secondary)
             }
         }.temaFormulario()
+        // Desplazar pliega el teclado (r91): este Form
+        // tiene campos y no lo hacía.
+        .scrollDismissesKeyboard(.interactively)
         .navigationTitle("Editar Mii")
+        .sheet(isPresented: $exportandoMii) {
+            NavigationStack {
+                Form {
+                    if let indice {
+                        ShareLink(
+                            item: textoMii(
+                                tienda.superficie
+                                    .miis[indice])) {
+                            Label("Compartir Mii",
+                                  systemImage:
+                                    "square.and.arrow.up")
+                        }
+                    }
+                }.temaFormulario()
+                .navigationTitle("Compartir Mii")
+                .toolbar {
+                    ToolbarItem(
+                        placement: .confirmationAction) {
+                        Button("Cerrar") {
+                            exportandoMii = false
+                        }
+                    }
+                }
+            }
+            .presentationDetents([.medium])
+        }
+        .alert("Editar Mii", isPresented: Binding(
+                    get: { aviso != nil },
+                    set: { if !$0 { aviso = nil } })) {
+            Button("Vale", role: .cancel) {}
+        } message: { Text(aviso ?? "") }
         .onAppear {
             nombreBorrador = tienda.superficie.miis
                 .first { $0.id == miiID }?.nombre ?? ""
         }
-        .onDisappear { confirmarNombreMii() }
+        .onChange(of: miiID) { antes, nuevo in
+            confirmarNombreMii(alSalir: true, id: antes) // (r67)
+            // Otro Mii en la misma vista: pila y borrador
+            // eran del anterior; deshacer lo convertía
+            // en aquel y al salir le ponía su nombre
+            // (r65).
+            // Lo pendiente del deslizador se vuelca ya:
+            // la tarea de 400 ms avisaba en el editor
+            // del Mii nuevo (r66).
+            if guardadoBasePendiente {
+                guardarBaseYAvisar(alSalir: true)
+            }
+            pilaDeshacer = []
+            ultimoEmpujeDeslizador = .distantPast
+            aviso = nil
+            nombreBorrador = tienda.superficie.miis
+                .first { $0.id == nuevo }?.nombre ?? ""
+        }
+        .onDisappear {
+            // confirmarNombreMii vuelca la base entera, con
+            // lo pendiente del slider incluido.
+            confirmarNombreMii(alSalir: true)
+        }
+        .onChange(of: faseEscena) { _, nueva in
+            // Al segundo plano se vuelca todo ya: el nombre
+            // en borrador y la base Mii pendiente del
+            // deslizador (400 ms) quedaban solo en memoria
+            // y, si el sistema mataba la app ahí, la base
+            // que lee el motor seguía con el Mii de antes
+            // mientras la app enseñaba el nuevo.
+            if nueva == .background {
+                confirmarNombreMii(alSalir: true)
+                tienda.guardarEstadoAhora()
+            }
+        }
     }
 
     /// Los campos CharInfo de la pestaña, por su clave, como
@@ -762,26 +1230,39 @@ struct MiiEditorView: View {
     /// y EXTRA_FIELDS): Extras junta gafas, barba, bigote y
     /// lunar; Cuerpo lleva sexo, color favorito, altura y
     /// complexión.
-    private var camposPestana: [MiiCharInfo.Campo] {
-        let prefijos: [String]
-        switch pestana {
-        case "Pelo": prefijos = ["hair_"]
-        case "Ojos": prefijos = ["eye_"]
-        case "Boca": prefijos = ["mouth_"]
-        case "Cejas": prefijos = ["eyebrow_"]
-        case "Nariz": prefijos = ["nose_"]
-        case "Cara": prefijos = ["faceline_"]
-        case "Extras":
-            prefijos = ["glass_", "beard_", "mustache_", "mole_"]
-        default:
-            return MiiCharInfo.campos.filter {
-                ["gender", "favorite_color", "height", "build"]
-                    .contains($0.clave)
+    // Campos por pestaña una vez (r94): se
+    // filtraban los 46 campos en cada render.
+    private static let camposPorPestana:
+        [String: [MiiCharInfo.Campo]] = {
+        let prefijosPorPestana: [String: [String]] = [
+            "Pelo": ["hair_"],
+            "Ojos": ["eye_"],
+            "Boca": ["mouth_"],
+            "Cejas": ["eyebrow_"],
+            "Nariz": ["nose_"],
+            "Cara": ["faceline_"],
+            "Extras": ["glass_", "beard_",
+                       "mustache_", "mole_"],
+        ]
+        var salida: [String: [MiiCharInfo.Campo]] = [:]
+        for (nombre, prefijos) in prefijosPorPestana {
+            salida[nombre] = MiiCharInfo.campos.filter {
+                campo in
+                prefijos.contains {
+                    campo.clave.hasPrefix($0)
+                }
             }
         }
-        return MiiCharInfo.campos.filter { campo in
-            prefijos.contains { campo.clave.hasPrefix($0) }
+        salida["Cuerpo"] = MiiCharInfo.campos.filter {
+            ["gender", "favorite_color", "height",
+             "build"].contains($0.clave)
         }
+        return salida
+    }()
+
+    private var camposPestana: [MiiCharInfo.Campo] {
+        Self.camposPorPestana[pestana]
+            ?? Self.camposPorPestana["Cuerpo"] ?? []
     }
 
     /// Los selectores rápidos de la vista previa, en su
@@ -824,14 +1305,21 @@ struct MiiEditorView: View {
         case "Cuerpo":
             Section("Vista previa") {
                 selector("Color favorito", campoMii(\.colorFavorito),
-                         Usuario.colores.map { $0.nombre })
+                         MiiCharInfo.coloresFavoritos)
                 HStack {
                     Text("Altura")
-                    Slider(value: campoMiiDoble(\.altura), in: 0...1)
+                    // SeekBar 0…127 de 1 en 1 (r61).
+                    Slider(value: campoMiiDoble(\.altura), in: 0...1, step: 1.0 / 127)
+                        .accessibilityLabel("Altura")
+                        .accessibilityValue(
+                            "\(Int((campoMiiDoble(\.altura).wrappedValue * 127).rounded())) de 127")
                 }
                 HStack {
                     Text("Complexión")
-                    Slider(value: campoMiiDoble(\.complexion), in: 0...1)
+                    Slider(value: campoMiiDoble(\.complexion), in: 0...1, step: 1.0 / 127)
+                        .accessibilityLabel("Complexión")
+                        .accessibilityValue(
+                            "\(Int((campoMiiDoble(\.complexion).wrappedValue * 127).rounded())) de 127")
                 }
             }
         default:
@@ -844,23 +1332,58 @@ struct MiiEditorView: View {
         }
     }
 
-    private func valorCampo(_ campo: MiiCharInfo.Campo) -> Int {
-        tienda.superficie.miis.first { $0.id == miiID }?
-            .campos[campo.clave] ?? campo.minimo
+    private func valorCampo(_ campo: MiiCharInfo.Campo,
+                            indice: Int? = nil) -> Int {
+        // Sin campo guardado, el defecto de consola que
+        // asegurarCharInfo pondrá, no el mínimo: el editor
+        // enseñaba 0 y el primer toque saltaba desde ahí
+        // pisando el defecto real de la cara.
+        // Índice del render (r94): buscar el Mii
+        // por id en cada stepper y cada get.
+        let miiActual = indice.flatMap { i in
+            tienda.superficie.miis.indices.contains(i)
+                && tienda.superficie.miis[i].id == miiID
+                ? tienda.superficie.miis[i] : nil
+        } ?? tienda.superficie.miis
+            .first(where: { $0.id == miiID })
+        if let valor = miiActual?.campos[campo.clave] {
+            // Guardado fuera de rango: el stepper recibía un
+            // valor fuera de su rango y enseñaba eso.
+            return max(campo.minimo, min(campo.maximo, valor))
+        }
+        if let i = MiiCharInfo.campos.firstIndex(
+            where: { $0.clave == campo.clave }) {
+            return MiiCharInfo.porDefecto[0][i]
+        }
+        return campo.minimo
     }
 
-    private func enlaceCampo(_ campo: MiiCharInfo.Campo) -> Binding<Int> {
+    private func enlaceCampo(_ campo: MiiCharInfo.Campo,
+                             indice: Int) -> Binding<Int> {
         Binding(
-            get: { valorCampo(campo) },
+            get: { valorCampo(campo, indice: indice) },
             set: { nuevo in
+                let indice = tienda.superficie.miis
+                    .indices.contains(indice)
+                    && tienda.superficie.miis[indice].id
+                        == miiID
+                    ? indice
+                    : tienda.superficie.miis.firstIndex {
+                        $0.id == miiID
+                    }
                 guard let indice else { return }
+                if max(campo.minimo,
+                       min(campo.maximo, nuevo))
+                    != valorCampo(campo, indice: indice) {
+                    empujarDeshacer()
+                }
                 MiiCharInfo.asegurarCharInfo(
                     &tienda.superficie.miis[indice])
                 tienda.superficie.miis[indice].campos[campo.clave] =
                     max(campo.minimo, min(campo.maximo, nuevo))
                 MiiCharInfo.sincronizarVistaPrevia(
                     &tienda.superficie.miis[indice])
-                MiiCharInfo.guardarBase(tienda.superficie.miis)
+                guardarBaseYAvisar()
             })
     }
 
@@ -872,7 +1395,45 @@ struct MiiEditorView: View {
     }
 
     private func textoMii(_ mii: Mii) -> String {
-        guard let datos = try? JSONEncoder().encode(mii),
+        // ShareLink lo pide en cada render: un nombre
+        // guardado de megas (o un diccionario de
+        // campos enorme) se codificaba entero a JSON
+        // en cada pasada de la vista. Se comparte la
+        // copia saneada —nombre limpio de CharInfo,
+        // IDs y opciones acotados, solo campos
+        // conocidos—; un Mii real sale igual (r89).
+        var copia = mii
+        copia.id = textoAcotado(copia.id, maximo: 128)
+        copia.nombre = MiiCharInfo.nombreLimpio(copia.nombre)
+        copia.piel = textoAcotado(copia.piel, maximo: 64)
+        copia.peloEstilo = textoAcotado(copia.peloEstilo,
+                                        maximo: 64)
+        copia.peloColor = textoAcotado(copia.peloColor,
+                                       maximo: 64)
+        copia.ojos = textoAcotado(copia.ojos, maximo: 64)
+        copia.cejas = textoAcotado(copia.cejas, maximo: 64)
+        copia.nariz = textoAcotado(copia.nariz, maximo: 64)
+        copia.boca = textoAcotado(copia.boca, maximo: 64)
+        copia.gafas = textoAcotado(copia.gafas, maximo: 64)
+        copia.barba = textoAcotado(copia.barba, maximo: 64)
+        copia.colorFavorito = textoAcotado(
+            copia.colorFavorito, maximo: 64)
+        copia.origen = textoAcotado(copia.origen, maximo: 128)
+        copia.createID = textoAcotado(copia.createID,
+                                      maximo: 64)
+        // Por claves conocidas (r93): filter
+        // recorría el diccionario entero —enorme en
+        // datos restaurados— y el Set de conocidas
+        // se construía en cada render; son 46
+        // consultas directas.
+        var camposConocidos: [String: Int] = [:]
+        for campo in MiiCharInfo.campos {
+            if let valor = copia.campos[campo.clave] {
+                camposConocidos[campo.clave] = valor
+            }
+        }
+        copia.campos = camposConocidos
+        guard let datos = try? JSONEncoder().encode(copia),
               let texto = String(data: datos, encoding: .utf8) else { return "{}" }
         return texto
     }
@@ -980,11 +1541,17 @@ struct MiiVista: View {
 /// «¿Quién juega?» al abrir, como el original si hay varios usuarios.
 struct QuienJuegaView: View {
     @EnvironmentObject var tienda: Tienda
+    private var tema: TemaPeanuts { TemaPeanuts.efectivo(tienda.ajustes) }
     @Environment(\.dismiss) private var cerrar
 
     var body: some View {
         NavigationStack {
-            List(tienda.superficie.usuarios) { usuario in
+            // Identidad por posición, como la lista de
+            // usuarios: con id repetido en datos viejos
+            // SwiftUI reutilizaba la fila de otro.
+            List(Array(tienda.superficie.usuarios
+                           .enumerated()),
+                 id: \.offset) { _, usuario in
                 Button {
                     tienda.superficie.usuarioActivoID = usuario.id
                     cerrar()
@@ -995,10 +1562,16 @@ struct QuienJuegaView: View {
                         Spacer()
                         if tienda.superficie.usuarioActivo()?.id == usuario.id {
                             Image(systemName: "checkmark.circle.fill")
-                                .foregroundStyle(.green)
+                                .foregroundStyle(tema.hoja)
                         }
                     }
                 }
+                .accessibilityAddTraits(
+                    tienda.superficie.usuarioActivo()?.id
+                        == usuario.id
+                        ? AccessibilityTraits(
+                            [.isButton, .isSelected])
+                        : .isButton)
             }.temaFormulario()
             .navigationTitle("¿Quién juega?")
             .toolbar {

@@ -279,7 +279,13 @@ bad:
 }
 
 int pn_nsp_read(const romfs_img *m, const img_ent *e, uint64_t off, void *buf, size_t len) {
+    /* r90: sin esto, off+len pasado el fin del archivo leia los bytes del
+     * vecino en la seccion RomFS (y e->a+off envolvia a un offset bajo);
+     * m/e/buf nulos desreferenciaban antes de mirar len. */
+    if (!m || !m->aux || !e || !e->type || (len && !buf)) { errno = EINVAL; return 0; }
+    if (off > e->b || (uint64_t)len > e->b - off || e->a > UINT64_MAX - off) { errno = EINVAL; return 0; }
     const pn_nsp *a = &((const pn_nsp_shared *)m->aux)->nsp;
+    if (!a->top) { errno = EINVAL; return 0; }
     if (!len) return 1;
     errno = 0;
     if (nx_sec_read_tc(a->top, a->sec, e->a + off, buf, len, NULL)) { if (errno != EFAULT) errno = EIO; return 0; }   // EFAULT: buf is not writable (the host prepares it and reads again)

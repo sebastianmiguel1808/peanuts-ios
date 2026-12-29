@@ -160,7 +160,10 @@ static int probe_hit(ucontext_t *uc) {   // Registered by probe_install with the
 static uint32_t *g_slots; static int g_slots_sealed;
 static void probe_add(module_t *m, uint64_t off, long dump, probe_fn fn) {
     if (g_nprobe >= MAX_PROBE) die("too many probes");
-    if (!g_slots) g_slots = mmap(NULL, 0x4000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    /* r95: el offset de DM_PROBE/live no se acotaba: leía y parcheaba un
+     * brk fuera del módulo (o en una página ajena con mprotect). */
+    if (!m || (off & 3) || off > m->size || m->size - off < 4) die("probe %s+%#llx outside the module", m ? m->name : "?", (unsigned long long)off);
+    if (!g_slots) { g_slots = mmap(NULL, 0x4000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0); if (g_slots == MAP_FAILED) die("probe slots mmap"); }
     uint64_t at = (uint64_t)m->base + off;
     uint32_t *w = (uint32_t *)at, *sl = g_slots + g_nprobe * 8;
     if (g_slots_sealed) mprotect(g_slots, 0x4000, PROT_READ | PROT_WRITE | PROT_EXEC);   // a probe added while the game runs: the slot page opened for it (still executable: other probes resume through it)
@@ -489,7 +492,11 @@ int nxhost_fps(float *out, int n) __attribute__((weak));   // the measured frame
 int nxhost_fps_limit_get(void) __attribute__((weak));   // a frame limiter's cap where the host has one
 static int drs_cap(void) {   // the frame rate the dynamic resolution aims at: the limiter's cap, else the frame rate cap (DM_FPS_TARGET; 0 or unset: the game's 60)
     int c = &nxhost_fps_limit_get ? nxhost_fps_limit_get() : 0;
-    if (c <= 0) { const char *e = getenv("DM_FPS_LIMIT"); if (!e || atoi(e) <= 0) e = getenv("DM_FPS_TARGET"); c = e ? atoi(e) : 0; }
+    if (c <= 0) {   /* r21: no resucitar del env crudo un DM_FPS_LIMIT que el limitador rechazó (el toggle del catálogo emitía =1 y DRS apuntaba a 1 fps) */
+        const char *e = getenv("DM_FPS_LIMIT"); c = e ? atoi(e) : 0;
+        if (!(c == 15 || c == 20 || c == 30 || c == 40 || c == 45 || c == 60 || c == 90 || c == 120)) { e = getenv("DM_FPS_TARGET"); c = e ? atoi(e) : 0; }
+        if (!(c == 15 || c == 20 || c == 30 || c == 40 || c == 45 || c == 60)) c = 0;
+    }
     return c > 0 && c <= 60 ? c : 60;
 }
 static void drs_clamp(ucontext_t *uc) {
@@ -629,7 +636,7 @@ void probe_install(void) {
             }
         }
     }
-    if (devtools_on() && !g_slots) g_slots = mmap(NULL, 0x4000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);   // live probes need the slot page sealed now
+    if (devtools_on() && !g_slots) { g_slots = mmap(NULL, 0x4000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0); if (g_slots == MAP_FAILED) g_slots = NULL; }   // live probes need the slot page sealed now
     if (g_slots && !g_slots_sealed) { mprotect(g_slots, 0x4000, PROT_READ | PROT_EXEC); plat_icache_invalidate(g_slots, 0x4000); g_slots_sealed = 1; }
     watch_install();
     devtools_start();

@@ -154,15 +154,18 @@ static ar_t *ar_of_sys(uint8_t *sys) { pthread_mutex_lock(&g_ar_mu); int n; ar_t
 // An update's renderer while two or more open renderers have no system known yet, one of them held: it waits (at most 15 ms) for their render threads' first renders to name
 // theirs (ar_exec broadcasts g_ar_cv). It used to go to the SDK unheld, so a renderer with effects that took two updates before its first render lost an effect's initialization, the crash the
 // hold is there for (h_ars_Update). Still unknown after the wait: unheld, as before
-static pthread_cond_t g_ar_cv = PTHREAD_COND_INITIALIZER;   // broadcast when a renderer's system becomes known or a renderer closes
+static pthread_cond_t g_ar_cv;   // broadcast when a renderer's system becomes known or a renderer closes
+static pthread_once_t g_ar_cv_once = PTHREAD_ONCE_INIT;
+static void ar_cv_init(void) { plat_cond_init_mono(&g_ar_cv); }   /* r81: deadline monotonic, no realtime */
 static ar_t *ar_of_sys_wait(uint8_t *sys) {
     pthread_mutex_lock(&g_ar_mu);
     int n, held = 0; ar_t *a = ar_of_sys_locked(sys, &n);
     for (int i = 0; i < AR_MAX && !a; i++) held |= g_ar[i].handle[0] && !g_ar[i].sys && ar_holds(&g_ar[i]);   // renderers without effects only: nothing to wait for
     if (!a && n > 1 && held) {
-        struct timespec dl; clock_gettime(CLOCK_REALTIME, &dl); dl.tv_nsec += 15000000; if (dl.tv_nsec >= 1000000000) { dl.tv_sec++; dl.tv_nsec -= 1000000000; }
+        pthread_once(&g_ar_cv_once, ar_cv_init);
+        struct timespec dl; clock_gettime(CLOCK_MONOTONIC, &dl); dl.tv_nsec += 15000000; if (dl.tv_nsec >= 1000000000) { dl.tv_sec++; dl.tv_nsec -= 1000000000; }
         dm_host_work++;   // a wait for the render thread is not a thread running on its core (see render_lock)
-        while (!a && n > 1 && !pthread_cond_timedwait(&g_ar_cv, &g_ar_mu, &dl)) a = ar_of_sys_locked(sys, &n);
+        while (!a && n > 1 && !plat_cond_timedwait_mono(&g_ar_cv, &g_ar_mu, &dl)) a = ar_of_sys_locked(sys, &n);
         dm_host_work--;
         if (!a) a = ar_of_sys_locked(sys, &n);
         if (!a) { static int once; if (!once++) LOG("audren: an update of a renderer whose system is not known after 15 ms (%d renderers without one): not held", n); }
@@ -328,7 +331,7 @@ static Result ar_open(void **handle, void *ev, const uint8_t *param, void *work,
     for (int i = 0; i < AR_MAX && !a; i++) if (!g_ar[i].handle[0]) a = &g_ar[i];
     if (a) {   // the slot's old contents are of a closed renderer, whose thread has ended; memset leaves no lock held
         memset(a, 0, sizeof *a);
-        pthread_mutex_init(&a->cq_mu, NULL); pthread_cond_init(&a->cq_cv, NULL);
+        pthread_mutex_init(&a->cq_mu, NULL); plat_cond_init_mono(&a->cq_cv)   /* r81 */;
         a->handle[0] = handle[0]; a->handle[1] = handle[1]; atomic_store(&a->open, 1);
         a->effects = ar_effects(p);
     }
@@ -423,7 +426,8 @@ static uint32_t up_3_2(ar_t *a, const int32_t *in, uint32_t n, int32_t *out) {  
     for (; pos < 3 * n; pos += 2, m++) {
         const int32_t *x = buf + 2 * (pos / 3); const float *c = h[pos % 3]; float l = 0, r = 0;
         for (int k = 0; k < RS_T; k++) { l += c[k] * (float)x[2 * k]; r += c[k] * (float)x[2 * k + 1]; }
-        out[2 * m] = (int32_t)lrintf(l); out[2 * m + 1] = (int32_t)lrintf(r);
+        /* r38: a plena escala el sinc sobrepasa int32 y lrintf fuera de rango es UB; se satura (2147483520 es el mayor float < 2^31) */
+        out[2 * m] = (int32_t)lrintf(fminf(fmaxf(l, -2147483648.0f), 2147483520.0f)); out[2 * m + 1] = (int32_t)lrintf(fminf(fmaxf(r, -2147483648.0f), 2147483520.0f));
     }
     a->up_pos = pos - 3 * n;
     memmove(buf, buf + 2 * n, (RS_T - 1) * 8);
@@ -483,6 +487,12 @@ static int capture(ar_t *a, const uint8_t *cl, size_t len, int16_t *dst) {   // 
     for (uint32_t i = 0; i < ncmd; i++) {
         int size = cmd_size(c);
         if (cmd_id(c) == g_sink_id && cmd_on(c)) {
+            /* r98: cmd_ok solo prueba cabecera y que el comando quepa en
+             * la lista; un DeviceSink truncado al final leía nin/índices/
+             * upsample fuera de la lista. Exigir los campos que se leen
+             * según el layout (el histograma ya exigía tamaño exacto). */
+            int sink_need = g_sink4 ? (g_sink5 ? 0x130 : 0x12a) : 0x140 + sink_body();
+            if (size < sink_need) return 0;
             const uint8_t *b = c + sink_body();
             uint32_t nin = *(const uint32_t *)(b + (g_sink4 ? 0x120 : 0x130)); int16_t in[6];
             for (uint32_t j = 0; j < 6; j++) in[j] = g_sink4 && !g_sink5 ? ((const int8_t *)(b + 0x124))[j] : ((const int16_t *)(b + (g_sink4 ? 0x124 : 0x134)))[j];
@@ -493,6 +503,13 @@ static int capture(ar_t *a, const uint8_t *cl, size_t len, int16_t *dst) {   // 
             if (rate != 48000 && rate != 32000) { static int once; if (!once++) LOG("[RED] audren: renderer sample rate %u (the SDK takes 32000 or 48000): no sound", rate); return 0; }
             // Input buffers: the mix buffers the DeviceSink inputs name, at the renderer's rate (with CPU rendering the SDK makes no upsampler, below)
             const int32_t *ch[6]; uint32_t k = nin > 6 ? 6 : nin;
+            /* r98: mix podía ser NULL y los índices negativos o >= el
+             * número de mix buffers de la cabecera (+0x10): se leía
+             * fuera del mix. Frame silencioso si no casan. */
+            uint32_t nbuf = *(const uint32_t *)(cl + 0x10);
+            if (!mix) return 0;
+            for (uint32_t j = 0; j < k; j++)
+                if (in[j] < 0 || (uint32_t)in[j] >= nbuf) return 0;
             for (uint32_t j = 0; j < k; j++) ch[j] = mix + (size_t)in[j] * samples;
             // Channel order front-left front-right center LFE back-left back-right; 6 → 2 with the system default downmix coefficients (front 1.0, center 0.707, LFE 0.251, back 0.707, Q15)
             enum { CF = 32768, CC = 23167, CL = 8224, CB = 23167 };
@@ -664,10 +681,10 @@ HLE_FORCE("_ZN2nn5audio6server17AudioRenderSystem6UpdateEPvmS3_mPKvm", "renderer
     if (hold && a->updated && r == a->last_r) {   // a->
         static int wait_on = -1; if (wait_on < 0) { const char *e = getenv("DM_AUDREN_WAIT"); wait_on = !e || atoi(e); }
         if (wait_on && atomic_load(&a->cq_tail) == atomic_load(&a->cq_head)) {   // (no queued frame: the render thread renders its next one itself)   a->
-            struct timespec dl; clock_gettime(CLOCK_REALTIME, &dl); dl.tv_nsec += 15000000; if (dl.tv_nsec >= 1000000000) { dl.tv_sec++; dl.tv_nsec -= 1000000000; }
+            struct timespec dl; clock_gettime(CLOCK_MONOTONIC, &dl); dl.tv_nsec += 15000000;   /* r81 */ if (dl.tv_nsec >= 1000000000) { dl.tv_sec++; dl.tv_nsec -= 1000000000; }
             pthread_mutex_lock(&a->cq_mu);   // a->, to the end of this wait
             dm_host_work++;   // a wait for the render thread is not a thread running on its core (see render_lock)
-            while (atomic_load(&a->open) && atomic_load(&a->renders) == r && !pthread_cond_timedwait(&a->cq_cv, &a->cq_mu, &dl)) {}   // a->
+            while (atomic_load(&a->open) && atomic_load(&a->renders) == r && !plat_cond_timedwait_mono(&a->cq_cv, &a->cq_mu, &dl)) {}   /* r81 */   // a->
             dm_host_work--;
             pthread_mutex_unlock(&a->cq_mu);   // a->
             // the frame this update waited for also signaled the renderer event, and the update answers that frame. Left set, the event let the game's next wait return
@@ -688,10 +705,10 @@ HLE_FORCE("_ZN2nn5audio6server17AudioRenderSystem6UpdateEPvmS3_mPKvm", "renderer
         if (c <= 3) LOG("audren: renderer %d: no frame rendered before update %llu, rendering a catch-up frame first (%llu so far)", ar_index(a), (unsigned long long)u, (unsigned long long)c);
         uint32_t t = atomic_load(&a->cq_tail);
         if (t - atomic_load(&a->cq_head) >= CQ) {   // queue full: wait for the render thread to play one (every 5 ms), so catch-up frames keep real time; at most 50 ms (an output that stopped)
-            struct timespec dl; clock_gettime(CLOCK_REALTIME, &dl); dl.tv_nsec += 50000000; if (dl.tv_nsec >= 1000000000) { dl.tv_sec++; dl.tv_nsec -= 1000000000; }
+            struct timespec dl; clock_gettime(CLOCK_MONOTONIC, &dl); dl.tv_nsec += 50000000;   /* r81 */ if (dl.tv_nsec >= 1000000000) { dl.tv_sec++; dl.tv_nsec -= 1000000000; }
             pthread_mutex_lock(&a->cq_mu);   // a->
             dm_host_work++;   // a wait for the render thread is not a thread running on its core (same-core handoff, see render_lock)
-            while (atomic_load(&a->open) && t - atomic_load(&a->cq_head) >= CQ && !pthread_cond_timedwait(&a->cq_cv, &a->cq_mu, &dl)) {}   // a->
+            while (atomic_load(&a->open) && t - atomic_load(&a->cq_head) >= CQ && !plat_cond_timedwait_mono(&a->cq_cv, &a->cq_mu, &dl)) {}   /* r81 */   // a->
             dm_host_work--;
             pthread_mutex_unlock(&a->cq_mu);   // a->
         }
@@ -699,7 +716,7 @@ HLE_FORCE("_ZN2nn5audio6server17AudioRenderSystem6UpdateEPvmS3_mPKvm", "renderer
         if (t - atomic_load(&a->cq_head) < CQ) { render_lock(); render_once(a, sys, a->cq[t % CQ], &a->cq_n[t % CQ]); atomic_store(&a->cq_tail, t + 1); render_unlock(); }
         else render_once(a, sys, NULL, NULL);   // still full (the output stopped): render anyway, output discarded   (a, in the two lines)
     }
-    static int tr = -1; if (tr < 0) tr = getenv("DM_AUDREN_TRACE") != NULL;
+    static int tr = -1; if (tr < 0) { const char *e = getenv("DM_AUDREN_TRACE"); tr = e && *e && strcmp(e, "0"); }   /* r21: =0 apaga */
     if (tr && u < 200) LOG("audren update #%llu t=%.3f ms, %llu frames rendered since the last update", (unsigned long long)u, now_ns() / 1e6, (unsigned long long)(atomic_load(&a->renders) - (a->updated ? a->last_r : 0)));   // a->
     Result res = orig(sys, o, on, p, pn, in, inn);
     a->last_r = atomic_load(&a->renders); a->updated = 1;   // a->

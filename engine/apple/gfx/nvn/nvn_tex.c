@@ -88,9 +88,9 @@ static void shape(const nvn_texdesc *d, unsigned *dpl, int *layered, uint32_t *w
     if (*z == 0) *z = 1;
 }
 
-static void samples_xy(int s, uint32_t *sx, uint32_t *sy) {
+static void samples_xy(int s, uint32_t *sx, uint32_t *sy) {   /* r74: redondear hacia arriba: 3/16/-1 caían a 1x y el tamaño quedaba corto */
     *sx = *sy = 1;
-    if (s == 2) *sx = 2; else if (s == 4) *sx = *sy = 2; else if (s == 8) { *sx = 4; *sy = 2; }
+    if (s >= 8) { *sx = 4; *sy = 2; } else if (s >= 4) *sx = *sy = 2; else if (s >= 2) *sx = 2;
 }
 
 // Sparse textures (flag SPARSE, block-linear) are mapped in 64 KB tiles: one row of blocks, 128 GOBs / (block height × block depth) wide. A level at least one tile wide, high and deep
@@ -133,6 +133,7 @@ static unsigned tile_shape_h(const nvn_texdesc *d, unsigned dpl, fmt_t t, unsign
 static uint64_t level_walk(const nvn_texdesc *d, unsigned level, unsigned dpl, uint32_t w, uint32_t h, uint32_t z,
                            unsigned tileH, unsigned tileD, fmt_t t, uint32_t *gobs) {
     uint32_t sx, sy; samples_xy(d->samples, &sx, &sy);
+    if (level > 32) level = 32;   /* level guest sin validar: el bucle iteraba level veces (cuelgue); pasado 32 todo es 1x1 */
     unsigned sh = tile_shape_h(d, dpl, t, tileH);
     unsigned pw = packaged_width_log2(d);
     uint32_t tw = pw ? 1u << pw : 128u >> (sh + tileD); if (!tw) tw = 1;   // GOB columns of a tile: the packaged width alignment, else those of a 64 KB tile
@@ -149,7 +150,12 @@ static uint64_t level_walk(const nvn_texdesc *d, unsigned level, unsigned dpl, u
         if (tiled) wg = (wg + tw - 1) / tw * tw;
         if (i == level) { if (gobs) *gobs = wg; return off; }
         uint32_t ht = (hg + (1u << th) - 1) >> th, dt = (ld + (1u << td) - 1) >> td;
-        off += (uint64_t)wg * ht * dt << (9 + th + td);
+        /* wg·ht·dt con cada dimensión en su cota (2^22) envolvía en 64 bits a un tamaño
+         * pequeño y el pool quedaba corto: saturar al tamaño imposible, como las dimensiones. */
+        uint64_t term;
+        if (__builtin_mul_overflow((uint64_t)wg * ht, (uint64_t)dt, &term) || term > (1ull << 62) >> (9 + th + td) ||
+            __builtin_add_overflow(off, term << (9 + th + td), &off) || off > (1ull << 62))
+            return 1ull << 62;
     }
 }
 static uint64_t level_offset(const nvn_texdesc *d, unsigned level, unsigned dpl, uint32_t w, uint32_t h, uint32_t z, unsigned tileH, unsigned tileD, fmt_t t) {
@@ -157,7 +163,11 @@ static uint64_t level_offset(const nvn_texdesc *d, unsigned level, unsigned dpl,
 }
 // Bytes of one layer (all levels): a sparse texture's whole 64 KB tiles, a layered texture's layer aligned to its block (to its whole block times the width alignment of a packaged layout with one)
 static uint64_t layer_bytes(const nvn_texdesc *d, unsigned dpl, int layered, uint32_t w, uint32_t h, uint32_t z, unsigned tileH, unsigned tileD, fmt_t t) {
-    uint64_t ls = level_offset(d, d->levels ? d->levels : 1, dpl, w, h, z, tileH, tileD, t);
+    /* levels viene del guest sin validar (SetLevels(int) negativo =
+     * uint32 enorme): level_walk iteraba levels veces, cuelgue.
+     * Más de 32 niveles no existe (mip llega a 1x1). */
+    unsigned levels = d->levels ? d->levels : 1; if (levels > 32) levels = 32;
+    uint64_t ls = level_offset(d, levels, dpl, w, h, z, tileH, tileD, t);
     if (sparse_of(d)) ls = (ls + SPARSE_TILE - 1) & ~(uint64_t)(SPARSE_TILE - 1);
     if (layered) {
         uint32_t hh = blk(h, t.bh); unsigned th = tileH, td = tileD;
@@ -171,7 +181,16 @@ static uint64_t layer_bytes(const nvn_texdesc *d, unsigned dpl, int layered, uin
 }
 
 void nvn_tex_layout(const nvn_texdesc *d, nvn_texlayout *o) {
+    if (!d || !o) return;
     fmt_t t = fmt_of(d->format);
+    /* Dimensiones guest sin validar: w*sx y lw*bpb en 32 bits
+     * envolvían a un tamaño pequeño y el pool quedaba corto para
+     * las escrituras. Muy por encima del HW (16K/32K): tamaño
+     * imposible, no pequeño. */
+    if (d->width > (1u << 22) || d->height > (1u << 22) || d->depth > (1u << 22) || (unsigned)d->target > 10 || d->samples < 0) {   /* r74: target inventado/samples negativo caían a 2D 1x */
+        o->bpb = t.bpb; o->tileH = o->tileD = 0; o->layers = 1;
+        o->size = o->layer_size = 1ull << 62; o->align = 512; return;
+    }
     unsigned dpl; int layered; uint32_t w, h, z;
     shape(d, &dpl, &layered, &w, &h, &z);
     uint32_t sx, sy; samples_xy(d->samples, &sx, &sy);
@@ -186,15 +205,23 @@ void nvn_tex_layout(const nvn_texdesc *d, nvn_texlayout *o) {
     // returned 1024 instead of 2048 bytes and tripped its surface-memory assertion.
     if (d->flags & 0x50) {                                            // LINEAR or LINEAR_RENDER_TARGET
         o->align = (d->flags & 0x40) ? 128 : 32;
-        uint32_t stride = d->stride ? d->stride : (t.bpb * blk(w, t.bw) + o->align - 1) & ~(o->align - 1);
-        o->layer_size = o->size = (uint64_t)stride * h;               // the driver counts pixel rows, also for block-compressed formats
+        uint32_t min_stride = (t.bpb * blk(w, t.bw) + o->align - 1) & ~(o->align - 1);
+        uint32_t stride = d->stride > min_stride ? d->stride : min_stride;   /* r74: stride menor que la fila infracontaba */
+        o->layer_size = (uint64_t)stride * h;               // the driver counts pixel rows, also for block-compressed formats
+        /* r74: size era solo una capa (array/cubo) o una slice (3D): el guest
+         * reservaba eso y la capa 1+ escribía fuera del pool. */
+        uint64_t nl = layered || dpl == 3 ? z : 1;
+        o->size = o->layer_size > (1ull << 62) / nl ? 1ull << 62 : o->layer_size * nl;
+        if (dpl == 3) o->layer_size = o->size;
         return;
     }
     unsigned tileH = 0, tileD = 0;
     if (d->pkg_layout) {                                              // packaged byte 0: low nibble block height, high nibble block depth
         unsigned pl = (unsigned)(d->pkg_layout - 1) & 0xff;
-        if (dpl >= 2) tileH = pl & 0xf;
-        if (dpl == 3) tileD = pl >> 4;
+        /* Nibbles guest hasta 15: deswizzle ya rechaza th/td > 7, pero el layout desplazaba
+         * 9+th+td y alineaba capas con ellos, envolviendo el tamaño a uno pequeño. Mismo tope. */
+        if (dpl >= 2) tileH = (pl & 0xf) > 7 ? 7 : pl & 0xf;
+        if (dpl == 3) tileD = (pl >> 4) > 7 ? 7 : pl >> 4;
     } else if (dpl == 2 && sparse_of(d) && sparse_tile_h(t.bpb) >= 0 && blk(w * sx, t.bw) * t.bpb >= (128u >> sparse_tile_h(t.bpb)) * 64
                && blk(h * sy, t.bh) >= 8u << sparse_tile_h(t.bpb)) tileH = (unsigned)sparse_tile_h(t.bpb);
     else if (dpl == 3 && sparse_of(d) && sparse_tile_h3(t.bpb) >= 0 && blk(w * sx, t.bw) * t.bpb >= (128u >> (sparse_tile_h3(t.bpb) + sparse_tile_d3(t.bpb))) * 64
@@ -213,7 +240,8 @@ void nvn_tex_layout(const nvn_texdesc *d, nvn_texlayout *o) {
     }
     o->tileH = tileH; o->tileD = tileD;
     o->layer_size = ls;
-    o->size = layered ? ls * z : ls;
+    /* ls·capas envolvía con capas guest enormes: tamaño imposible, no pequeño. */
+    o->size = layered ? (ls > (1ull << 62) / z ? 1ull << 62 : ls * z) : ls;
     o->align = sparse_of(d) ? SPARSE_TILE : 512;
     // Compressible memory kinds align total storage size and offset to the 64 KiB big-page boundary
     // (deko3d source/dk_image.cpp:472-479). Layer stride (layer_size) stays unpadded for array views.
@@ -226,11 +254,16 @@ void nvn_tex_layout(const nvn_texdesc *d, nvn_texlayout *o) {
 }
 
 uint64_t nvn_tex_data_size(const nvn_texlayout *l) {
-    uint64_t n = l->layer_size * l->layers;
+    if (!l) return 0;
+    uint64_t n;
+    if (__builtin_mul_overflow(l->layer_size, (uint64_t)l->layers, &n)) return l->size;   /* envolvía a un tamaño pequeño */
     return n < l->size ? n : l->size;
 }
 
+static int dims_ok(const nvn_texdesc *d) { return d->width <= (1u << 22) && d->height <= (1u << 22) && d->depth <= (1u << 22); }
 uint64_t nvn_tex_level_offset(const nvn_texdesc *d, unsigned level) {
+    if (!d) return 0;
+    if (!dims_ok(d)) return 1ull << 62;   /* w*sx envolvía antes de la cota del layout: offset imposible, no pequeño */
     fmt_t t = fmt_of(d->format);
     unsigned dpl; int layered; uint32_t w, h, z;
     shape(d, &dpl, &layered, &w, &h, &z);
@@ -240,6 +273,7 @@ uint64_t nvn_tex_level_offset(const nvn_texdesc *d, unsigned level) {
 }
 
 uint32_t nvn_tex_level_gobs(const nvn_texdesc *d, unsigned level) {
+    if (!d || !dims_ok(d)) return 0;   /* idem: gobs envueltos alimentaban la geometría de copia */
     fmt_t t = fmt_of(d->format);
     unsigned dpl; int layered; uint32_t w, h, z, g = 0;
     shape(d, &dpl, &layered, &w, &h, &z);
@@ -250,17 +284,18 @@ uint32_t nvn_tex_level_gobs(const nvn_texdesc *d, unsigned level) {
 }
 
 int nvn_tex_sparse_tiles(const nvn_texdesc *d, uint32_t *tw, uint32_t *th, uint32_t *td) {
+    if (!d || !tw || !th || !td) return 0;
     fmt_t t = fmt_of(d->format);
     unsigned dpl; int layered; uint32_t w, h, z;
     shape(d, &dpl, &layered, &w, &h, &z);
     *tw = *th = *td = 0;
-    if (!sparse_of(d) || !t.bpb) return 0;
+    if (!sparse_of(d) || !t.bpb || !dims_ok(d)) return 0;   /* w*sx del bucle envolvía */
     uint32_t sx, sy; samples_xy(d->samples, &sx, &sy);
     nvn_texlayout L; nvn_tex_layout(d, &L);
     unsigned sh = tile_shape_h(d, dpl, t, L.tileH);
     uint32_t gw = 128u >> (sh + L.tileD); if (!gw) gw = 1;   // GOB columns of a tile, as level_walk
     *tw = gw * 64 / t.bpb * t.bw / sx; *th = dpl >= 2 ? (8u << sh) * t.bh / sy : 1; *td = dpl >= 3 ? 1u << L.tileD : 1;
-    unsigned levels = d->levels ? d->levels : 1, n = 0;
+    unsigned levels = d->levels ? d->levels : 1, n = 0; if (levels > 32) levels = 32;
     for (; n < levels; n++) {   // the same test as level_walk's: a level at least one tile wide, high and deep
         uint32_t lwb = blk(mip(w * sx, n), t.bw) * t.bpb, lh = dpl >= 2 ? blk(mip(h * sy, n), t.bh) : 1, ld = dpl >= 3 ? mip(z, n) : 1;
         if (lwb < gw * 64 || lh < 8u << sh || ld < 1u << L.tileD) break;
@@ -269,6 +304,8 @@ int nvn_tex_sparse_tiles(const nvn_texdesc *d, uint32_t *tw, uint32_t *th, uint3
 }
 
 void nvn_tex_level_tiles(const nvn_texdesc *d, unsigned level, unsigned *tileH, unsigned *tileD) {
+    if (!d || !tileH || !tileD) return;
+    if (!dims_ok(d)) { *tileH = *tileD = 0; return; }   /* h*sy envolvía */
     fmt_t t = fmt_of(d->format);
     unsigned dpl; int layered; uint32_t w, h, z;
     shape(d, &dpl, &layered, &w, &h, &z);
@@ -281,11 +318,14 @@ void nvn_tex_level_tiles(const nvn_texdesc *d, unsigned level, unsigned *tileH, 
 }
 
 int nvn_tbuf_rows(uint64_t n, uint32_t bpb, uint32_t align, uint32_t *w, uint32_t *h, uint32_t *row) {
-    if (!n || !bpb) return 0;
+    if (!n || !bpb || !w || !h || !row) return 0;
     if (!align) align = 1;
+    uint64_t hh = n / NVN_TBUF_ROW + (n % NVN_TBUF_ROW != 0);   /* r99: n cerca de UINT64_MAX envolvía la suma y hh salía pequeño, pasando la guarda de truncamiento */
+    if (hh > 0xffffffffull) return 0;   /* *h truncaba a una altura pequeña para un buffer enorme */
     *w = n < NVN_TBUF_ROW ? (uint32_t)n : NVN_TBUF_ROW;
-    *h = (uint32_t)((n + NVN_TBUF_ROW - 1) / NVN_TBUF_ROW);
+    *h = (uint32_t)hh;
     uint64_t r = (uint64_t)*w * bpb; r = (r + align - 1) / align * align;
+    if (r > 0xffffffffull) return 0;   /* align guest enorme: *row truncaba */
     *row = (uint32_t)r;
     return *h == 1 || r == (uint64_t)NVN_TBUF_ROW * bpb;   // several rows must lie back to back, as the wrapped address assumes
 }
@@ -298,6 +338,7 @@ int nvn_tbuf_rows(uint64_t n, uint32_t bpb, uint32_t align, uint32_t *w, uint32_
 // separating non-compressible block-linear from 0x100 on NVN2 left the 2176 MB pool unused and overflowed the 512 MB fallback pool on world load.
 // Compressible textures (NVN_TEXTURE_FLAGS_COMPRESSIBLE) take distinct classes by depth/stencil format or color bytes-per-block and sample count.
 int nvn_tex_storage_class(const nvn_texdesc *d, int nvn2) {
+    if (!d) return 0x100;
     if (d->target == 0xA || (d->flags & 0x50)) return 0x100;   // NVN_STORAGE_CLASS_BUFFER (BUFFER target, LINEAR, LINEAR_RENDER_TARGET)
     fmt_t t = fmt_of(d->format);
     if (!compressible_of(d, t)) return nvn2 ? 0x100 : 0x1FE;   // Ampere NVN2 unifies non-compressible with 0x100; Maxwell NVN1 uses GENERIC_16BX2 (0x1FE)
@@ -311,6 +352,7 @@ int nvn_tex_storage_class(const nvn_texdesc *d, int nvn2) {
 int nvn_fmt_bpb(int format, int *bw, int *bh) { fmt_t t = fmt_of(format); if (bw) *bw = t.bw; if (bh) *bh = t.bh; return t.bpb; }
 
 size_t nvn_tex_linear_stride(const nvn_texdesc *d, const nvn_texlayout *l, size_t fallback) {
+    if (!d || !l) return fallback;
     if (d->stride) return d->stride;
     if (d->height && (d->flags & 0x50)) return (size_t)(l->layer_size / d->height);
     return fallback;
@@ -321,6 +363,7 @@ int nvn_tex_write_linear(const nvn_texdesc *d, const nvn_texlayout *l, unsigned 
                          size_t row_stride, uint8_t *dst_base, const uint8_t *src,
                          size_t *out_stride, size_t *out_src_stride,
                          void (*prepare)(void *dst, size_t len)) {
+    if (!d || !l || !dst_base || !src) return -1;
     int bw, bh, bpb = nvn_fmt_bpb(d->format, &bw, &bh);
     int nz = depth ? depth : 1;
     if (!bpb || !(d->flags & 0x50) || d->target != 1 || level || layer0 || zoffset || nz != 1 || bw != 1 || bh != 1 ||
@@ -333,10 +376,13 @@ int nvn_tex_write_linear(const nvn_texdesc *d, const nvn_texlayout *l, unsigned 
     size_t src_stride = row_stride ? row_stride : bytes;
     if (out_stride) *out_stride = stride;
     if (out_src_stride) *out_src_stride = src_stride;
-    if (x + bytes > stride || src_stride < bytes) return -2;
-    size_t dst_off = (size_t)yoffset * stride + x;
-    size_t span = (size_t)(height - 1) * stride + bytes;
-    if (dst_off + span > l->size) return -2;
+    if (x + bytes > stride || src_stride < bytes || src_stride > (size_t)1 << 31 ||
+        (height > 1 && src_stride > (size_t)PTRDIFF_MAX / (size_t)(height - 1))) return -2;   /* stride guest absurdo: src+y·stride envolvía (r28: y el extent entero) */
+    size_t dst_off, span;
+    if (__builtin_mul_overflow((size_t)yoffset, stride, &dst_off) || __builtin_add_overflow(dst_off, x, &dst_off) ||
+        __builtin_mul_overflow((size_t)(height - 1), stride, &span) || __builtin_add_overflow(span, bytes, &span))
+        return -2;   /* stride/offset grandes envolvían dst_off y span a valores pequeños */
+    if (span > l->size || dst_off > l->size - span) return -2;
     uint8_t *dst = dst_base + dst_off;
     if (prepare) prepare(dst, span);
     for (int y = 0; y < height; y++) memcpy(dst + (size_t)y * stride, src + (size_t)y * src_stride, bytes);

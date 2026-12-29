@@ -8,12 +8,20 @@ panel en una pantalla y los selectores de archivos de iOS.
 
 ## Qué hay en este repo (y qué no)
 
-Solo código nuestro: la app SwiftUI en español (`ios/`), herramientas
-(`tools/`), auditorías (`audit/`) y los archivos propios/modificados
-del motor. El motor completo no se sube: el workflow de CI clona
-Peanuts Native y nxnative en commits fijados y reconstruye `engine/`
-archivo a archivo según `tools/motor-origenes.tsv`, verificando el
-sha256 de cada copia (`tools/ci_reunir_motor.py`).
+Solo código nuestro: app SwiftUI en español (`ios/`), herramientas
+(`tools/`) y archivos propios/modificados del motor. Auditorías en
+local (límite 16 MiB); `catalogo.json`, `interruptores.json`,
+`amiibo_db.tsv`, `standard.ttf`, `controller-art.txt`,
+`nintendo_ext.ttf`, el PNG del icono, las copias de licencias
+en `ios/`, `project.yml`, `fuentes-motor.txt` y
+`host_msl_gen.h` los genera/copia CI (del upstream fijado o
+con las herramientas del repo). El motor completo no se sube:
+CI clona Peanuts
+Native y nxnative fijados y reconstruye `engine/` según
+`tools/motor-origenes.tsv` (compacto sin pérdida), verificando el
+sha256 de cada copia (`tools/ci_reunir_motor.py`); el propio más
+grande, `nvn_mtl.m`, viaja como parche en `tools/parches/` y se
+reconstruye desde la base fijada con doble verificación de hash.
 
 **Sin juegos, sin claves, sin firmware.** Como el original, cada
 jugador aporta los archivos de su propia consola; nunca salen del
@@ -28,11 +36,8 @@ su licencia.
 
 ## Compilar
 
-GitHub Actions (`workflow_dispatch` o push): el job dmsh compila el
-traductor NativeAOT y el job build clona upstream fijado, reúne el
-motor, comprueba `schema_stamp.h`, regenera `host_msl_gen.h`, pasa
-los tests Rust de kits `.pnk`, compila `libpeanuts_kits.a`, el
-packer (CPython/capstone/lz4) y la app en macOS, firma ad-hoc el
-ejecutable con Increased Memory Limit para LiveContainer, verifica
-el Mach-O y el contenido de la IPA, y sube `PeanutsNative-iOS.ipa`
-(con su `.sha256`) y `build.log` como artefactos.
+GitHub Actions (`workflow_dispatch` o push): dmsh compila el
+traductor NativeAOT; build clona upstream fijado, reúne el motor,
+pasa tests Rust de kits, compila kits/packer/app en macOS, firma
+ad-hoc con Increased Memory Limit, verifica Mach-O e IPA y sube
+`PeanutsNative-iOS.ipa` (+ `.sha256`) y `build.log`.

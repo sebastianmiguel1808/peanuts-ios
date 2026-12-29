@@ -29,8 +29,12 @@
  * puente aún no hace es arrancar el host ni el packer desde la app:
  * eso exige cablear directorio_pack/env.txt al arranque real
  * (peanuts_host_main). Hasta entonces el estado es
- * ENLAZADO_SIN_ARRANQUE y construir/lanzar/parar/aplicar devuelven
+ * ENLAZADO_SIN_ARRANQUE y construir/lanzar devuelven
  * PN_MOTOR_SIN_ARRANQUE con el motivo exacto, sin fingir resultados.
+ * r27: pn_motor_aplicar_env se retiró (sin llamadores; solo guardaba
+ * el env en la lista de ámbitos y decía que el arranque real no
+ * estaba cableado, ya falso: el env.txt real entra por
+ * pn_arranque_preparar). guardar_env queda para construir/lanzar.
  * Sí son reales: versión, estado, env guardado por ámbito (global y
  * por title ID, sin pisarse), registro y la sonda JIT/memoria.
  */
@@ -202,23 +206,6 @@ pn_motor_resultado_t pn_motor_parar(char *error, size_t capacidad_error) {
     return r == PN_ARRANQUE_OK ? PN_MOTOR_OK : PN_MOTOR_NO_EN_MARCHA;
 }
 
-pn_motor_resultado_t pn_motor_aplicar_env(const char *title_id,
-                                          const char *env_txt,
-                                          char *error,
-                                          size_t capacidad_error) {
-    guardar_env(title_id, env_txt);
-    char linea[160];
-    snprintf(linea, sizeof linea,
-             "[puente] env.txt guardado en el puente (ámbito %s)\n",
-             vacio(title_id) ? "global" : title_id);
-    registrar(linea);
-    escribir_error(error, capacidad_error,
-                   "El env.txt queda guardado en el puente, pero aún no "
-                   "llega al núcleo: el arranque real aún no está "
-                   "cableado en esta compilación.");
-    return PN_MOTOR_SIN_ARRANQUE;
-}
-
 size_t pn_motor_registro(char *buffer, size_t capacidad) {
     pthread_mutex_lock(&g_mu);
     size_t longitud = g_registro_n;
@@ -263,11 +250,16 @@ static void sonda_manejador(int sig, siginfo_t *info, void *ctx) {
         siglongjmp(g_sonda_salto, 1);
     const struct sigaction *previa =
         sig == SIGBUS ? &g_sonda_previa_bus : &g_sonda_previa_segv;
-    if (previa->sa_flags & SA_SIGINFO) {
-        if (previa->sa_sigaction) previa->sa_sigaction(sig, info, ctx);
+    /* r83: SIG_DFL/SIG_IGN viven en la misma unión que sa_sigaction y
+     * pueden venir con SA_SIGINFO puesto: mirando la bandera primero,
+     * un previo SIG_DFL se tragaba el fallo ajeno (el hilo volvía a
+     * la instrucción que falló y re-fallaba en bucle) y un SIG_IGN se
+     * llamaba como función en la dirección 1. */
+    if (previa->sa_handler == SIG_IGN) return;
+    if ((previa->sa_flags & SA_SIGINFO) && previa->sa_sigaction) {
+        previa->sa_sigaction(sig, info, ctx);
         return;
     }
-    if (previa->sa_handler == SIG_IGN) return;
     if (previa->sa_handler && previa->sa_handler != SIG_DFL) {
         previa->sa_handler(sig);
         return;
@@ -355,10 +347,34 @@ pn_motor_resultado_t pn_motor_sonda(pn_motor_sonda_t *salida) {
             sa.sa_flags = SA_SIGINFO;
             sigemptyset(&sa.sa_mask);
             g_sonda_hilo = pthread_self();
-            sigaction(SIGBUS, &sa, &vieja_bus);
+            /* Previas consultadas ANTES de instalar: instalando y
+             * copiando después había una ventana con el manejador de
+             * la sonda puesto y g_sonda_previa_* aún con el valor de
+             * la sonda anterior (o cero): un fallo de otro hilo ahí
+             * se entregaba a un manejador que ya no era el vigente. */
+            sigaction(SIGBUS, NULL, &vieja_bus);
+            sigaction(SIGSEGV, NULL, &vieja_segv);
             g_sonda_previa_bus = vieja_bus;
-            sigaction(SIGSEGV, &sa, &vieja_segv);
             g_sonda_previa_segv = vieja_segv;
+            if (sigaction(SIGBUS, &sa, NULL) != 0 ||
+                sigaction(SIGSEGV, &sa, NULL) != 0) {
+                /* Sin manejadores no se ejecuta: sería morir, no veredicto.
+                 * Restaurar solo el que quedó nuestro, como abajo: el
+                 * otro pudo cambiarlo el host entre medias. */
+                struct sigaction actual;
+                if (sigaction(SIGBUS, NULL, &actual) == 0 &&
+                    (actual.sa_flags & SA_SIGINFO) &&
+                    actual.sa_sigaction == sonda_manejador)
+                    sigaction(SIGBUS, &vieja_bus, NULL);
+                if (sigaction(SIGSEGV, NULL, &actual) == 0 &&
+                    (actual.sa_flags & SA_SIGINFO) &&
+                    actual.sa_sigaction == sonda_manejador)
+                    sigaction(SIGSEGV, &vieja_segv, NULL);
+                snprintf(motivo, sizeof motivo,
+                         "no se pudieron instalar los manejadores de la sonda");
+                munmap(p, pagina);
+                goto alias;
+            }
             g_sonda_armada = 1;
             if (sigsetjmp(g_sonda_salto, 1) == 0) {
                 int valor = ((int (*)(void))(void *)p)();
@@ -373,13 +389,24 @@ pn_motor_resultado_t pn_motor_sonda(pn_motor_sonda_t *salida) {
                          "sin JIT ejecutable");
             }
             g_sonda_armada = 0;
-            sigaction(SIGBUS, &vieja_bus, NULL);
-            sigaction(SIGSEGV, &vieja_segv, NULL);
+            /* Restaurar solo si sigue siendo el nuestro: si el host
+             * instaló su cadena durante la ventana, restaurar la
+             * previa la borraba (crash/dirty sin manejador). */
+            struct sigaction actual;
+            if (sigaction(SIGBUS, NULL, &actual) == 0 &&
+                (actual.sa_flags & SA_SIGINFO) &&
+                actual.sa_sigaction == sonda_manejador)
+                sigaction(SIGBUS, &vieja_bus, NULL);
+            if (sigaction(SIGSEGV, NULL, &actual) == 0 &&
+                (actual.sa_flags & SA_SIGINFO) &&
+                actual.sa_sigaction == sonda_manejador)
+                sigaction(SIGSEGV, &vieja_segv, NULL);
         }
 #endif
         munmap(p, pagina);
     }
 
+alias:
     /* 2) Alias vm_remap RW: escribir por el alias se ve en el origen. */
 #if defined(__APPLE__)
     uint8_t *origen = mmap(NULL, pagina, PROT_READ | PROT_WRITE,
@@ -395,8 +422,13 @@ pn_motor_resultado_t pn_motor_sonda(pn_motor_sonda_t *salida) {
         if (kr == KERN_SUCCESS &&
             vm_protect(mach_task_self(), alias, (vm_size_t)pagina, FALSE,
                        VM_PROT_READ | VM_PROT_WRITE) == KERN_SUCCESS) {
-            ((volatile uint8_t *)alias)[0] = 0x5a;
-            salida->alias_rw = origen[0] == 0x5a;
+            /* Por vm_write, no desreferenciando el alias: si el alias
+             * no fuera escribible de verdad, el toque directo era un
+             * SIGBUS sin manejador (muerte) en vez de un veredicto. */
+            uint8_t marca = 0x5a;
+            if (vm_write(mach_task_self(), alias, (vm_offset_t)&marca, 1)
+                    == KERN_SUCCESS)
+                salida->alias_rw = origen[0] == 0x5a;
         }
         if (alias) vm_deallocate(mach_task_self(), alias, (vm_size_t)pagina);
         munmap(origen, pagina);
