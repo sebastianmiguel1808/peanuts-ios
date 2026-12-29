@@ -906,7 +906,8 @@ def _main(check=False):
                           f"(borralo y regenera)")
                     return 1
     for _ruta_wf in (".github/workflows/ios.yml",
-                     "tools/guardia_ci.sh"):
+                     "tools/guardia_ci.sh",
+                     "tools/verificar_ipa.py"):
         if os.path.islink(_ruta_wf) or \
                 not os.path.isfile(_ruta_wf):
             print(f"ERROR: {_ruta_wf} no es un archivo "
@@ -926,7 +927,18 @@ def _main(check=False):
             guardia = f.read()
     except OSError:
         guardia = ""
-    texto_marcas = wf + "\n" + guardia
+    # verificar_ipa.py lleva el heredoc que vivía en el paso
+    # Empaquetar IPA: el run: con expresiones pasaba de
+    # 21000 caracteres (límite de expresión de GitHub
+    # Actions) y el workflow ni arrancaba. Sus marcadores
+    # cuentan igual que cuando vivían en el workflow.
+    try:
+        with open("tools/verificar_ipa.py", encoding="utf-8",
+                  newline="") as f:
+            verificar_ipa = f.read()
+    except OSError:
+        verificar_ipa = ""
+    texto_marcas = wf + "\n" + guardia + "\n" + verificar_ipa
     problemas_wf = []
     lineas_wf = wf.splitlines()
     if re.search(r"(?m)^\s*[\"']?(pull_request(_target)?|"
@@ -1855,6 +1867,46 @@ def _main(check=False):
             f"expresiones del workflow {expresiones} != "
             "inventario exacto (github.token/secrets/inputs "
             "se interpolan antes del shell y esquivan el " "unset del token runtime)")
+    # Límite de expresión de GitHub Actions: un run: que
+    # contiene expresiones se evalúa entero como plantilla
+    # y no puede pasar de 21000 caracteres (Empaquetar IPA
+    # llegó a 44315 y el workflow ni arrancaba; su heredoc
+    # vive ahora en tools/verificar_ipa.py).
+    _i_expr = 0
+    while _i_expr < len(lineas_wf):
+        _m_expr = re.match(r"^( *)run: \|$",
+                           lineas_wf[_i_expr])
+        if not _m_expr:
+            _i_expr += 1
+            continue
+        _sangria = len(_m_expr.group(1))
+        _j_expr = _i_expr + 1
+        _cuerpo = []
+        while _j_expr < len(lineas_wf) and (
+                not lineas_wf[_j_expr].strip()
+                or len(lineas_wf[_j_expr])
+                - len(lineas_wf[_j_expr].lstrip(" "))
+                > _sangria):
+            _cuerpo.append(lineas_wf[_j_expr])
+            _j_expr += 1
+        _texto_run = "\n".join(_cuerpo)
+        if "${{" in _texto_run and len(_texto_run) > 21000:
+            problemas_wf.append(
+                f"run: de la línea {_i_expr + 1} con "
+                f"expresiones y {len(_texto_run)} caracteres "
+                "> 21000 (límite de expresión de GitHub "
+                "Actions: mover el bloque a un script del "
+                "repo, como tools/verificar_ipa.py)")
+        _i_expr = _j_expr
+    if wf.count("tools/verificar_ipa.py") != 1 or \
+            "${{" in verificar_ipa or \
+            "secrets" in verificar_ipa or \
+            "github.token" in verificar_ipa:
+        problemas_wf.append(
+            "tools/verificar_ipa.py no invocado exactamente "
+            "una vez desde el workflow o con expresiones/"
+            "secretos dentro (el script no interpola nada: "
+            "recibe versión y build por argv)")
     por_paso = {}
     paso_actual = None
     for linea in lineas_wf:
